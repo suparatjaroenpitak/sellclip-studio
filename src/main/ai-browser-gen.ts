@@ -591,6 +591,148 @@ async function snapshotMediaUrls(win: import('electron').BrowserWindow): Promise
   }
 }
 
+/**
+ * Snapshots left-sidebar chat entries on Meta.ai ("ประวัติ / History") BEFORE submitting a prompt
+ * so we can detect the exact newly-created chat thread if Meta.ai stays on the Home page instead of opening it!
+ */
+async function snapshotMetaSidebarChats(win: import('electron').BrowserWindow): Promise<string[]> {
+  if (win.isDestroyed()) return [];
+  try {
+    return (await win.webContents.executeJavaScript(
+      `(() => {
+        const keys = [];
+        const nodes = Array.from(document.querySelectorAll('a[href*="/prompt/"], a[href*="/c/"], nav a, aside a, [role="navigation"] a, [role="navigation"] [role="button"]'));
+        for (const el of nodes) {
+          const r = el.getBoundingClientRect();
+          if (r.width < 40 || r.height < 18 || r.left > 340 || r.top < 120) continue;
+          const href = el.getAttribute('href') || '';
+          const txt = (el.innerText || '').trim().slice(0, 60);
+          if (href || txt) keys.push(href + '|' + txt);
+        }
+        return keys;
+      })()`,
+      true,
+    )) as string[];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Ensures the Meta.ai window is actively viewing the newly created chat thread (not stuck on the Home screen
+ * "ฉันช่วยอะไรคุณได้บ้าง" while the new chat sits unopened in the left sidebar "ประวัติ") and keeps chat scrolled down!
+ */
+async function ensureInsideActiveMetaChat(
+  win: import('electron').BrowserWindow,
+  beforeKeys: string[],
+  promptHint: string,
+): Promise<boolean> {
+  if (win.isDestroyed()) return false;
+  try {
+    const curUrl = win.webContents.getURL() || '';
+    if (!/meta\.ai/i.test(curUrl)) return false;
+
+    const info = (await win.webContents.executeJavaScript(
+      `((prevList, hint) => {
+        const prevSet = new Set(prevList);
+        const path = window.location.pathname || '/';
+        const bodyTxt = document.body?.innerText || '';
+        const onHomeWelcome =
+          path === '/' ||
+          /ฉันช่วยอะไรคุณได้บ้าง|ask meta ai anything|how can i help/i.test(bodyTxt.slice(0, 1200));
+
+        // Always keep main chat scroller scrolled to the latest message at bottom
+        const scrollers = Array.from(document.querySelectorAll('main, [role="main"], div')).filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.left > 240 && r.width > 400 && r.height > 300 && el.scrollHeight > el.clientHeight + 80;
+        });
+        for (const s of scrollers.slice(-3)) {
+          s.scrollTop = s.scrollHeight;
+        }
+
+        // Collect left-sidebar chat entries below "ประวัติ / History / Today" (x < 340, y > 160)
+        const historyHeading = Array.from(document.querySelectorAll('div, span, h2, h3, p')).find((el) => {
+          const r = el.getBoundingClientRect();
+          if (r.left > 320 || r.width > 280) return false;
+          return /^(ประวัติ|history|recent|today|วันนี้)$/i.test((el.innerText || '').trim());
+        });
+        const historyTopY = historyHeading ? historyHeading.getBoundingClientRect().bottom : 180;
+
+        const candidates = Array.from(
+          document.querySelectorAll('a[href*="/prompt/"], a[href*="/c/"], nav a, aside a, [role="navigation"] a, [role="navigation"] [role="button"], [role="listitem"]'),
+        )
+          .filter((el) => {
+            if (el.closest?.('#sellclip-ai-hud')) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width < 50 || r.height < 20 || r.height > 70 || r.left > 340) return false;
+            if (r.top < Math.max(140, historyTopY - 6) || r.bottom > window.innerHeight - 40) return false;
+            const txt = (el.innerText || '').trim();
+            if (!txt || /^(แชทใหม่|ค้นหา|สื่อ|อาร์ติแฟกต์|กำหนดเวลาแล้ว|vibes|new chat|search|media|ปักหมุดแล้ว|ประวัติ)$/i.test(txt)) return false;
+            return true;
+          })
+          .map((el) => {
+            const r = el.getBoundingClientRect();
+            const href = el.getAttribute('href') || '';
+            const txt = (el.innerText || '').trim();
+            const key = href + '|' + txt.slice(0, 60);
+            const isNew = !prevSet.has(key);
+            // Detect Meta.ai blue unread dot inside the sidebar row
+            const hasBlueDot = Array.from(el.querySelectorAll('span, div, svg')).some((dot) => {
+              const dr = dot.getBoundingClientRect();
+              if (dr.width < 4 || dr.width > 14 || dr.height < 4 || dr.height > 14) return false;
+              const bg = getComputedStyle(dot).backgroundColor || '';
+              return /rgb\(\s*(0|1[0-9]|2[0-9]|3[0-9]|4[0-9]|5[0-9]|6[0-9]),\s*(10[0-9]|11[0-9]|12[0-9]|13[0-9]|14[0-9]|15[0-9]),\s*(2[0-5][0-9])/i.test(bg);
+            });
+            const isActive =
+              (href && path !== '/' && href.includes(path)) ||
+              el.getAttribute('aria-current') === 'page';
+            return {
+              x: r.left + r.width / 2,
+              y: r.top + r.height / 2,
+              top: r.top,
+              href,
+              txt,
+              isNew,
+              hasBlueDot,
+              isActive,
+            };
+          })
+          .sort((a, b) => a.top - b.top);
+
+        // Priority 1: A brand-new sidebar chat created after submit that we are NOT currently viewing!
+        const newUnopened = candidates.find((c) => c.isNew && !c.isActive);
+        if (newUnopened) {
+          return { click: { x: newUnopened.x, y: newUnopened.y, txt: newUnopened.txt, reason: 'new_sidebar_chat' } };
+        }
+
+        // Priority 2: Still stuck on Home welcome screen -> click the topmost chat under "ประวัติ" (or blue-dot chat)!
+        if (onHomeWelcome && candidates.length > 0) {
+          const hintWords = (hint || '').split(/\s+/).filter((w) => w.length >= 4).slice(0, 5);
+          const matched =
+            candidates.find((c) => c.hasBlueDot) ||
+            candidates.find((c) => hintWords.some((w) => c.txt.toLowerCase().includes(w.toLowerCase()))) ||
+            candidates[0];
+          if (matched && !matched.isActive) {
+            return { click: { x: matched.x, y: matched.y, txt: matched.txt, reason: 'home_top_history' } };
+          }
+        }
+
+        return { click: null };
+      })(${JSON.stringify(beforeKeys)}, ${JSON.stringify(promptHint.slice(0, 80))})`,
+      true,
+    )) as { click: { x: number; y: number; txt: string; reason: string } | null } | null;
+
+    if (info?.click) {
+      await trustedClickAt(win, info.click.x, info.click.y);
+      await sleep(1400);
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
 async function downloadViaChromiumNative(
   win: import('electron').BrowserWindow,
   sess: import('electron').Session,
@@ -1102,7 +1244,13 @@ export async function runAiBrowserGeneration(
         ? req.imagePrompt
         : `สร้างภาพ (${ratioLabel}): ${req.imagePrompt}`;
 
+      const beforeImgSidebar = req.imageEngine === 'meta_ai' ? await snapshotMetaSidebarChats(win) : [];
       await fillPromptAndSubmit(win, fullImgPrompt);
+
+      if (req.imageEngine === 'meta_ai') {
+        await sleep(3200);
+        await ensureInsideActiveMetaChat(win, beforeImgSidebar, fullImgPrompt);
+      }
 
       req.onProgress(2, 42, `กำลังรอ ${req.imageEngine === 'meta_ai' ? 'Meta.ai' : 'Google Flow'} สร้างภาพ...`);
       manualAction = null;
@@ -1110,9 +1258,14 @@ export async function runAiBrowserGeneration(
       let foundImgUrl = '';
       let stableCandidate = '';
       let stableHits = 0;
+      let imgPollTick = 0;
 
       while (Date.now() < imgDeadline) {
         if (req.isCancelled() || win.isDestroyed()) throw new Error('ยกเลิกการสร้างวิดีโอ');
+        imgPollTick++;
+        if (req.imageEngine === 'meta_ai' && (imgPollTick === 2 || imgPollTick === 5 || imgPollTick % 6 === 0)) {
+          await ensureInsideActiveMetaChat(win, beforeImgSidebar, fullImgPrompt);
+        }
         const elapsedSec = Math.round((Date.now() - (imgDeadline - 240_000)) / 1000);
         await win.webContents
           .executeJavaScript(
@@ -1355,6 +1508,7 @@ export async function runAiBrowserGeneration(
       }
     }
 
+    const beforeVidSidebar = req.videoEngine === 'meta_ai' ? await snapshotMetaSidebarChats(vidWin) : [];
     if (!triggeredInPlaceAnimate) {
       // If we are ALREADY in the same Meta.ai chat right after Stage 2 created the hero image,
       // DO NOT re-upload the product image — ask Meta.ai to animate the hero image directly above!
@@ -1376,15 +1530,25 @@ export async function runAiBrowserGeneration(
       await fillPromptAndSubmit(vidWin, fullVideoPrompt);
     }
 
+    if (req.videoEngine === 'meta_ai') {
+      await sleep(3200);
+      await ensureInsideActiveMetaChat(vidWin, beforeVidSidebar, fullVideoPrompt);
+    }
+
     // Poll up to timeoutMinutes for the generated <video> element
     const maxVideoMs = Math.max(2, Math.min(20, req.timeoutMinutes || 10)) * 60_000;
     const videoStart = Date.now();
     manualAction = null;
     let foundVideoUrl = '';
+    let vidPollTick = 0;
 
     while (Date.now() - videoStart < maxVideoMs) {
       if (req.isCancelled() || vidWin.isDestroyed()) {
         throw new Error('ยกเลิกการสร้างวิดีโอ');
+      }
+      vidPollTick++;
+      if (req.videoEngine === 'meta_ai' && (vidPollTick === 2 || vidPollTick === 5 || vidPollTick % 5 === 0)) {
+        await ensureInsideActiveMetaChat(vidWin, beforeVidSidebar, fullVideoPrompt);
       }
       const elapsedSec = Math.round((Date.now() - videoStart) / 1000);
       const pct = Math.min(88, 62 + Math.round((elapsedSec / Math.max(60, maxVideoMs / 1000)) * 25));
@@ -1540,9 +1704,16 @@ export async function runAiBrowserGeneration(
       generatedImagePath,
     };
   } finally {
-    // Keep window closed cleanly only if cancelled; otherwise leave brief visibility or close after 2s
-    if (req.isCancelled() && winState.win && !winState.win.isDestroyed()) {
-      winState.win.close();
+    // Close the browser window cleanly after saving or cancelling so multi-product batches never pile up stale windows
+    if (winState.win && !winState.win.isDestroyed()) {
+      const wToClose = winState.win;
+      if (req.isCancelled()) {
+        wToClose.close();
+      } else {
+        setTimeout(() => {
+          if (!wToClose.isDestroyed()) wToClose.close();
+        }, 1800);
+      }
     }
   }
 }
