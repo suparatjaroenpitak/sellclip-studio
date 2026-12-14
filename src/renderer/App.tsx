@@ -79,10 +79,55 @@ const AppRoutes: React.FC = () => {
   );
 };
 
+class StudioErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+  static getDerivedStateFromError(err: Error) {
+    return { hasError: true, message: err?.message || 'Unexpected UI error' };
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="flex h-screen items-center justify-center bg-[var(--studio-bg)] p-6 text-[var(--studio-ink)]">
+          <div className="max-w-md rounded-2xl border border-rose-500/30 bg-[var(--studio-surface)] p-6 text-center shadow-lg">
+            <h2 className="text-base font-bold text-rose-500">เกิดข้อผิดพลาดในการแสดงผล</h2>
+            <p className="mt-2 text-xs text-[var(--studio-muted)]">{this.state.message}</p>
+            <div className="mt-4 flex justify-center gap-2">
+              <button
+                onClick={() => window.location.reload()}
+                className="rounded-xl bg-teal-600 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-700 cursor-pointer"
+              >
+                โหลดหน้าใหม่
+              </button>
+              <button
+                onClick={() => {
+                  localStorage.removeItem('sellclip_studio_web_db_v1');
+                  window.location.reload();
+                }}
+                className="rounded-xl border border-[var(--studio-border)] px-4 py-2 text-xs font-semibold hover:bg-[var(--studio-surface-2)] cursor-pointer"
+              >
+                รีเซ็ตแคชเบราว์เซอร์
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export const App: React.FC = () => (
-  <StudioProvider>
-    <HashRouter>
-      <AppRoutes />
-    </HashRouter>
-  </StudioProvider>
+  <StudioErrorBoundary>
+    <StudioProvider>
+      <HashRouter>
+        <AppRoutes />
+      </HashRouter>
+    </StudioProvider>
+  </StudioErrorBoundary>
 );

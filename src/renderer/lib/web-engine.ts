@@ -1,4 +1,4 @@
-import { createDefaultSettings, createInitialDatabase } from '@shared/defaults';
+import { createInitialDatabase, migrateStudioDatabase } from '@shared/defaults';
 import { computeWatermarkFrame } from '@shared/watermark-math';
 import {
   formatSoldLabel,
@@ -93,23 +93,8 @@ function loadDb(): StudioDatabase {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<StudioDatabase>;
-      const defaults = createInitialDatabase(randomToken());
-      cachedDb = {
-        ...defaults,
-        ...parsed,
-        settings: {
-          ...createDefaultSettings(parsed.settings?.mcpToken || randomToken()),
-          ...(parsed.settings || {}),
-          llm: {
-            ...defaults.settings.llm,
-            ...(parsed.settings?.llm || {}),
-            providers: {
-              ...defaults.settings.llm.providers,
-              ...(parsed.settings?.llm?.providers || {}),
-            },
-          },
-        },
-      };
+      cachedDb = migrateStudioDatabase(parsed, randomToken());
+      saveDb(cachedDb);
       return cachedDb;
     }
   } catch {
@@ -701,8 +686,27 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
     case 'products.pullFromPlatform': {
       const platform = (p.platform as ProductSourcePlatform | 'all') || 'shopee';
       const accountId = typeof p.accountId === 'string' && p.accountId ? p.accountId : null;
+      const keyword = typeof p.keyword === 'string' ? p.keyword.trim().toLowerCase() : '';
+      const sortMode = typeof p.sort === 'string' ? p.sort : 'sales';
+      const limit = Math.max(1, Math.min(50, Number(p.limit || 20)));
       const now = new Date().toISOString();
-      const matching = db.market.filter((m) => platform === 'all' || m.source === platform);
+
+      let matching = db.market.filter((m) => platform === 'all' || m.source === platform);
+      if (keyword) {
+        matching = matching.filter((m) =>
+          `${m.title || ''} ${m.description || ''} ${m.category || ''} ${m.externalProductId || ''}`
+            .toLowerCase()
+            .includes(keyword),
+        );
+      }
+      matching = [...matching]
+        .sort((a, b) =>
+          sortMode === 'commission'
+            ? b.commissionRate - a.commissionRate
+            : (b.monthlySales || 0) - (a.monthlySales || 0),
+        )
+        .slice(0, limit);
+
       let addedCount = 0;
       let updatedCount = 0;
 
@@ -715,6 +719,8 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
           exists.commissionRate = mk.commissionRate;
           exists.monthlySales = mk.monthlySales;
           exists.soldLabel = mk.soldLabel;
+          if (!exists.affiliateUrl && mk.productUrl) exists.affiliateUrl = mk.productUrl;
+          if ((!exists.images || exists.images.length === 0) && mk.imageUrl) exists.images = [mk.imageUrl];
           exists.updatedAt = now;
           updatedCount++;
         } else {
@@ -732,11 +738,11 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
             sourcePlatform: mk.source,
             accountId,
             description: mk.description,
-            sellingPoints: [...mk.highlights],
+            sellingPoints: [...(mk.highlights || [])],
             images: mk.imageUrl ? [mk.imageUrl] : [],
             mainImageIndex: 0,
             favorite: false,
-            aiCategorized: false,
+            aiCategorized: true,
             aiRenamed: false,
             createdAt: now,
             updatedAt: now,
@@ -749,7 +755,7 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
       logHistory(
         db,
         'system',
-        `Pulled ${platform.toUpperCase()} catalog`,
+        `Pulled ${platform.toUpperCase()} catalog${keyword ? ` ("${keyword}")` : ''}`,
         `Added ${addedCount}, updated ${updatedCount}`,
       );
       saveDb(db);

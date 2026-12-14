@@ -76,6 +76,23 @@ function guessCategory(text: string): string {
   return 'อุปกรณ์เครื่องใช้ภายในบ้าน';
 }
 
+function fallbackImageForCategory(category: string): string {
+  switch (category) {
+    case 'ความงามและของใช้ส่วนตัว':
+      return 'https://images.unsplash.com/photo-1620916566398-39f1143ab7be?auto=format&fit=crop&w=600&q=80';
+    case 'แฟชั่นและเครื่องแต่งกาย':
+      return 'https://images.unsplash.com/photo-1521572163474-6864f9cf17ab?auto=format&fit=crop&w=600&q=80';
+    case 'อุปกรณ์อิเล็กทรอนิกส์และไอที':
+      return 'https://images.unsplash.com/photo-1585771724684-38269d6639fd?auto=format&fit=crop&w=600&q=80';
+    case 'อาหารและเครื่องดื่ม':
+      return 'https://images.unsplash.com/photo-1511381939415-e44015466834?auto=format&fit=crop&w=600&q=80';
+    case 'เครื่องมือและกิจกรรมกลางแจ้ง':
+      return 'https://images.unsplash.com/photo-1416879595882-3373a0480b5b?auto=format&fit=crop&w=600&q=80';
+    default:
+      return 'https://images.unsplash.com/photo-1578749556568-bc2c40e68b61?auto=format&fit=crop&w=600&q=80';
+  }
+}
+
 function decodeEntities(s: string): string {
   return s
     .replace(/&amp;/g, '&')
@@ -149,7 +166,7 @@ async function fetchSingleUrl(
     affiliateUrl: url,
     sourcePlatform,
     description: description || `ดึงข้อมูลจาก ${sourcePlatform.toUpperCase()} ID ${externalProductId}`,
-    images: image ? [image] : [],
+    images: [image || fallbackImageForCategory(category)],
     sellingPoints: [
       'สินค้าเชื่อมต่อลิงก์ Affiliate พร้อมทำคลิปป้ายยา',
       `หมวดหมู่: ${category}`,

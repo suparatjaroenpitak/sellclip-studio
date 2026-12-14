@@ -370,7 +370,8 @@ export const DEFAULT_MARKET_PRODUCTS: MarketProduct[] = [
     soldLabel: '50พัน+ sold',
     rating: 4.9,
     source: 'tiktok',
-    productUrl: 'https://www.tiktok.com',
+    productUrl: 'https://shop.tiktok.com/view/product/1733247433193523056?region=TH',
+    imageUrl: 'https://images.unsplash.com/photo-1585771724684-38269d6639fd?auto=format&fit=crop&w=600&q=80',
     badgeColor: '#0d9488',
     highlights: ['ลมแรงเทียบเทอร์โบ 13,000 RPM', 'แบตอึด 4000mAh ใช้ได้ทั้งวัน', 'ขนาดพกพาใส่กระเป๋าเล็กได้'],
     favorite: true,
@@ -389,7 +390,8 @@ export const DEFAULT_MARKET_PRODUCTS: MarketProduct[] = [
     soldLabel: '24พัน+ sold',
     rating: 4.8,
     source: 'shopee',
-    productUrl: 'https://shopee.co.th',
+    productUrl: 'https://shopee.co.th/product/291847512/40868381633',
+    imageUrl: 'https://images.unsplash.com/photo-1556228720-195a672e8a03?auto=format&fit=crop&w=600&q=80',
     badgeColor: '#e11d48',
     highlights: ['เนื้อบางเบาซึมไวใน 5 วินาที', 'คุมมันกันเหงื่อเหมาะกับแดดไทย', 'ไม่มีน้ำหอม ผิวแพ้ง่ายใช้ได้'],
     favorite: true,
@@ -408,7 +410,8 @@ export const DEFAULT_MARKET_PRODUCTS: MarketProduct[] = [
     soldLabel: '50พัน+ sold',
     rating: 4.9,
     source: 'shopee',
-    productUrl: 'https://shopee.co.th',
+    productUrl: 'https://shopee.co.th/product/518290441/27613459050',
+    imageUrl: 'https://images.unsplash.com/photo-1504280390367-361c6d9f38f4?auto=format&fit=crop&w=600&q=80',
     badgeColor: '#ea580c',
     highlights: ['กางง่ายใน 2 วินาที พับเก็บประหยัดที่', 'โครงขาแข็งแรงรับน้ำหนักได้สูง', 'ผ้า Oxford กันละอองน้ำทำความสะอาดง่าย'],
     favorite: false,
@@ -427,7 +430,8 @@ export const DEFAULT_MARKET_PRODUCTS: MarketProduct[] = [
     soldLabel: '38พัน+ sold',
     rating: 4.9,
     source: 'tiktok',
-    productUrl: 'https://www.tiktok.com',
+    productUrl: 'https://shop.tiktok.com/view/product/1733587410864539046?region=TH',
+    imageUrl: 'https://images.unsplash.com/photo-1583947581924-860bda6a26df?auto=format&fit=crop&w=600&q=80',
     badgeColor: '#7c3aed',
     highlights: ['กลิ่นหอมละมุนติดผ้าตลอดวัน', 'ลดกลิ่นอับแม้ตากในคอนโด', 'ราคาจับต้องง่ายคนกดซ้ำบ่อย'],
     favorite: false,
@@ -446,7 +450,8 @@ export const DEFAULT_MARKET_PRODUCTS: MarketProduct[] = [
     soldLabel: '1.8พัน sold',
     rating: 4.9,
     source: 'shopee',
-    productUrl: 'https://shopee.co.th',
+    productUrl: 'https://shopee.co.th/product/390128771/42509315324',
+    imageUrl: 'https://images.unsplash.com/photo-1609091839311-d5365f9ff1c5?auto=format&fit=crop&w=600&q=80',
     badgeColor: '#0284c7',
     highlights: ['จ่ายไฟเสถียร 300W ชาร์จโน้ตบุ๊กและพัดลมได้', 'ชาร์จไฟโซลาร์เซลล์กลางแจ้งได้', 'ค่าคอมต่อชิ้นสูงคุ้มค่าทำคลิปรีวิว'],
     favorite: false,
@@ -465,7 +470,8 @@ export const DEFAULT_MARKET_PRODUCTS: MarketProduct[] = [
     soldLabel: '19พัน+ sold',
     rating: 4.8,
     source: 'tiktok',
-    productUrl: 'https://www.tiktok.com',
+    productUrl: 'https://shop.tiktok.com/view/product/1729765753486936594?region=TH',
+    imageUrl: 'https://images.unsplash.com/photo-1578749556568-bc2c40e68b61?auto=format&fit=crop&w=600&q=80',
     badgeColor: '#059669',
     highlights: ['เข้าไมโครเวฟและเครื่องล้างจานได้', 'แพ็กเกจกล่องของขวัญถ่ายคลิปสวยมาก', 'ราคาเบาๆ ปิดการขายไว'],
     favorite: false,
@@ -484,7 +490,8 @@ export const DEFAULT_MARKET_PRODUCTS: MarketProduct[] = [
     soldLabel: '14พัน+ sold',
     rating: 4.9,
     source: 'lazada',
-    productUrl: 'https://www.lazada.co.th',
+    productUrl: 'https://www.lazada.co.th/products/spin-mop-auto-i9823415021.html',
+    imageUrl: 'https://images.unsplash.com/photo-1581578731548-c64695cc6952?auto=format&fit=crop&w=600&q=80',
     badgeColor: '#2563eb',
     highlights: ['แยกน้ำสะอาด-น้ำสกปรกในถังเดียว', 'หัวม็อบหมุน 360 องศาเข้าใต้โซฟาได้', 'ประหยัดน้ำ ไม่เลอะมือ'],
     favorite: false,
@@ -503,7 +510,8 @@ export const DEFAULT_MARKET_PRODUCTS: MarketProduct[] = [
     soldLabel: '21พัน+ sold',
     rating: 4.8,
     source: 'lazada',
-    productUrl: 'https://www.lazada.co.th',
+    productUrl: 'https://www.lazada.co.th/products/oversize-cotton-tee-i9823415889.html',
+    imageUrl: 'https://images.unsplash.com/photo-1521572163474-6864f9cf17ab?auto=format&fit=crop&w=600&q=80',
     badgeColor: '#9333ea',
     highlights: ['ผ้าหนานุ่มทิ้งตัวสวย ไม่ย้วย', 'ระบายอากาศดี ไม่ร้อน', 'มี 12 สีเอิร์ธโทนแมตช์ง่าย'],
     favorite: false,
@@ -522,7 +530,8 @@ export const DEFAULT_MARKET_PRODUCTS: MarketProduct[] = [
     soldLabel: '16พัน+ sold',
     rating: 4.8,
     source: 'tiktok',
-    productUrl: 'https://www.tiktok.com',
+    productUrl: 'https://shop.tiktok.com/view/product/1731712209031891951?region=TH',
+    imageUrl: 'https://images.unsplash.com/photo-1416879595882-3373a0480b5b?auto=format&fit=crop&w=600&q=80',
     badgeColor: '#0f766e',
     highlights: ['แพ็ก 12 คู่ราคาหลักสิบสุดคุ้ม', 'กันลื่นหยิบจับกระชับมือ', 'เหมาะทั้งงานสวน งานบ้าน และงานช่าง'],
     favorite: false,
@@ -530,7 +539,7 @@ export const DEFAULT_MARKET_PRODUCTS: MarketProduct[] = [
   },
   {
     id: 'mk-110',
-    externalProductId: 'fb_884120934',
+    externalProductId: '884120934',
     rank: 10,
     title: 'แก้วเก็บความเย็นสแตนเลส 316 พร้อมหลอดซิลิโคน 900ml ไม่มีไอน้ำเกาะ',
     description: 'แก้วสแตนเลสเกรดอาหาร 316 เก็บความเย็นยาวนาน 18 ชม. วางในช่องวางแก้วรถยนต์ได้พอดี',
@@ -541,7 +550,8 @@ export const DEFAULT_MARKET_PRODUCTS: MarketProduct[] = [
     soldLabel: '28พัน+ sold',
     rating: 4.9,
     source: 'facebook',
-    productUrl: 'https://www.facebook.com',
+    productUrl: 'https://www.facebook.com/marketplace/item/884120934',
+    imageUrl: 'https://images.unsplash.com/photo-1602143407151-7111542de6e8?auto=format&fit=crop&w=600&q=80',
     badgeColor: '#1d4ed8',
     highlights: ['เก็บน้ำแข็งนาน 18 ชม. ไม่มีไอน้ำเกาะ', 'ก้นแก้ววางช่องวางแก้วในรถได้พอดี', 'ฝาปิดสนิทพกพาไม่หก'],
     favorite: true,
@@ -560,7 +570,8 @@ export const DEFAULT_MARKET_PRODUCTS: MarketProduct[] = [
     soldLabel: '3.1พัน sold',
     rating: 4.8,
     source: 'shopee',
-    productUrl: 'https://shopee.co.th',
+    productUrl: 'https://shopee.co.th/product/619044210/40868399102',
+    imageUrl: 'https://images.unsplash.com/photo-1544197150-b99a580bb7a8?auto=format&fit=crop&w=600&q=80',
     badgeColor: '#0369a1',
     highlights: ['ใส่ซิมเปิดเครื่องใช้งานได้ทันที', 'แชร์ไวไฟได้สูงสุด 10 อุปกรณ์', 'ขนาดเล็กพกใส่กระเป๋ากางเกงได้'],
     favorite: false,
@@ -568,7 +579,7 @@ export const DEFAULT_MARKET_PRODUCTS: MarketProduct[] = [
   },
   {
     id: 'mk-112',
-    externalProductId: 'fb_991234811',
+    externalProductId: '991234811',
     rank: 12,
     title: 'โกโก้ครั้นช์มินิกระปุก 60 กรัม รวม 15 รสยอดฮิต ขนมทานเล่นสุดฟิน',
     description: 'ขนมกรุบกรอบเคลือบช็อกโกแลตเข้มข้น มีให้เลือกกว่า 15 รสชาติ กระปุกซีลแน่นพกพาง่าย',
@@ -579,9 +590,90 @@ export const DEFAULT_MARKET_PRODUCTS: MarketProduct[] = [
     soldLabel: '60พัน+ sold',
     rating: 4.9,
     source: 'facebook',
-    productUrl: 'https://www.facebook.com',
+    productUrl: 'https://www.facebook.com/marketplace/item/991234811',
+    imageUrl: 'https://images.unsplash.com/photo-1511381939415-e44015466834?auto=format&fit=crop&w=600&q=80',
     badgeColor: '#b45309',
     highlights: ['มี 15 รสให้เลือกถ่ายคลิปรีวิวง่าย', 'ราคากระปุกละ 25 บาท ซื้อง่ายขายคล่อง', 'ยอดสั่งซ้ำสูงมาก'],
+    favorite: false,
+    addedProductId: null,
+  },
+  {
+    id: 'mk-113',
+    externalProductId: '1734991028475612',
+    rank: 13,
+    title: 'หูฟังบลูทูธไร้สาย ANC ตัดเสียงรบกวน แบตอึด 36 ชม. เสียงเบสแน่น',
+    description: 'หูฟัง TWS ตัดเสียงรบกวนระดับสตูดิโอ ไมค์ชัดคุยสายสบาย กันเหงื่อ IPX5 เหมาะสายทำงานและออกกำลังกาย',
+    category: 'อุปกรณ์อิเล็กทรอนิกส์และไอที',
+    price: 389,
+    commissionRate: 13,
+    monthlySales: 27400,
+    soldLabel: '27พัน+ sold',
+    rating: 4.9,
+    source: 'tiktok',
+    productUrl: 'https://shop.tiktok.com/view/product/1734991028475612?region=TH',
+    imageUrl: 'https://images.unsplash.com/photo-1590658268037-6bf12165a8df?auto=format&fit=crop&w=600&q=80',
+    badgeColor: '#0d9488',
+    highlights: ['ANC ตัดเสียงรบกวนรอบข้างเงียบสนิท', 'แบตใช้งานต่อเนื่อง 36 ชั่วโมง', 'เชื่อมต่อไวทั้ง iOS และ Android'],
+    favorite: false,
+    addedProductId: null,
+  },
+  {
+    id: 'mk-114',
+    externalProductId: '41209873411',
+    rank: 14,
+    title: 'เซรั่มวิตามินซีเข้มข้น 20% ลดรอยดำหน้าใส ซึมไวไม่เหนอะหนะ 30ml',
+    description: 'เซรั่มบำรุงผิวหน้าสูตรอ่อนโยน ช่วยลดจุดด่างดำ เติมความชุ่มชื้น ผิวกระจ่างใสใน 14 วัน',
+    category: 'ความงามและของใช้ส่วนตัว',
+    price: 229,
+    commissionRate: 20,
+    monthlySales: 19800,
+    soldLabel: '19พัน+ sold',
+    rating: 4.9,
+    source: 'shopee',
+    productUrl: 'https://shopee.co.th/product/221983741/41209873411',
+    imageUrl: 'https://images.unsplash.com/photo-1620916566398-39f1143ab7be?auto=format&fit=crop&w=600&q=80',
+    badgeColor: '#e11d48',
+    highlights: ['ค่าคอมสูง 20% ทำคลิปป้ายยาคุ้มมาก', 'เนื้อเซรั่มใสซึมทันทีไม่เหนียว', 'รีวิวผู้ใช้จริงแน่น 4.9 ดาว'],
+    favorite: true,
+    addedProductId: null,
+  },
+  {
+    id: 'mk-115',
+    externalProductId: '9824901122',
+    rank: 15,
+    title: 'กระเป๋าเป้โน้ตบุ๊กกันน้ำ 15.6 นิ้ว ช่องชาร์จ USB ดีไซน์มินิมอล',
+    description: 'เป้ทำงานและเดินทาง ผ้า Oxford กันละอองน้ำ มีช่องกันกระแทกโน้ตบุ๊ก สายสะพายนุ่มไม่ปวดไหล่',
+    category: 'แฟชั่นและเครื่องแต่งกาย',
+    price: 319,
+    commissionRate: 14,
+    monthlySales: 12600,
+    soldLabel: '12พัน+ sold',
+    rating: 4.8,
+    source: 'lazada',
+    productUrl: 'https://www.lazada.co.th/products/waterproof-laptop-backpack-i9824901122.html',
+    imageUrl: 'https://images.unsplash.com/photo-1553062407-98eeb64c6a62?auto=format&fit=crop&w=600&q=80',
+    badgeColor: '#4f46e5',
+    highlights: ['ใส่โน้ตบุ๊ก 15.6 นิ้วและของใช้ครบ', 'ผ้ากันน้ำทำความสะอาดง่าย', 'มีพอร์ต USB ด้านข้างชาร์จสะดวก'],
+    favorite: false,
+    addedProductId: null,
+  },
+  {
+    id: 'mk-116',
+    externalProductId: '774102938',
+    rank: 16,
+    title: 'ไฟ LED ถ่ายคอนเทนต์พกพา ปรับสีได้ 3 โทน แบตในตัว ติดมือถือได้',
+    description: 'ไฟเสริมสำหรับครีเอเตอร์สายป้ายยาและไลฟ์สด ปรับอุณหภูมิแสงอุ่น-ขาวได้ 3 ระดับ ชาร์จ Type-C',
+    category: 'อุปกรณ์อิเล็กทรอนิกส์และไอที',
+    price: 279,
+    commissionRate: 17,
+    monthlySales: 15100,
+    soldLabel: '15พัน+ sold',
+    rating: 4.9,
+    source: 'facebook',
+    productUrl: 'https://www.facebook.com/marketplace/item/774102938',
+    imageUrl: 'https://images.unsplash.com/photo-1516035069371-29a1b244cc32?auto=format&fit=crop&w=600&q=80',
+    badgeColor: '#d97706',
+    highlights: ['ช่วยให้คลิปขายสินค้าสว่างผิวสวยทันที', 'ปรับความสว่างและโทนสีได้ละเอียด', 'พกง่ายชาร์จ USB-C'],
     favorite: false,
     addedProductId: null,
   },
@@ -648,7 +740,7 @@ export function createInitialDatabase(mcpToken: string): StudioDatabase {
         commissionRate: 14,
         monthlySales: 54200,
         soldLabel: '50พัน+ sold',
-        affiliateUrl: 'https://www.tiktok.com',
+        affiliateUrl: 'https://shop.tiktok.com/view/product/1733247433193523056?region=TH',
         sourcePlatform: 'tiktok',
         description: 'พัดลมพกพาพลังเทอร์โบ ปรับความแรงละเอียด 1-100 ระดับ หน้าจอดิจิทัลบอกแบต ชาร์จเร็ว Type-C',
         sellingPoints: [
@@ -656,7 +748,7 @@ export function createInitialDatabase(mcpToken: string): StudioDatabase {
           'ปรับได้ละเอียด 100 ระดับ พร้อมจอ LED',
           'แบต 4000mAh พกเที่ยวได้ทั้งวัน',
         ],
-        images: [],
+        images: ['https://images.unsplash.com/photo-1585771724684-38269d6639fd?auto=format&fit=crop&w=600&q=80'],
         mainImageIndex: 0,
         favorite: true,
         aiCategorized: true,
@@ -683,5 +775,109 @@ export function createInitialDatabase(mcpToken: string): StudioDatabase {
       },
     ],
     settings: createDefaultSettings(mcpToken),
+  };
+}
+
+/**
+ * Safely migrates & backfills older localStorage / JSON studio databases so
+ * missing fields (description, externalProductId, imageUrl, affiliateUrl, rank)
+ * can never cause runtime crashes and always receive upgraded catalog data.
+ */
+export function migrateStudioDatabase(
+  parsed: Partial<StudioDatabase>,
+  fallbackToken: string,
+): StudioDatabase {
+  const defaults = createInitialDatabase(parsed.settings?.mcpToken || fallbackToken);
+  const mergedSettings = {
+    ...createDefaultSettings(parsed.settings?.mcpToken || fallbackToken),
+    ...(parsed.settings || {}),
+    llm: {
+      ...defaults.settings.llm,
+      ...(parsed.settings?.llm || {}),
+      providers: {
+        ...defaults.settings.llm.providers,
+        ...(parsed.settings?.llm?.providers || {}),
+      },
+    },
+  };
+
+  // Merge market items by ID or title: keep user's favorite & addedProductId while upgrading photos/links/fields
+  const oldMarketList = Array.isArray(parsed.market) ? parsed.market : [];
+  const existingMarketById = new Map(oldMarketList.map((m) => [m.id, m]));
+  const mergedMarket = DEFAULT_MARKET_PRODUCTS.map((defItem) => {
+    const old =
+      existingMarketById.get(defItem.id) ||
+      oldMarketList.find((m) => m.title && defItem.title.startsWith(m.title.slice(0, 18)));
+    if (!old) return { ...defItem };
+    return {
+      ...defItem,
+      favorite: typeof old.favorite === 'boolean' ? old.favorite : defItem.favorite,
+      addedProductId: old.addedProductId ?? null,
+    };
+  });
+  for (const old of oldMarketList) {
+    // Drop obsolete v1 built-in seeds (mk-*) that are superseded by DEFAULT_MARKET_PRODUCTS
+    if (/^mk-/i.test(old.id || '')) continue;
+    if (!mergedMarket.some((d) => d.id === old.id)) {
+      mergedMarket.push({
+        ...old,
+        externalProductId: old.externalProductId || old.id,
+        rank: old.rank ?? mergedMarket.length + 1,
+        description: old.description || (old.highlights || []).join(' • '),
+        soldLabel: old.soldLabel || `${old.monthlySales || 0} sold`,
+        productUrl:
+          old.productUrl && !old.productUrl.includes('example.com')
+            ? old.productUrl
+            : 'https://shopee.co.th/search?keyword=' + encodeURIComponent(old.title || 'สินค้าขายดี'),
+        imageUrl:
+          old.imageUrl ||
+          'https://images.unsplash.com/photo-1585771724684-38269d6639fd?auto=format&fit=crop&w=600&q=80',
+      });
+    }
+  }
+
+  // Backfill product images, externalProductId, and affiliate links from matching market items
+  const mergedProducts = (Array.isArray(parsed.products) ? parsed.products : defaults.products).map(
+    (prod) => {
+      const matched = mergedMarket.find(
+        (m) =>
+          (prod.externalProductId && m.externalProductId === prod.externalProductId) ||
+          m.title === prod.name ||
+          (prod.name && m.title.includes(prod.name.slice(0, 16))) ||
+          (prod.shortName && m.title.includes(prod.shortName.slice(0, 12))),
+      );
+      const hasValidLink =
+        prod.affiliateUrl &&
+        prod.affiliateUrl !== 'https://www.tiktok.com' &&
+        prod.affiliateUrl !== 'https://shopee.co.th' &&
+        prod.affiliateUrl !== 'https://www.lazada.co.th' &&
+        prod.affiliateUrl !== 'https://www.facebook.com' &&
+        !prod.affiliateUrl.includes('example.com');
+      return {
+        ...prod,
+        externalProductId: prod.externalProductId || matched?.externalProductId || prod.id,
+        description: prod.description || matched?.description || '',
+        soldLabel: prod.soldLabel || matched?.soldLabel || '',
+        monthlySales: prod.monthlySales ?? matched?.monthlySales ?? 0,
+        affiliateUrl: hasValidLink
+          ? prod.affiliateUrl
+          : matched?.productUrl || prod.affiliateUrl || '',
+        images:
+          Array.isArray(prod.images) && prod.images.length > 0
+            ? prod.images
+            : matched?.imageUrl
+              ? [matched.imageUrl]
+              : [],
+      };
+    },
+  );
+
+  return {
+    ...defaults,
+    ...parsed,
+    version: 2,
+    market: mergedMarket,
+    products: mergedProducts,
+    settings: mergedSettings,
   };
 }

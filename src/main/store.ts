@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import os from 'node:os';
-import { createDefaultSettings, createInitialDatabase } from '@shared/defaults';
+import { createInitialDatabase, migrateStudioDatabase } from '@shared/defaults';
 import type { HistoryEntry, StudioDatabase } from '@shared/types';
 
 export function newId(prefix: string): string {
@@ -59,24 +59,7 @@ export class StudioStore {
       if (fs.existsSync(this.dbPath)) {
         const raw = fs.readFileSync(this.dbPath, 'utf-8');
         const parsed = JSON.parse(raw) as Partial<StudioDatabase>;
-        const defaults = createInitialDatabase(generateToken());
-        const mergedSettings = {
-          ...createDefaultSettings(parsed.settings?.mcpToken || generateToken()),
-          ...(parsed.settings || {}),
-          llm: {
-            ...defaults.settings.llm,
-            ...(parsed.settings?.llm || {}),
-            providers: {
-              ...defaults.settings.llm.providers,
-              ...(parsed.settings?.llm?.providers || {}),
-            },
-          },
-        };
-        return {
-          ...defaults,
-          ...parsed,
-          settings: mergedSettings,
-        };
+        return migrateStudioDatabase(parsed, generateToken());
       }
     } catch (err) {
       console.error('[SellClip Store] Failed to read db, starting fresh:', err);

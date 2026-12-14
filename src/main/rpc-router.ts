@@ -369,9 +369,27 @@ export class StudioRpcRouter {
           }
         }
 
-        // 2. Sync platform catalog items from Market hub (for 'market_sync', 'all', or when no live session items returned)
+        // 2. Sync platform catalog items from Market hub (with optional keyword & sort)
         if (addedCount === 0 && (mode === 'market_sync' || platform === 'all' || !sessionOpened)) {
-          const matching = state.market.filter((m) => platform === 'all' || m.source === platform);
+          const keyword = typeof p.keyword === 'string' ? p.keyword.trim().toLowerCase() : '';
+          const sortMode = typeof p.sort === 'string' ? p.sort : 'sales';
+          const limit = Math.max(1, Math.min(50, Number(p.limit || 20)));
+          let matching = state.market.filter((m) => platform === 'all' || m.source === platform);
+          if (keyword) {
+            matching = matching.filter((m) =>
+              `${m.title || ''} ${m.description || ''} ${m.category || ''} ${m.externalProductId || ''}`
+                .toLowerCase()
+                .includes(keyword),
+            );
+          }
+          matching = [...matching]
+            .sort((a, b) =>
+              sortMode === 'commission'
+                ? b.commissionRate - a.commissionRate
+                : (b.monthlySales || 0) - (a.monthlySales || 0),
+            )
+            .slice(0, limit);
+
           this.store.update((d) => {
             for (const mk of matching) {
               const exists = d.products.find(
@@ -382,6 +400,8 @@ export class StudioRpcRouter {
                 exists.commissionRate = mk.commissionRate;
                 exists.monthlySales = mk.monthlySales;
                 exists.soldLabel = mk.soldLabel;
+                if (!exists.affiliateUrl && mk.productUrl) exists.affiliateUrl = mk.productUrl;
+                if ((!exists.images || exists.images.length === 0) && mk.imageUrl) exists.images = [mk.imageUrl];
                 exists.updatedAt = now;
                 updatedCount++;
               } else {
@@ -399,11 +419,11 @@ export class StudioRpcRouter {
                   sourcePlatform: mk.source,
                   accountId,
                   description: mk.description,
-                  sellingPoints: [...mk.highlights],
+                  sellingPoints: [...(mk.highlights || [])],
                   images: mk.imageUrl ? [mk.imageUrl] : [],
                   mainImageIndex: 0,
                   favorite: false,
-                  aiCategorized: false,
+                  aiCategorized: true,
                   aiRenamed: false,
                   createdAt: now,
                   updatedAt: now,
