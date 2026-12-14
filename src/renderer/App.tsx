@@ -1,0 +1,88 @@
+import React from 'react';
+import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { StudioProvider, useStudio } from '@renderer/lib/store';
+import { Layout } from '@renderer/components/Layout';
+import { DashboardPage } from '@renderer/pages/DashboardPage';
+import { AccountsPage } from '@renderer/pages/AccountsPage';
+import { LlmPage } from '@renderer/pages/LlmPage';
+import { MarketPage } from '@renderer/pages/MarketPage';
+import { ProductsPage } from '@renderer/pages/ProductsPage';
+import { PresentersPage } from '@renderer/pages/PresentersPage';
+import { StylesPage } from '@renderer/pages/StylesPage';
+import { WatermarksPage } from '@renderer/pages/WatermarksPage';
+import { CreatePage } from '@renderer/pages/CreatePage';
+import { LibraryPage } from '@renderer/pages/LibraryPage';
+import { EditingPage } from '@renderer/pages/EditingPage';
+import { PostPlatformPage } from '@renderer/pages/PostPlatformPage';
+import { HistoryPage } from '@renderer/pages/HistoryPage';
+import { McpPage } from '@renderer/pages/McpPage';
+import { GuidePage } from '@renderer/pages/GuidePage';
+import { SettingsPage } from '@renderer/pages/SettingsPage';
+
+const AppRoutes: React.FC = () => {
+  const { loading, error, refresh } = useStudio();
+
+  if (loading) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-[var(--studio-bg)]">
+        <div className="text-center">
+          <div className="mx-auto h-9 w-9 animate-spin rounded-full border-3 border-teal-600 border-t-transparent" />
+          <p className="mt-3 text-sm font-medium text-[var(--studio-muted)]">
+            Starting SellClip Studio...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-[var(--studio-bg)] p-6">
+        <div className="max-w-md rounded-2xl border border-rose-500/30 bg-[var(--studio-surface)] p-6 text-center shadow-lg">
+          <h2 className="text-base font-bold text-rose-600">Unable to connect to Studio Engine</h2>
+          <p className="mt-2 text-xs text-[var(--studio-muted)]">{error}</p>
+          <button
+            onClick={() => void refresh()}
+            className="mt-4 rounded-xl bg-teal-600 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-700 cursor-pointer"
+          >
+            Retry Connection
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <Layout>
+      <Routes>
+        <Route path="/" element={<DashboardPage />} />
+        <Route path="/accounts" element={<AccountsPage />} />
+        <Route path="/llm" element={<LlmPage />} />
+        <Route path="/market" element={<MarketPage />} />
+        <Route path="/products" element={<ProductsPage />} />
+        <Route path="/presenters" element={<PresentersPage />} />
+        <Route path="/styles" element={<StylesPage />} />
+        <Route path="/watermarks" element={<WatermarksPage />} />
+        <Route path="/create" element={<CreatePage />} />
+        <Route path="/library" element={<LibraryPage />} />
+        <Route path="/editing" element={<EditingPage />} />
+        <Route path="/post/tiktok" element={<PostPlatformPage platform="tiktok" />} />
+        <Route path="/post/facebook" element={<PostPlatformPage platform="facebook" />} />
+        <Route path="/post/shopee" element={<PostPlatformPage platform="shopee" />} />
+        <Route path="/history" element={<HistoryPage />} />
+        <Route path="/mcp" element={<McpPage />} />
+        <Route path="/guide" element={<GuidePage />} />
+        <Route path="/settings" element={<SettingsPage />} />
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </Layout>
+  );
+};
+
+export const App: React.FC = () => (
+  <StudioProvider>
+    <HashRouter>
+      <AppRoutes />
+    </HashRouter>
+  </StudioProvider>
+);

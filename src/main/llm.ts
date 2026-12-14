@@ -1,0 +1,372 @@
+import type {
+  LlmConfig,
+  LlmProviderId,
+  PostPlatform,
+  PresenterProfile,
+  ProductItem,
+  StylePreset,
+} from '@shared/types';
+
+export interface LlmTestResult {
+  ok: boolean;
+  provider: LlmProviderId;
+  model: string;
+  latencyMs: number;
+  message: string;
+}
+
+const DEFAULT_MODELS: Record<LlmProviderId, string[]> = {
+  openai: ['gpt-4o-mini', 'gpt-4.1-mini', 'gpt-4o'],
+  gemini: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+  anthropic: ['claude-3-5-haiku-latest', 'claude-3-7-sonnet-latest', 'claude-sonnet-4-0'],
+  openrouter: [
+    'google/gemini-2.5-flash',
+    'openai/gpt-4o-mini',
+    'anthropic/claude-3.5-haiku',
+    'meta-llama/llama-3.3-70b-instruct',
+  ],
+  custom: ['llama3.2', 'qwen2.5', 'gemma3'],
+};
+
+export function getSuggestedModels(provider: LlmProviderId): string[] {
+  return DEFAULT_MODELS[provider] ?? [];
+}
+
+export async function callLlmText(
+  config: LlmConfig,
+  systemPrompt: string,
+  userPrompt: string,
+): Promise<string | null> {
+  const provider = config.activeProvider;
+  const entry = config.providers[provider];
+  if (!entry) return null;
+  if (provider !== 'custom' && !entry.apiKey.trim()) {
+    return null;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30000);
+
+  try {
+    if (provider === 'gemini') {
+      const base = (entry.baseUrl || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, '');
+      const url = `${base}/models/${encodeURIComponent(entry.model)}:generateContent?key=${encodeURIComponent(entry.apiKey.trim())}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+          generationConfig: { temperature: 0.7 },
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(`Gemini HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      }
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      return data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || null;
+    }
+
+    if (provider === 'anthropic') {
+      const base = (entry.baseUrl || 'https://api.anthropic.com').replace(/\/$/, '');
+      const url = base.endsWith('/v1/messages') ? base : `${base}/v1/messages`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': entry.apiKey.trim(),
+          'anthropic-version': '2023-06-01',
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: entry.model,
+          max_tokens: 900,
+          system: systemPrompt,
+          messages: [{ role: 'user', content: userPrompt }],
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(`Anthropic HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      }
+      const data = (await res.json()) as {
+        content?: Array<{ type: string; text?: string }>;
+      };
+      return data.content?.find((c) => c.type === 'text')?.text?.trim() || null;
+    }
+
+    // OpenAI / OpenRouter / Custom OpenAI-compatible
+    const base = (entry.baseUrl || 'https://api.openai.com/v1').replace(/\/$/, '');
+    const url = `${base}/chat/completions`;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (entry.apiKey.trim()) {
+      headers.Authorization = `Bearer ${entry.apiKey.trim()}`;
+    }
+    if (provider === 'openrouter') {
+      headers['HTTP-Referer'] = 'https://sellclip.local';
+      headers['X-Title'] = 'SellClip Studio';
+    }
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: entry.model,
+        temperature: 0.7,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`LLM HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    }
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    return data.choices?.[0]?.message?.content?.trim() || null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function testLlmConnection(config: LlmConfig): Promise<LlmTestResult> {
+  const provider = config.activeProvider;
+  const entry = config.providers[provider];
+  const start = Date.now();
+  if (provider !== 'custom' && !entry.apiKey.trim()) {
+    return {
+      ok: false,
+      provider,
+      model: entry.model,
+      latencyMs: 0,
+      message: 'API key is empty. Add your key or use Custom/Ollama local endpoint.',
+    };
+  }
+  try {
+    const reply = await callLlmText(
+      config,
+      'Reply briefly with "OK".',
+      'Connection check from SellClip Studio.',
+    );
+    return {
+      ok: Boolean(reply),
+      provider,
+      model: entry.model,
+      latencyMs: Date.now() - start,
+      message: reply ? `Connected: "${reply.slice(0, 60)}"` : 'Empty response received',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      provider,
+      model: entry.model,
+      latencyMs: Date.now() - start,
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function generateCreativePromptAndScript(
+  config: LlmConfig,
+  product: ProductItem | null,
+  presenter: PresenterProfile | null,
+  style: StylePreset | null,
+  language: 'th' | 'en',
+): Promise<{ prompt: string; script: string; hookText: string; usedLlm: boolean }> {
+  const productName = product?.shortName || product?.name || 'Trending Affiliate Product';
+  const points = product?.sellingPoints?.length
+    ? product.sellingPoints.join('; ')
+    : product?.description || 'High quality everyday essential';
+  const styleDesc = style ? `${style.name} (${style.audioMode})` : 'Authentic UGC Review';
+  const presenterDesc = presenter?.promptDescriptor || 'Friendly Thai content creator';
+
+  // Deterministic clean-room fallback
+  const basePrompt = (
+    style?.promptTemplate ||
+    'Vertical 9:16 crisp handheld product showcase of {{product}} highlighting {{selling_point}}, natural lighting.'
+  )
+    .replaceAll('{{product}}', productName)
+    .replaceAll('{{selling_point}}', product?.sellingPoints?.[0] || 'daily convenience')
+    .concat(` Presenter: ${presenterDesc}. Realistic motion, clean focus.`);
+
+  const fallbackHook =
+    language === 'th'
+      ? `ของมันต้องมี! ${productName} คุ้มเกินราคา`
+      : `Must-Have Find: ${productName}`;
+
+  const fallbackScript =
+    language === 'th'
+      ? [
+          `[0-2วิ Hook] ใครยังไม่มี ${productName} บอกเลยพลาดมาก!`,
+          `[2-5วิ จุดเด่น] ${product?.sellingPoints?.[0] || 'ใช้งานง่าย สะดวกสุดๆ'} แถม ${product?.sellingPoints?.[1] || 'คุณภาพเกินราคา'}`,
+          `[5-8วิ CTA] ราคาแค่ ${product?.price ? `${product.price} บาท` : 'หลักร้อย'} พิกัดปักไว้ที่ตะกร้าซ้ายล่าง กดก่อนหมดโปรนะ!`,
+        ].join('\n')
+      : [
+          `[0-2s Hook] Wait until you see how good this ${productName} actually is!`,
+          `[2-5s Value] ${points}`,
+          `[5-8s CTA] Tap the product link below before the deal ends.`,
+        ].join('\n');
+
+  try {
+    const raw = await callLlmText(
+      config,
+      'You are an expert Thai affiliate short-video director. Return strictly valid JSON with keys: "hookText", "prompt" (English cinematic video prompt for AI video generators), and "script" (short 8-second Thai voiceover script with timing cues).',
+      `Product: ${productName}\nPrice: ${product?.price ?? 0} THB\nHighlights: ${points}\nStyle: ${styleDesc}\nPresenter: ${presenterDesc}\nOutput language for hookText & script: ${language === 'th' ? 'Thai' : 'English'}.`,
+    );
+    if (raw) {
+      const jsonMatch = raw.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0]) as {
+          hookText?: string;
+          prompt?: string;
+          script?: string;
+        };
+        if (parsed.prompt && parsed.script) {
+          return {
+            hookText: parsed.hookText || fallbackHook,
+            prompt: parsed.prompt,
+            script: parsed.script,
+            usedLlm: true,
+          };
+        }
+      }
+    }
+  } catch {
+    // Graceful fallback to template generator
+  }
+
+  return {
+    prompt: basePrompt,
+    script: fallbackScript,
+    hookText: fallbackHook,
+    usedLlm: false,
+  };
+}
+
+export async function generatePlatformCaption(
+  config: LlmConfig,
+  platform: PostPlatform,
+  product: ProductItem | null,
+  videoTitle: string,
+): Promise<{ caption: string; hashtags: string[]; firstComment: string; usedLlm: boolean }> {
+  const name = product?.shortName || product?.name || videoTitle;
+  const priceText = product?.price ? `${product.price} บาท` : 'ราคาคุ้มมาก';
+  const point1 = product?.sellingPoints?.[0] || 'ใช้ดีจริงจนต้องบอกต่อ';
+  const point2 = product?.sellingPoints?.[1] || 'คุ้มเกินราคา';
+
+  const platformTagMap: Record<PostPlatform, string[]> = {
+    tiktok: ['#ป้ายยาTikTok', '#รีวิวของดี', '#ของมันต้องมี', '#ปักตะกร้า', '#TikTokShopTH'],
+    facebook: ['#รีวิวใช้จริง', '#ป้ายยาของดี', '#โปรเด็ด', '#ReelsTH', '#ช้อปคุ้ม'],
+    shopee: ['#ShopeeVideo', '#ป้ายยาShopee', '#ของดีบอกต่อ', '#รีวิวช้อปปี้', '#ส่งฟรี'],
+  };
+
+  const fallbackCaption =
+    platform === 'tiktok'
+      ? `ป้ายยาแรงมาก! ${name} แค่ ${priceText} ✨ ${point1} + ${point2} กดตะกร้าเหลืองซ้ายล่างได้เลยก่อนของหมด!`
+      : platform === 'shopee'
+        ? `ใช้จริงแล้วชอบมาก ${name} (${priceText}) 🔥 ${point1} คุ้มสุดๆ กดส้มด้านล่างเก็บโค้ดส่งฟรีได้เลย!`
+        : `รีวิวตรงไปตรงมา ${name} ราคา ${priceText} 💡 ${point1} และ ${point2} ใครกำลังหาอยู่แปะพิกัดไว้ในคอมเมนต์แรกนะครับ`;
+
+  const fallbackComment = product?.affiliateUrl
+    ? `พิกัดสินค้าอยู่ตรงนี้ครับ 👉 ${product.affiliateUrl}`
+    : `สนใจดูพิกัดและโปรล่าสุดได้ที่ลิงก์หน้าโปรไฟล์ครับ`;
+
+  try {
+    const raw = await callLlmText(
+      config,
+      `You are a Thai affiliate copywriter for ${platform}. Return strictly JSON with keys: "caption" (punchy Thai caption), "hashtags" (array of 5 Thai/English hashtags starting with #), "firstComment" (engaging pinned comment with CTA).`,
+      `Platform: ${platform}\nProduct: ${name}\nPrice: ${priceText}\nPoints: ${point1}; ${point2}\nAffiliate URL: ${product?.affiliateUrl || 'N/A'}`,
+    );
+    if (raw) {
+      const jsonMatch = raw.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0]) as {
+          caption?: string;
+          hashtags?: string[];
+          firstComment?: string;
+        };
+        if (parsed.caption) {
+          return {
+            caption: parsed.caption,
+            hashtags: Array.isArray(parsed.hashtags) && parsed.hashtags.length ? parsed.hashtags : platformTagMap[platform],
+            firstComment: parsed.firstComment || fallbackComment,
+            usedLlm: true,
+          };
+        }
+      }
+    }
+  } catch {
+    // fallback
+  }
+
+  return {
+    caption: fallbackCaption,
+    hashtags: platformTagMap[platform],
+    firstComment: fallbackComment,
+    usedLlm: false,
+  };
+}
+
+export async function suggestProductImprovements(
+  config: LlmConfig,
+  product: ProductItem,
+): Promise<{ shortName: string; category: string; sellingPoints: string[]; usedLlm: boolean }> {
+  const cleanShort = product.name.trim().slice(0, 38);
+  const guessCategory = /เซรั่ม|กันแดด|ครีม|ลิป|ผิว/i.test(product.name)
+    ? 'Beauty'
+    : /เสื้อ|กางเกง|ชุด|รองเท้า|กระเป๋า/i.test(product.name)
+      ? 'Fashion'
+      : /พัดลม|ไฟ|หูฟัง|สายชาร์จ|มือถือ/i.test(product.name)
+        ? 'Gadgets'
+        : 'Home & Living';
+
+  const fallbackPoints = product.sellingPoints.length
+    ? product.sellingPoints
+    : [
+        'ดีไซน์ใช้งานง่าย ตอบโจทย์ชีวิตประจำวัน',
+        'วัสดุแข็งแรง คุ้มค่าเมื่อเทียบกับราคา',
+        'เหมาะสำหรับรีวิวสั้น 8-15 วินาทีปิดการขายไว',
+      ];
+
+  try {
+    const raw = await callLlmText(
+      config,
+      'Return strictly JSON: {"shortName": "concise Thai hook product name <= 32 chars", "category": "Gadgets|Beauty|Home & Living|Fashion|Creator Gear|Food & Drink", "sellingPoints": ["point 1", "point 2", "point 3"]}.',
+      `Product Name: ${product.name}\nDescription: ${product.description}\nPrice: ${product.price} THB`,
+    );
+    if (raw) {
+      const m = raw.match(/\{[\s\S]*\}/);
+      if (m) {
+        const parsed = JSON.parse(m[0]) as {
+          shortName?: string;
+          category?: string;
+          sellingPoints?: string[];
+        };
+        return {
+          shortName: parsed.shortName || cleanShort,
+          category: parsed.category || guessCategory,
+          sellingPoints:
+            Array.isArray(parsed.sellingPoints) && parsed.sellingPoints.length
+              ? parsed.sellingPoints
+              : fallbackPoints,
+          usedLlm: true,
+        };
+      }
+    }
+  } catch {
+    // fallback
+  }
+
+  return {
+    shortName: cleanShort,
+    category: guessCategory,
+    sellingPoints: fallbackPoints,
+    usedLlm: false,
+  };
+}

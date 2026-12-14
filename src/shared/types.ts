@@ -1,0 +1,328 @@
+export type PlatformId = 'google_flow' | 'meta_ai' | 'tiktok' | 'facebook' | 'shopee' | 'lazada';
+
+export type ProductSourcePlatform = 'tiktok' | 'shopee' | 'lazada' | 'facebook' | 'manual';
+
+export type LlmProviderId = 'openai' | 'gemini' | 'anthropic' | 'openrouter' | 'custom';
+
+export type WatermarkAnimationMode =
+  | 'static'
+  | 'blink'
+  | 'fade'
+  | 'move'
+  | 'bounce'
+  | 'random';
+
+export type WatermarkDirection = 'ltr' | 'rtl' | 'ttb' | 'btt';
+
+export type VideoStatus = 'draft' | 'ready' | 'edited' | 'posted' | 'rejected';
+
+export type GenerationEngine = 'local_motion' | 'google_flow' | 'meta_ai';
+
+export type GenerationStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export type PostPlatform = 'tiktok' | 'facebook' | 'shopee';
+
+export type PostStatus = 'draft' | 'scheduled' | 'publishing' | 'published' | 'failed';
+
+export type SfxType = 'click' | 'pop' | 'ding' | 'whoosh' | 'riser';
+
+export interface StudioAccount {
+  id: string;
+  platform: PlatformId;
+  label: string;
+  handle: string;
+  status: 'connected' | 'disconnected' | 'needs_login';
+  lastCheckedAt: string | null;
+  notes: string;
+  createdAt: string;
+}
+
+export interface ProductItem {
+  id: string;
+  externalProductId?: string;
+  name: string;
+  shortName: string;
+  category: string;
+  price: number;
+  commissionRate: number;
+  monthlySales?: number;
+  soldLabel?: string;
+  affiliateUrl: string;
+  sourcePlatform: ProductSourcePlatform;
+  accountId?: string | null;
+  description: string;
+  sellingPoints: string[];
+  images: string[];
+  mainImageIndex: number;
+  favorite: boolean;
+  aiCategorized?: boolean;
+  aiRenamed?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MarketProduct {
+  id: string;
+  externalProductId: string;
+  rank: number;
+  title: string;
+  description: string;
+  category: string;
+  price: number;
+  commissionRate: number;
+  monthlySales: number;
+  soldLabel: string;
+  rating: number;
+  source: ProductSourcePlatform;
+  productUrl: string;
+  imageUrl?: string;
+  badgeColor: string;
+  highlights: string[];
+  favorite: boolean;
+  addedProductId: string | null;
+}
+
+export interface PresenterProfile {
+  id: string;
+  name: string;
+  role: string;
+  gender: 'female' | 'male' | 'neutral';
+  ageRange: string;
+  tone: string;
+  wardrobe: string;
+  promptDescriptor: string;
+  avatarUrl: string | null;
+  accentColor: string;
+  favorite: boolean;
+  createdAt: string;
+}
+
+export interface StylePreset {
+  id: string;
+  emoji?: string;
+  name: string;
+  nameTh: string;
+  category: 'ugc' | 'product' | 'fashion' | 'promo' | 'silent';
+  audioMode: 'talking' | 'voiceover' | 'silent';
+  aspectRatio: '9:16' | '16:9' | '1:1';
+  durationSec?: number;
+  description: string;
+  imagePromptTemplate?: string;
+  promptTemplate: string;
+  gradient: [string, string];
+  badge: string;
+  favorite: boolean;
+  builtIn: boolean;
+}
+
+export interface WatermarkPreset {
+  id: string;
+  accountId?: string | null;
+  name: string;
+  kind: 'text' | 'image';
+  text: string;
+  imagePath: string | null;
+  fontFamily: string;
+  fontSize: number;
+  fontWeight: number;
+  shadowEnabled?: boolean;
+  color: string;
+  strokeColor: string;
+  strokeWidth: number;
+  boxEnabled: boolean;
+  boxColor: string;
+  boxOpacity: number;
+  padding?: number;
+  opacity: number;
+  positionX: number; // 0-100 percentage
+  positionY: number; // 0-100 percentage
+  animation: WatermarkAnimationMode;
+  direction: WatermarkDirection;
+  speed: number; // 1-10
+  scale: number; // 0.3-2.5
+  showSec?: number;
+  hideSec?: number;
+  delaySec?: number;
+  fadeInSec?: number;
+  fadeOutSec?: number;
+  randomIntervalSec?: number;
+  randomTransition?: 'cut' | 'slide';
+  randomSeed?: number;
+  loop?: boolean;
+  createdAt: string;
+}
+
+export interface GenerationJob {
+  id: string;
+  productId: string | null;
+  presenterId: string | null;
+  styleId: string | null;
+  watermarkId: string | null;
+  accountId: string | null;
+  engine: GenerationEngine;
+  aspectRatio: '9:16' | '16:9' | '1:1';
+  durationSec: number;
+  sceneDurationSec?: number;
+  sceneCount?: number;
+  noLaugh?: boolean;
+  autoEdit?: boolean;
+  count: number;
+  imagePrompt?: string;
+  prompt: string;
+  script: string;
+  hookText: string;
+  status: GenerationStatus;
+  progress: number;
+  stageMessage: string;
+  outputVideoIds: string[];
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SubtitleCue {
+  id: string;
+  startSec: number;
+  endSec: number;
+  text: string;
+  highlightWord?: string;
+}
+
+export interface SfxCue {
+  id: string;
+  timeSec: number;
+  type: SfxType;
+  volume: number; // 0.1 - 1.0
+}
+
+export interface EditSpec {
+  hookBanner: string;
+  hookDurationSec: number;
+  subtitleFont: string;
+  subtitleSize: number;
+  subtitleColor: string;
+  subtitleAccentColor: string;
+  subtitlePosition: 'bottom' | 'center' | 'top';
+  subtitles: SubtitleCue[];
+  sfxCues: SfxCue[];
+  trimStartSec: number;
+  trimEndSec: number;
+  playbackSpeed: number;
+  watermarkId: string | null;
+}
+
+export interface VideoItem {
+  id: string;
+  title: string;
+  productId: string | null;
+  generationId: string | null;
+  filePath: string;
+  originalFilePath: string | null;
+  posterPath: string | null;
+  durationSec: number;
+  width: number;
+  height: number;
+  fileSizeBytes: number;
+  status: VideoStatus;
+  watermarkAppliedId: string | null;
+  editSpec: EditSpec | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PostItem {
+  id: string;
+  platform: PostPlatform;
+  accountId: string | null;
+  videoId: string | null;
+  productId: string | null;
+  title: string;
+  caption: string;
+  hashtags: string[];
+  affiliateLink: string;
+  firstComment: string;
+  pinBasket?: boolean;
+  autoSound?: boolean;
+  linkPlacement?: 'caption' | 'comment';
+  scheduledAt: string | null;
+  status: PostStatus;
+  resultNote: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LlmConfig {
+  activeProvider: LlmProviderId;
+  providers: Record<
+    LlmProviderId,
+    {
+      apiKey: string;
+      baseUrl: string;
+      model: string;
+    }
+  >;
+}
+
+export interface StudioSettings {
+  language: 'th' | 'en';
+  theme: 'light' | 'dark';
+  ffmpegPath: string;
+  ffprobePath: string;
+  adbPath: string;
+  defaultAspectRatio: '9:16' | '16:9' | '1:1';
+  defaultDurationSec: number;
+  mcpEnabled: boolean;
+  mcpPort: number;
+  mcpToken: string;
+  llm: LlmConfig;
+}
+
+export interface HistoryEntry {
+  id: string;
+  kind: 'generation' | 'edit' | 'watermark' | 'post' | 'system';
+  title: string;
+  detail: string;
+  status: 'ok' | 'running' | 'error';
+  createdAt: string;
+}
+
+export interface StudioDatabase {
+  version: number;
+  accounts: StudioAccount[];
+  products: ProductItem[];
+  market: MarketProduct[];
+  presenters: PresenterProfile[];
+  styles: StylePreset[];
+  watermarks: WatermarkPreset[];
+  generations: GenerationJob[];
+  videos: VideoItem[];
+  posts: PostItem[];
+  history: HistoryEntry[];
+  settings: StudioSettings;
+}
+
+export interface McpStatus {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  endpoint: string;
+  token: string;
+  requestCount: number;
+  toolCount: number;
+}
+
+export interface SystemToolsStatus {
+  ffmpegAvailable: boolean;
+  ffmpegPath: string | null;
+  ffmpegVersion: string | null;
+  ffprobeAvailable: boolean;
+  ffprobePath: string | null;
+  adbAvailable: boolean;
+  adbPath: string | null;
+  dataDir: string;
+}
+
+export interface StudioEvent {
+  type: 'db-changed' | 'job-progress' | 'mcp-changed' | 'toast';
+  payload: unknown;
+}

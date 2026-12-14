@@ -1,0 +1,11 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "installCommand": "ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm install --no-audit --no-fund",
+  "buildCommand": "npm run build:renderer",
+  "outputDirectory": "dist/renderer",
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/$1" },
+    { "source": "/((?!api/|assets/).*)", "destination": "/index.html" }
+  ]
+}

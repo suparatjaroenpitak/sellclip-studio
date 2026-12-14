@@ -1,0 +1,540 @@
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { buildFfmpegWatermarkFilter } from '@shared/watermark-math';
+import type {
+  EditSpec,
+  SfxType,
+  SystemToolsStatus,
+  WatermarkPreset,
+} from '@shared/types';
+import type { StudioStore } from './store';
+
+const execFileAsync = promisify(execFile);
+
+export interface VideoProbeInfo {
+  durationSec: number;
+  width: number;
+  height: number;
+  fileSizeBytes: number;
+}
+
+async function resolveExecutable(customPath: string, commandName: string): Promise<string | null> {
+  const trimmed = customPath?.trim();
+  if (trimmed && fs.existsSync(trimmed)) {
+    return trimmed;
+  }
+
+  // Pure Node PATH scan using native Unicode filesystem APIs (avoids Windows `where` OEM codepage corruption on non-ASCII usernames)
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  const exts =
+    process.platform === 'win32'
+      ? ['', '.exe', '.cmd', '.bat']
+      : [''];
+
+  for (const dir of dirs) {
+    const cleanDir = dir.replace(/^"|"$/g, '');
+    for (const ext of exts) {
+      const candidate = path.join(cleanDir, `${commandName}${ext}`);
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      } catch {
+        // ignore inaccessible PATH entries
+      }
+    }
+  }
+
+  if (process.platform !== 'win32') {
+    try {
+      const { stdout } = await execFileAsync('which', [commandName]);
+      const first = stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .find(Boolean);
+      return first || null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export async function inspectSystemTools(store: StudioStore): Promise<SystemToolsStatus> {
+  const { settings } = store.getState();
+  const [ffmpegPath, ffprobePath, adbPath] = await Promise.all([
+    resolveExecutable(settings.ffmpegPath, 'ffmpeg'),
+    resolveExecutable(settings.ffprobePath, 'ffprobe'),
+    resolveExecutable(settings.adbPath, 'adb'),
+  ]);
+
+  let ffmpegVersion: string | null = null;
+  if (ffmpegPath) {
+    try {
+      const { stdout } = await execFileAsync(ffmpegPath, ['-version'], { windowsHide: true });
+      ffmpegVersion = stdout.split(/\r?\n/)[0]?.trim() || null;
+    } catch {
+      ffmpegVersion = null;
+    }
+  }
+
+  return {
+    ffmpegAvailable: Boolean(ffmpegPath),
+    ffmpegPath,
+    ffmpegVersion,
+    ffprobeAvailable: Boolean(ffprobePath),
+    ffprobePath,
+    adbAvailable: Boolean(adbPath),
+    adbPath,
+    dataDir: store.dataDir,
+  };
+}
+
+function runFfmpeg(ffmpegPath: string, args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(ffmpegPath, args, { windowsHide: true });
+    let stderr = '';
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf-8');
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`FFmpeg exited with code ${code}: ${stderr.slice(-400)}`));
+      }
+    });
+  });
+}
+
+export async function probeVideo(
+  store: StudioStore,
+  filePath: string,
+): Promise<VideoProbeInfo> {
+  const stat = fs.existsSync(filePath) ? fs.statSync(filePath) : null;
+  const fallback: VideoProbeInfo = {
+    durationSec: 8,
+    width: 720,
+    height: 1280,
+    fileSizeBytes: stat?.size ?? 0,
+  };
+
+  const tools = await inspectSystemTools(store);
+  if (!tools.ffprobePath) return fallback;
+
+  try {
+    const { stdout } = await execFileAsync(
+      tools.ffprobePath,
+      [
+        '-v',
+        'error',
+        '-select_streams',
+        'v:0',
+        '-show_entries',
+        'stream=width,height:format=duration',
+        '-of',
+        'json',
+        filePath,
+      ],
+      { windowsHide: true },
+    );
+    const parsed = JSON.parse(stdout) as {
+      streams?: Array<{ width?: number; height?: number }>;
+      format?: { duration?: string };
+    };
+    const stream = parsed.streams?.[0];
+    const duration = Number(parsed.format?.duration);
+    return {
+      width: stream?.width || fallback.width,
+      height: stream?.height || fallback.height,
+      durationSec: Number.isFinite(duration) && duration > 0 ? Math.round(duration * 10) / 10 : fallback.durationSec,
+      fileSizeBytes: stat?.size ?? 0,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export async function extractPosterFrame(
+  store: StudioStore,
+  videoPath: string,
+  videoId: string,
+): Promise<string | null> {
+  const tools = await inspectSystemTools(store);
+  if (!tools.ffmpegPath) return null;
+
+  const posterPath = path.join(store.getMediaDir('posters'), `${videoId}_${Date.now()}.jpg`);
+  try {
+    await runFfmpeg(tools.ffmpegPath, [
+      '-y',
+      '-ss',
+      '00:00:00.500',
+      '-i',
+      videoPath,
+      '-frames:v',
+      '1',
+      '-vf',
+      'scale=540:-2',
+      '-q:v',
+      '3',
+      posterPath,
+    ]);
+    return fs.existsSync(posterPath) ? posterPath : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Clean-room procedural WAV SFX generator (16-bit mono 44.1kHz PCM).
+ * Produces original synthesized audio without copying any external sound assets.
+ */
+export function ensureSynthesizedSfx(store: StudioStore, type: SfxType): string {
+  const outPath = path.join(store.getMediaDir('sfx'), `synth_${type}.wav`);
+  if (fs.existsSync(outPath)) return outPath;
+
+  const sampleRate = 44100;
+  const durations: Record<SfxType, number> = {
+    click: 0.08,
+    pop: 0.14,
+    ding: 0.55,
+    whoosh: 0.38,
+    riser: 0.85,
+  };
+  const dur = durations[type];
+  const sampleCount = Math.floor(sampleRate * dur);
+  const pcm = Buffer.alloc(sampleCount * 2);
+
+  let seed = 1337;
+  const noise = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed / 2147483647) * 2 - 1;
+  };
+
+  for (let i = 0; i < sampleCount; i++) {
+    const t = i / sampleRate;
+    const p = i / sampleCount;
+    let sample = 0;
+
+    if (type === 'click') {
+      const env = Math.exp(-t * 65);
+      sample = (Math.sin(2 * Math.PI * 1900 * t) * 0.65 + noise() * 0.35) * env;
+    } else if (type === 'pop') {
+      const freq = 260 + 520 * Math.exp(-t * 28);
+      const env = Math.sin(Math.PI * p) * Math.exp(-t * 14);
+      sample = Math.sin(2 * Math.PI * freq * t) * env;
+    } else if (type === 'ding') {
+      const env = Math.exp(-t * 6.5);
+      sample =
+        (Math.sin(2 * Math.PI * 1046.5 * t) * 0.55 +
+          Math.sin(2 * Math.PI * 1567.98 * t) * 0.3 +
+          Math.sin(2 * Math.PI * 2093 * t) * 0.15) *
+        env;
+    } else if (type === 'whoosh') {
+      const env = Math.sin(Math.PI * p);
+      const sweep = Math.sin(2 * Math.PI * (180 + 600 * p) * t);
+      sample = (noise() * 0.55 + sweep * 0.45) * env * 0.7;
+    } else if (type === 'riser') {
+      const freq = 220 * Math.pow(3.5, p);
+      const env = Math.pow(p, 1.4) * (1 - Math.max(0, (p - 0.92) / 0.08));
+      sample = (Math.sin(2 * Math.PI * freq * t) * 0.7 + Math.sin(4 * Math.PI * freq * t) * 0.2) * env;
+    }
+
+    const clamped = Math.max(-0.98, Math.min(0.98, sample));
+    pcm.writeInt16LE(Math.round(clamped * 32767), i * 2);
+  }
+
+  // Write RIFF WAVE header
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16); // PCM chunk size
+  header.writeUInt16LE(1, 20); // PCM format
+  header.writeUInt16LE(1, 22); // Mono
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(pcm.length, 40);
+
+  fs.writeFileSync(outPath, Buffer.concat([header, pcm]));
+  return outPath;
+}
+
+/**
+ * Generates a real vertical/square/landscape showcase MP4 video locally using FFmpeg.
+ * Supports product image(s) with smooth Ken Burns zoom or procedural studio gradient + optional PNG overlay.
+ */
+export async function synthesizeLocalShowcaseVideo(
+  store: StudioStore,
+  options: {
+    outputId: string;
+    aspectRatio: '9:16' | '16:9' | '1:1';
+    durationSec: number;
+    imagePath?: string | null;
+    overlayPngPath?: string | null;
+    watermark?: WatermarkPreset | null;
+    watermarkPngPath?: string | null;
+  },
+): Promise<{ filePath: string; posterPath: string | null; info: VideoProbeInfo }> {
+  const tools = await inspectSystemTools(store);
+  if (!tools.ffmpegPath) {
+    throw new Error('FFmpeg is required for local video synthesis. Configure FFmpeg path in Settings.');
+  }
+
+  const dims =
+    options.aspectRatio === '16:9'
+      ? { w: 1280, h: 720 }
+      : options.aspectRatio === '1:1'
+        ? { w: 720, h: 720 }
+        : { w: 720, h: 1280 };
+
+  const fps = 30;
+  const dur = Math.max(3, Math.min(30, options.durationSec || 8));
+  const totalFrames = Math.round(dur * fps);
+  const outPath = path.join(store.getMediaDir('videos'), `${options.outputId}.mp4`);
+  const dingPath = ensureSynthesizedSfx(store, 'whoosh');
+
+  const inputs: string[] = [];
+  const filters: string[] = [];
+
+  if (options.imagePath && fs.existsSync(options.imagePath)) {
+    inputs.push('-loop', '1', '-i', options.imagePath);
+    filters.push(
+      `[0:v]scale=${dims.w * 2}:${dims.h * 2}:force_original_aspect_ratio=increase,crop=${dims.w * 2}:${dims.h * 2},zoompan=z='min(zoom+0.0012,1.22)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${totalFrames}:s=${dims.w}x${dims.h}:fps=${fps},format=yuv420p[base]`,
+    );
+  } else {
+    // Clean emerald-slate animated gradient background synthesized purely via FFmpeg
+    inputs.push('-f', 'lavfi', '-i', `color=c=#0f172a:s=${dims.w}x${dims.h}:r=${fps}:d=${dur}`);
+    filters.push(
+      `[0:v]geq=r='clip(16+28*sin(2*PI*(X/W*0.6+T*0.18))+18*(Y/H),0,255)':g='clip(78+45*sin(2*PI*(Y/H*0.5+T*0.22))+24*(1-X/W),0,255)':b='clip(86+40*cos(2*PI*(X/W*0.4-T*0.15))+25*(Y/H),0,255)',format=yuv420p[base]`,
+    );
+  }
+
+  let currentLabel = '[base]';
+  let nextInputIndex = 1;
+
+  // Optional Studio Hook / Card Overlay PNG rendered cleanly by renderer canvas
+  if (options.overlayPngPath && fs.existsSync(options.overlayPngPath)) {
+    inputs.push('-i', options.overlayPngPath);
+    filters.push(`${currentLabel}[${nextInputIndex}:v]overlay=0:0:shortest=1[withcard]`);
+    currentLabel = '[withcard]';
+    nextInputIndex++;
+  }
+
+  // Optional animated watermark PNG
+  if (options.watermark && options.watermarkPngPath && fs.existsSync(options.watermarkPngPath)) {
+    inputs.push('-loop', '1', '-i', options.watermarkPngPath);
+    const wmFilter = buildFfmpegWatermarkFilter(options.watermark)
+      .replace('[1:v]', `[${nextInputIndex}:v]`)
+      .replace('[0:v]', currentLabel)
+      .replace('[vout]', '[finalv]');
+    filters.push(wmFilter);
+    currentLabel = '[finalv]';
+    nextInputIndex++;
+  }
+
+  // Add subtle synthesized intro whoosh + ambient silence audio track so output has valid AAC audio
+  inputs.push('-i', dingPath);
+  const audioIdx = nextInputIndex;
+  filters.push(`[${audioIdx}:a]apad=whole_dur=${dur},volume=0.45[aout]`);
+
+  await runFfmpeg(tools.ffmpegPath, [
+    '-y',
+    ...inputs,
+    '-filter_complex',
+    filters.join(';'),
+    '-map',
+    currentLabel,
+    '-map',
+    '[aout]',
+    '-t',
+    String(dur),
+    '-c:v',
+    'libx264',
+    '-preset',
+    'veryfast',
+    '-pix_fmt',
+    'yuv420p',
+    '-c:a',
+    'aac',
+    '-b:a',
+    '128k',
+    '-movflags',
+    '+faststart',
+    outPath,
+  ]);
+
+  const info = await probeVideo(store, outPath);
+  const posterPath = await extractPosterFrame(store, outPath, options.outputId);
+  return { filePath: outPath, posterPath, info };
+}
+
+/**
+ * Burns an animated watermark PNG onto an existing video via FFmpeg overlay filter.
+ */
+export async function burnWatermarkOnVideo(
+  store: StudioStore,
+  sourceVideoPath: string,
+  preset: WatermarkPreset,
+  watermarkPngPath: string,
+  outputId: string,
+): Promise<{ filePath: string; posterPath: string | null; info: VideoProbeInfo }> {
+  const tools = await inspectSystemTools(store);
+  if (!tools.ffmpegPath) {
+    throw new Error('FFmpeg not found. Configure FFmpeg in Settings to burn watermarks.');
+  }
+  const outPath = path.join(store.getMediaDir('videos'), `${outputId}_wm_${Date.now()}.mp4`);
+  const filter = buildFfmpegWatermarkFilter(preset);
+
+  await runFfmpeg(tools.ffmpegPath, [
+    '-y',
+    '-i',
+    sourceVideoPath,
+    '-loop',
+    '1',
+    '-i',
+    watermarkPngPath,
+    '-filter_complex',
+    filter,
+    '-map',
+    '[vout]',
+    '-map',
+    '0:a?',
+    '-c:v',
+    'libx264',
+    '-preset',
+    'veryfast',
+    '-pix_fmt',
+    'yuv420p',
+    '-c:a',
+    'copy',
+    '-movflags',
+    '+faststart',
+    outPath,
+  ]);
+
+  const info = await probeVideo(store, outPath);
+  const posterPath = await extractPosterFrame(store, outPath, outputId);
+  return { filePath: outPath, posterPath, info };
+}
+
+/**
+ * Renders an edited video with trim, speed, optional Canvas-rendered subtitle/hook PNG overlays,
+ * and mixed synthesized SFX cues via pure FFmpeg (no proprietary Remotion license required!).
+ */
+export async function renderEditedVideo(
+  store: StudioStore,
+  sourceVideoPath: string,
+  videoId: string,
+  spec: EditSpec,
+  timedOverlays: Array<{ pngPath: string; startSec: number; endSec: number }>,
+): Promise<{ filePath: string; posterPath: string | null; info: VideoProbeInfo }> {
+  const tools = await inspectSystemTools(store);
+  if (!tools.ffmpegPath) {
+    throw new Error('FFmpeg not found. Configure FFmpeg in Settings to render edits.');
+  }
+
+  const outPath = path.join(store.getMediaDir('videos'), `${videoId}_edit_${Date.now()}.mp4`);
+  const speed = Math.max(0.5, Math.min(2.0, spec.playbackSpeed || 1));
+  const trimStart = Math.max(0, spec.trimStartSec || 0);
+  const trimEnd = spec.trimEndSec > trimStart ? spec.trimEndSec : 0;
+
+  const inputs: string[] = [];
+  if (trimStart > 0) {
+    inputs.push('-ss', trimStart.toFixed(3));
+  }
+  if (trimEnd > 0) {
+    inputs.push('-to', trimEnd.toFixed(3));
+  }
+  inputs.push('-i', sourceVideoPath);
+
+  const filters: string[] = [];
+  let vLabel = '[0:v]';
+
+  if (Math.abs(speed - 1) > 0.01) {
+    filters.push(`${vLabel}setpts=${(1 / speed).toFixed(4)}*PTS[vspd]`);
+    vLabel = '[vspd]';
+  }
+
+  let inputIdx = 1;
+  for (let i = 0; i < timedOverlays.length; i++) {
+    const ov = timedOverlays[i];
+    if (!fs.existsSync(ov.pngPath)) continue;
+    inputs.push('-i', ov.pngPath);
+    const nextLabel = `[vov${i}]`;
+    const s = Math.max(0, ov.startSec).toFixed(2);
+    const e = Math.max(ov.startSec + 0.2, ov.endSec).toFixed(2);
+    filters.push(
+      `${vLabel}[${inputIdx}:v]overlay=0:0:enable='between(t,${s},${e})'${nextLabel}`,
+    );
+    vLabel = nextLabel;
+    inputIdx++;
+  }
+
+  // Mix SFX cues onto audio track (or synthesized silent base)
+  const validSfx = (spec.sfxCues || []).slice(0, 12);
+  let audioMap = '0:a?';
+
+  if (validSfx.length > 0) {
+    const sfxLabels: string[] = [];
+    // Generate silent bed matching video so amix always works even on silent source videos
+    inputs.push('-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo');
+    const nullAudioIdx = inputIdx++;
+    sfxLabels.push(`[${nullAudioIdx}:a]`);
+
+    for (let i = 0; i < validSfx.length; i++) {
+      const cue = validSfx[i];
+      const wavPath = ensureSynthesizedSfx(store, cue.type);
+      inputs.push('-i', wavPath);
+      const delayMs = Math.max(0, Math.round(cue.timeSec * 1000));
+      const vol = Math.max(0.1, Math.min(1, cue.volume ?? 0.7)).toFixed(2);
+      const lbl = `[sfx${i}]`;
+      filters.push(`[${inputIdx}:a]adelay=${delayMs}|${delayMs},volume=${vol}${lbl}`);
+      sfxLabels.push(lbl);
+      inputIdx++;
+    }
+
+    filters.push(
+      `${sfxLabels.join('')}amix=inputs=${sfxLabels.length}:duration=first:dropout_transition=0[amixout]`,
+    );
+    audioMap = '[amixout]';
+  }
+
+  const args = ['-y', ...inputs];
+  if (filters.length > 0) {
+    args.push('-filter_complex', filters.join(';'));
+  }
+  args.push(
+    '-map',
+    vLabel === '[0:v]' ? '0:v' : vLabel,
+    '-map',
+    audioMap,
+    '-c:v',
+    'libx264',
+    '-preset',
+    'veryfast',
+    '-pix_fmt',
+    'yuv420p',
+    '-c:a',
+    'aac',
+    '-b:a',
+    '128k',
+    '-shortest',
+    '-movflags',
+    '+faststart',
+    outPath,
+  );
+
+  await runFfmpeg(tools.ffmpegPath, args);
+  const info = await probeVideo(store, outPath);
+  const posterPath = await extractPosterFrame(store, outPath, videoId);
+  return { filePath: outPath, posterPath, info };
+}

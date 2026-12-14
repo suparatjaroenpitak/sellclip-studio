@@ -1,0 +1,1408 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  formatSoldLabel,
+  inferThaiCategory,
+  parseImportedCatalogText,
+} from '@shared/product-pull';
+import type {
+  EditSpec,
+  GenerationEngine,
+  GenerationJob,
+  LlmConfig,
+  LlmProviderId,
+  PlatformId,
+  PostItem,
+  PostPlatform,
+  PostStatus,
+  PresenterProfile,
+  ProductItem,
+  ProductSourcePlatform,
+  StudioAccount,
+  StudioEvent,
+  StudioSettings,
+  StylePreset,
+  VideoItem,
+  VideoStatus,
+  WatermarkPreset,
+} from '@shared/types';
+import {
+  generateCreativePromptAndScript,
+  generatePlatformCaption,
+  getSuggestedModels,
+  suggestProductImprovements,
+  testLlmConnection,
+} from './llm';
+import {
+  burnWatermarkOnVideo,
+  extractPosterFrame,
+  inspectSystemTools,
+  probeVideo,
+  renderEditedVideo,
+  synthesizeLocalShowcaseVideo,
+} from './media';
+import { listAdbDevices, type SessionLauncher } from './sessions';
+import { STUDIO_MCP_TOOLS, StudioMcpServer } from './mcp-server';
+import { newId, StudioStore } from './store';
+
+export interface HostHooks {
+  pickFiles?: (kind: 'images' | 'videos' | 'backup', multiple: boolean) => Promise<string[]>;
+  saveBackupFile?: (content: string) => Promise<string | null>;
+  revealPath?: (targetPath: string) => Promise<boolean>;
+  emitEvent?: (event: StudioEvent) => void;
+}
+
+export class StudioRpcRouter {
+  public mcp: StudioMcpServer;
+
+  constructor(
+    public store: StudioStore,
+    private sessions: SessionLauncher,
+    private hooks: HostHooks = {},
+  ) {
+    this.mcp = new StudioMcpServer(
+      store,
+      (name, args) => this.handleMcpTool(name, args),
+      (status) => this.emit({ type: 'mcp-changed', payload: status }),
+    );
+    store.subscribe(() => {
+      this.emit({ type: 'db-changed', payload: { at: Date.now() } });
+    });
+  }
+
+  private emit(event: StudioEvent): void {
+    this.hooks.emitEvent?.(event);
+  }
+
+  public async init(): Promise<void> {
+    try {
+      await this.mcp.syncWithSettings();
+    } catch (err) {
+      console.error('[SellClip] Failed to auto-start MCP server:', err);
+    }
+  }
+
+  public async shutdown(): Promise<void> {
+    await this.mcp.stop();
+  }
+
+  public async dispatch(method: string, rawParams: unknown = {}): Promise<unknown> {
+    const p = (rawParams && typeof rawParams === 'object' ? rawParams : {}) as Record<string, unknown>;
+    const state = this.store.getState();
+
+    switch (method) {
+      // ---------- STATE & OVERVIEW ----------
+      case 'studio.getState':
+        return {
+          db: state,
+          tools: await inspectSystemTools(this.store),
+          mcp: this.mcp.getStatus(),
+          mcpTools: STUDIO_MCP_TOOLS,
+        };
+
+      case 'system.status':
+        return inspectSystemTools(this.store);
+
+      case 'system.revealDataDir':
+        return this.hooks.revealPath ? this.hooks.revealPath(this.store.dataDir) : false;
+
+      case 'system.revealPath':
+        return this.hooks.revealPath && typeof p.path === 'string'
+          ? this.hooks.revealPath(p.path)
+          : false;
+
+      // ---------- SETTINGS & BACKUP ----------
+      case 'settings.get':
+        return state.settings;
+
+      case 'settings.update': {
+        const patch = p as Partial<StudioSettings>;
+        const updated = this.store.update((draft) => {
+          draft.settings = {
+            ...draft.settings,
+            ...patch,
+            llm: patch.llm
+              ? {
+                  ...draft.settings.llm,
+                  ...patch.llm,
+                  providers: {
+                    ...draft.settings.llm.providers,
+                    ...(patch.llm.providers || {}),
+                  },
+                }
+              : draft.settings.llm,
+          };
+        });
+        return updated.settings;
+      }
+
+      case 'backup.export': {
+        const json = this.store.exportBackup();
+        if (this.hooks.saveBackupFile) {
+          const savedPath = await this.hooks.saveBackupFile(json);
+          return { savedPath, json };
+        }
+        return { savedPath: null, json };
+      }
+
+      case 'backup.restore': {
+        if (typeof p.json === 'string') {
+          const restored = this.store.restoreBackup(p.json);
+          return { ok: true, counts: { products: restored.products.length, videos: restored.videos.length } };
+        }
+        if (this.hooks.pickFiles) {
+          const files = await this.hooks.pickFiles('backup', false);
+          if (!files.length) return { ok: false, cancelled: true };
+          const text = fs.readFileSync(files[0], 'utf-8');
+          const restored = this.store.restoreBackup(text);
+          return { ok: true, counts: { products: restored.products.length, videos: restored.videos.length } };
+        }
+        throw new Error('No backup content provided.');
+      }
+
+      // ---------- ACCOUNTS & ISOLATED SESSIONS ----------
+      case 'accounts.list':
+        return state.accounts;
+
+      case 'accounts.create': {
+        const acct: StudioAccount = {
+          id: newId('acct'),
+          platform: (p.platform as PlatformId) || 'tiktok',
+          label: String(p.label || 'New Account'),
+          handle: String(p.handle || ''),
+          status: 'needs_login',
+          lastCheckedAt: null,
+          notes: String(p.notes || ''),
+          createdAt: new Date().toISOString(),
+        };
+        this.store.update((d) => {
+          d.accounts.unshift(acct);
+        });
+        this.store.logHistory('system', `Added ${acct.platform} account`, acct.label);
+        return acct;
+      }
+
+      case 'accounts.update': {
+        const id = String(p.id);
+        let found: StudioAccount | null = null;
+        this.store.update((d) => {
+          const item = d.accounts.find((a) => a.id === id);
+          if (item) {
+            if (p.label !== undefined) item.label = String(p.label);
+            if (p.handle !== undefined) item.handle = String(p.handle);
+            if (p.notes !== undefined) item.notes = String(p.notes);
+            if (p.status !== undefined) item.status = p.status as StudioAccount['status'];
+            item.lastCheckedAt = new Date().toISOString();
+            found = item;
+          }
+        });
+        return found;
+      }
+
+      case 'accounts.delete': {
+        const id = String(p.id);
+        await this.sessions.clearAccountSession(id);
+        this.store.update((d) => {
+          d.accounts = d.accounts.filter((a) => a.id !== id);
+        });
+        return { ok: true };
+      }
+
+      case 'accounts.openSession': {
+        const id = String(p.id);
+        const mode = (p.mode as 'login' | 'studio') || 'login';
+        const acct = state.accounts.find((a) => a.id === id);
+        if (!acct) throw new Error('Account not found');
+        const res = await this.sessions.openAccountWindow(acct.id, acct.platform, mode);
+        this.store.update((d) => {
+          const target = d.accounts.find((a) => a.id === id);
+          if (target) {
+            target.status = 'connected';
+            target.lastCheckedAt = new Date().toISOString();
+          }
+        });
+        return res;
+      }
+
+      case 'accounts.logout': {
+        const id = String(p.id);
+        const res = await this.sessions.clearAccountSession(id);
+        this.store.update((d) => {
+          const target = d.accounts.find((a) => a.id === id);
+          if (target) {
+            target.status = 'disconnected';
+            target.lastCheckedAt = new Date().toISOString();
+          }
+        });
+        return res;
+      }
+
+      // ---------- LLM ----------
+      case 'llm.models': {
+        const provider = (p.provider as LlmProviderId) || state.settings.llm.activeProvider;
+        return { provider, models: getSuggestedModels(provider) };
+      }
+
+      case 'llm.save': {
+        const llm = p.llm as LlmConfig;
+        this.store.update((d) => {
+          d.settings.llm = llm;
+        });
+        return { ok: true, llm };
+      }
+
+      case 'llm.test': {
+        const cfg = (p.llm as LlmConfig) || state.settings.llm;
+        return testLlmConnection(cfg);
+      }
+
+      // ---------- MARKET ----------
+      case 'market.list':
+        return state.market;
+
+      case 'market.toggleFavorite': {
+        const id = String(p.id);
+        this.store.update((d) => {
+          const m = d.market.find((x) => x.id === id);
+          if (m) m.favorite = !m.favorite;
+        });
+        return state.market.find((x) => x.id === id) || null;
+      }
+
+      case 'market.addToProducts': {
+        const id = String(p.id);
+        const mk = state.market.find((x) => x.id === id);
+        if (!mk) throw new Error('Market item not found');
+        const now = new Date().toISOString();
+        const created: ProductItem = {
+          id: newId('prod'),
+          externalProductId: mk.externalProductId,
+          name: mk.title,
+          shortName: mk.title.slice(0, 42),
+          category: mk.category,
+          price: mk.price,
+          commissionRate: mk.commissionRate,
+          monthlySales: mk.monthlySales,
+          soldLabel: mk.soldLabel,
+          affiliateUrl: mk.productUrl,
+          sourcePlatform: mk.source,
+          description: mk.description || mk.highlights.join(' • '),
+          sellingPoints: [...mk.highlights],
+          images: mk.imageUrl ? [mk.imageUrl] : [],
+          mainImageIndex: 0,
+          favorite: false,
+          aiCategorized: true,
+          aiRenamed: false,
+          createdAt: now,
+          updatedAt: now,
+        };
+        this.store.update((d) => {
+          d.products.unshift(created);
+          const item = d.market.find((x) => x.id === id);
+          if (item) item.addedProductId = created.id;
+        });
+        this.store.logHistory('system', 'Imported Market Product', created.shortName);
+        return created;
+      }
+
+      case 'products.pullFromPlatform': {
+        const platform = (p.platform as ProductSourcePlatform | 'all') || 'shopee';
+        const accountId = typeof p.accountId === 'string' && p.accountId ? p.accountId : null;
+        const mode = (p.mode as 'session' | 'market_sync') || 'session';
+        const now = new Date().toISOString();
+        let addedCount = 0;
+        let updatedCount = 0;
+        let sessionOpened = false;
+        let sessionUrl = '';
+
+        // 1. Live Electron isolated BrowserWindow pull when an account session is chosen
+        if (mode === 'session' && platform !== 'all' && platform !== 'manual') {
+          const acct =
+            state.accounts.find((a) => a.id === accountId) ||
+            state.accounts.find((a) => a.platform === platform);
+          if (acct) {
+            const pulled = await this.sessions.pullShowcaseFromSession(acct.id, platform);
+            sessionOpened = pulled.opened;
+            sessionUrl = pulled.url;
+            if (pulled.items.length > 0) {
+              this.store.update((d) => {
+                for (const raw of pulled.items) {
+                  const exists = d.products.find(
+                    (x) =>
+                      (raw.externalProductId && x.externalProductId === raw.externalProductId) ||
+                      x.name === raw.name,
+                  );
+                  if (exists) {
+                    if (raw.price > 0) exists.price = raw.price;
+                    if (raw.commissionRate > 0) exists.commissionRate = raw.commissionRate;
+                    exists.updatedAt = now;
+                    updatedCount++;
+                  } else {
+                    d.products.unshift({
+                      id: newId('prod'),
+                      externalProductId: raw.externalProductId,
+                      name: raw.name,
+                      shortName: raw.name.slice(0, 42),
+                      category: inferThaiCategory(raw.name),
+                      price: raw.price || 199,
+                      commissionRate: raw.commissionRate || 8,
+                      monthlySales: 0,
+                      soldLabel: 'ดึงจากคลังบัญชี',
+                      affiliateUrl: raw.affiliateUrl,
+                      sourcePlatform: platform,
+                      accountId: acct.id,
+                      description: `ดึงอัตโนมัติจากบัญชี ${acct.label} (${platform.toUpperCase()})`,
+                      sellingPoints: [`สินค้าจากคลัง ${platform.toUpperCase()} พร้อมป้ายยา`],
+                      images: raw.image ? [raw.image] : [],
+                      mainImageIndex: 0,
+                      favorite: false,
+                      aiCategorized: false,
+                      aiRenamed: false,
+                      createdAt: now,
+                      updatedAt: now,
+                    });
+                    addedCount++;
+                  }
+                }
+              });
+            }
+          }
+        }
+
+        // 2. Sync platform catalog items from Market hub (for 'market_sync', 'all', or when no live session items returned)
+        if (addedCount === 0 && (mode === 'market_sync' || platform === 'all' || !sessionOpened)) {
+          const matching = state.market.filter((m) => platform === 'all' || m.source === platform);
+          this.store.update((d) => {
+            for (const mk of matching) {
+              const exists = d.products.find(
+                (x) => x.externalProductId === mk.externalProductId || x.name === mk.title,
+              );
+              if (exists) {
+                exists.price = mk.price;
+                exists.commissionRate = mk.commissionRate;
+                exists.monthlySales = mk.monthlySales;
+                exists.soldLabel = mk.soldLabel;
+                exists.updatedAt = now;
+                updatedCount++;
+              } else {
+                const newProd: ProductItem = {
+                  id: newId('prod'),
+                  externalProductId: mk.externalProductId,
+                  name: mk.title,
+                  shortName: mk.title.slice(0, 42),
+                  category: mk.category,
+                  price: mk.price,
+                  commissionRate: mk.commissionRate,
+                  monthlySales: mk.monthlySales,
+                  soldLabel: mk.soldLabel,
+                  affiliateUrl: mk.productUrl,
+                  sourcePlatform: mk.source,
+                  accountId,
+                  description: mk.description,
+                  sellingPoints: [...mk.highlights],
+                  images: mk.imageUrl ? [mk.imageUrl] : [],
+                  mainImageIndex: 0,
+                  favorite: false,
+                  aiCategorized: false,
+                  aiRenamed: false,
+                  createdAt: now,
+                  updatedAt: now,
+                };
+                d.products.unshift(newProd);
+                const mTarget = d.market.find((x) => x.id === mk.id);
+                if (mTarget) mTarget.addedProductId = newProd.id;
+                addedCount++;
+              }
+            }
+          });
+        }
+
+        this.store.logHistory(
+          'system',
+          `Pulled ${platform.toUpperCase()} catalog`,
+          `Added ${addedCount}, updated ${updatedCount}`,
+        );
+        return { addedCount, updatedCount, sessionOpened, sessionUrl };
+      }
+
+      case 'products.importBulk': {
+        const platform = (p.platform as ProductSourcePlatform) || 'shopee';
+        const rawText = String(p.rawText || '');
+        const parsed = parseImportedCatalogText(rawText, platform);
+        const now = new Date().toISOString();
+        let addedCount = 0;
+
+        this.store.update((d) => {
+          for (const row of parsed) {
+            const exists = d.products.find(
+              (x) =>
+                (row.externalProductId && x.externalProductId === row.externalProductId) ||
+                (row.affiliateUrl && x.affiliateUrl === row.affiliateUrl && x.name === row.name),
+            );
+            if (exists) continue;
+            d.products.unshift({
+              id: newId('prod'),
+              externalProductId: row.externalProductId,
+              name: row.name,
+              shortName: row.shortName,
+              category: row.category,
+              price: row.price,
+              commissionRate: row.commissionRate,
+              monthlySales: row.monthlySales,
+              soldLabel: row.soldLabel || formatSoldLabel(row.monthlySales),
+              affiliateUrl: row.affiliateUrl,
+              sourcePlatform: row.sourcePlatform,
+              description: row.description,
+              sellingPoints: row.sellingPoints,
+              images: row.images,
+              mainImageIndex: 0,
+              favorite: false,
+              aiCategorized: false,
+              aiRenamed: false,
+              createdAt: now,
+              updatedAt: now,
+            });
+            addedCount++;
+          }
+        });
+        this.store.logHistory('system', `Bulk imported ${addedCount} products`, platform.toUpperCase());
+        return { addedCount, parsedCount: parsed.length };
+      }
+
+      case 'products.refreshFromMarket': {
+        const now = new Date().toISOString();
+        let updated = 0;
+        this.store.update((d) => {
+          for (const prod of d.products) {
+            const mk = d.market.find(
+              (m) => m.externalProductId === prod.externalProductId || m.title === prod.name,
+            );
+            if (mk) {
+              prod.price = mk.price;
+              prod.commissionRate = mk.commissionRate;
+              prod.monthlySales = mk.monthlySales;
+              prod.soldLabel = mk.soldLabel;
+              prod.updatedAt = now;
+              updated++;
+            }
+          }
+        });
+        return { updated };
+      }
+
+      case 'products.batchCategorize': {
+        const ids = Array.isArray(p.ids) ? (p.ids as string[]) : null;
+        let count = 0;
+        const targets = state.products.filter((x) => (ids ? ids.includes(x.id) : !x.aiCategorized));
+        for (const prod of targets) {
+          const res = await suggestProductImprovements(state.settings.llm, prod);
+          this.store.update((d) => {
+            const item = d.products.find((x) => x.id === prod.id);
+            if (item) {
+              item.category = res.category || inferThaiCategory(item.name);
+              item.aiCategorized = true;
+              item.updatedAt = new Date().toISOString();
+            }
+          });
+          count++;
+        }
+        return { count };
+      }
+
+      case 'products.batchRename': {
+        const ids = Array.isArray(p.ids) ? (p.ids as string[]) : null;
+        let count = 0;
+        const targets = state.products.filter((x) => (ids ? ids.includes(x.id) : !x.aiRenamed));
+        for (const prod of targets) {
+          const res = await suggestProductImprovements(state.settings.llm, prod);
+          this.store.update((d) => {
+            const item = d.products.find((x) => x.id === prod.id);
+            if (item) {
+              item.shortName = res.shortName;
+              item.sellingPoints = res.sellingPoints;
+              item.aiRenamed = true;
+              item.updatedAt = new Date().toISOString();
+            }
+          });
+          count++;
+        }
+        return { count };
+      }
+
+      case 'products.deleteMany': {
+        const ids = new Set(Array.isArray(p.ids) ? (p.ids as string[]) : []);
+        this.store.update((d) => {
+          d.products = d.products.filter((x) => !ids.has(x.id));
+        });
+        return { deleted: ids.size };
+      }
+
+      case 'market.importUrl': {
+        const url = String(p.url || '').trim();
+        if (!url) throw new Error('URL is required');
+        const source: 'shopee' | 'tiktok' | 'manual' = url.includes('shopee')
+          ? 'shopee'
+          : url.includes('tiktok')
+            ? 'tiktok'
+            : 'manual';
+        let title = String(p.title || '').trim();
+        let description = '';
+        try {
+          const resp = await fetch(url, {
+            headers: { 'User-Agent': 'Mozilla/5.0 SellClipStudio/1.0' },
+            signal: AbortSignal.timeout(8000),
+          });
+          if (resp.ok) {
+            const html = await resp.text();
+            const ogTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)?.[1];
+            const htmlTitle = html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1];
+            const ogDesc = html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i)?.[1];
+            if (!title) title = (ogTitle || htmlTitle || '').trim();
+            if (ogDesc) description = ogDesc.trim();
+          }
+        } catch {
+          // Graceful offline fallback if platform blocks direct fetch
+        }
+        if (!title) {
+          title = `${source.toUpperCase()} Product (${new URL(url).hostname})`;
+        }
+        const now = new Date().toISOString();
+        const prod: ProductItem = {
+          id: newId('prod'),
+          name: title,
+          shortName: title.slice(0, 36),
+          category: 'Gadgets',
+          price: Number(p.price || 199),
+          commissionRate: Number(p.commissionRate || 12),
+          affiliateUrl: url,
+          sourcePlatform: source,
+          description: description || 'Imported from affiliate product link.',
+          sellingPoints: ['สินค้าคัดสรรพร้อมลิงก์ป้ายยา', 'เหมาะสำหรับทำคลิปสั้นรีวิว'],
+          images: [],
+          mainImageIndex: 0,
+          favorite: false,
+          createdAt: now,
+          updatedAt: now,
+        };
+        this.store.update((d) => {
+          d.products.unshift(prod);
+        });
+        return prod;
+      }
+
+      // ---------- PRODUCTS ----------
+      case 'products.list':
+        return state.products;
+
+      case 'products.create': {
+        const now = new Date().toISOString();
+        const images = this.normalizeIncomingImages(p.images);
+        const prod: ProductItem = {
+          id: newId('prod'),
+          name: String(p.name || 'Untitled Product'),
+          shortName: String(p.shortName || String(p.name || 'Untitled').slice(0, 36)),
+          category: String(p.category || 'General'),
+          price: Number(p.price || 0),
+          commissionRate: Number(p.commissionRate || 10),
+          affiliateUrl: String(p.affiliateUrl || ''),
+          sourcePlatform: (p.sourcePlatform as ProductItem['sourcePlatform']) || 'manual',
+          description: String(p.description || ''),
+          sellingPoints: Array.isArray(p.sellingPoints)
+            ? p.sellingPoints.map(String).filter(Boolean)
+            : [],
+          images,
+          mainImageIndex: 0,
+          favorite: Boolean(p.favorite),
+          createdAt: now,
+          updatedAt: now,
+        };
+        this.store.update((d) => {
+          d.products.unshift(prod);
+        });
+        return prod;
+      }
+
+      case 'products.update': {
+        const id = String(p.id);
+        let updatedItem: ProductItem | null = null;
+        this.store.update((d) => {
+          const item = d.products.find((x) => x.id === id);
+          if (!item) return;
+          if (p.name !== undefined) item.name = String(p.name);
+          if (p.shortName !== undefined) item.shortName = String(p.shortName);
+          if (p.category !== undefined) item.category = String(p.category);
+          if (p.price !== undefined) item.price = Number(p.price);
+          if (p.commissionRate !== undefined) item.commissionRate = Number(p.commissionRate);
+          if (p.affiliateUrl !== undefined) item.affiliateUrl = String(p.affiliateUrl);
+          if (p.sourcePlatform !== undefined)
+            item.sourcePlatform = p.sourcePlatform as ProductItem['sourcePlatform'];
+          if (p.description !== undefined) item.description = String(p.description);
+          if (Array.isArray(p.sellingPoints))
+            item.sellingPoints = p.sellingPoints.map(String).filter(Boolean);
+          if (p.images !== undefined) item.images = this.normalizeIncomingImages(p.images);
+          if (p.mainImageIndex !== undefined) item.mainImageIndex = Number(p.mainImageIndex);
+          if (p.favorite !== undefined) item.favorite = Boolean(p.favorite);
+          item.updatedAt = new Date().toISOString();
+          updatedItem = item;
+        });
+        return updatedItem;
+      }
+
+      case 'products.delete': {
+        const id = String(p.id);
+        this.store.update((d) => {
+          d.products = d.products.filter((x) => x.id !== id);
+        });
+        return { ok: true };
+      }
+
+      case 'products.aiEnhance': {
+        const id = String(p.id);
+        const item = state.products.find((x) => x.id === id);
+        if (!item) throw new Error('Product not found');
+        const suggestion = await suggestProductImprovements(state.settings.llm, item);
+        this.store.update((d) => {
+          const target = d.products.find((x) => x.id === id);
+          if (target) {
+            target.shortName = suggestion.shortName;
+            target.category = suggestion.category;
+            target.sellingPoints = suggestion.sellingPoints;
+            target.updatedAt = new Date().toISOString();
+          }
+        });
+        return suggestion;
+      }
+
+      case 'products.pickImages': {
+        if (!this.hooks.pickFiles) return [];
+        const picked = await this.hooks.pickFiles('images', true);
+        return picked.map((filePath) => this.store.copyFileToMedia(filePath, 'images', 'prod'));
+      }
+
+      // ---------- PRESENTERS ----------
+      case 'presenters.list':
+        return state.presenters;
+
+      case 'presenters.create': {
+        const avatarRaw = typeof p.avatarUrl === 'string' ? p.avatarUrl : null;
+        const avatarUrl =
+          avatarRaw && avatarRaw.startsWith('data:image/')
+            ? this.store.saveDataUrlToMedia(avatarRaw, 'images', 'presenter')
+            : avatarRaw;
+        const item: PresenterProfile = {
+          id: newId('pr'),
+          name: String(p.name || 'New Presenter'),
+          role: String(p.role || 'Affiliate Creator'),
+          gender: (p.gender as PresenterProfile['gender']) || 'female',
+          ageRange: String(p.ageRange || '25-30'),
+          tone: String(p.tone || 'Friendly, natural'),
+          wardrobe: String(p.wardrobe || 'Casual clean'),
+          promptDescriptor: String(p.promptDescriptor || ''),
+          avatarUrl,
+          accentColor: String(p.accentColor || '#0d9488'),
+          favorite: Boolean(p.favorite),
+          createdAt: new Date().toISOString(),
+        };
+        this.store.update((d) => {
+          d.presenters.unshift(item);
+        });
+        return item;
+      }
+
+      case 'presenters.update': {
+        const id = String(p.id);
+        let updated: PresenterProfile | null = null;
+        this.store.update((d) => {
+          const item = d.presenters.find((x) => x.id === id);
+          if (!item) return;
+          if (p.name !== undefined) item.name = String(p.name);
+          if (p.role !== undefined) item.role = String(p.role);
+          if (p.gender !== undefined) item.gender = p.gender as PresenterProfile['gender'];
+          if (p.ageRange !== undefined) item.ageRange = String(p.ageRange);
+          if (p.tone !== undefined) item.tone = String(p.tone);
+          if (p.wardrobe !== undefined) item.wardrobe = String(p.wardrobe);
+          if (p.promptDescriptor !== undefined) item.promptDescriptor = String(p.promptDescriptor);
+          if (p.accentColor !== undefined) item.accentColor = String(p.accentColor);
+          if (p.favorite !== undefined) item.favorite = Boolean(p.favorite);
+          if (p.avatarUrl !== undefined) {
+            const raw = p.avatarUrl ? String(p.avatarUrl) : null;
+            item.avatarUrl =
+              raw && raw.startsWith('data:image/')
+                ? this.store.saveDataUrlToMedia(raw, 'images', 'presenter')
+                : raw;
+          }
+          updated = item;
+        });
+        return updated;
+      }
+
+      case 'presenters.delete': {
+        const id = String(p.id);
+        this.store.update((d) => {
+          d.presenters = d.presenters.filter((x) => x.id !== id);
+        });
+        return { ok: true };
+      }
+
+      // ---------- STYLES ----------
+      case 'styles.list':
+        return state.styles;
+
+      case 'styles.create': {
+        const st: StylePreset = {
+          id: newId('st'),
+          emoji: typeof p.emoji === 'string' ? p.emoji : '🎬',
+          name: String(p.name || 'Custom Style'),
+          nameTh: String(p.nameTh || p.name || 'สไตล์ใหม่'),
+          category: (p.category as StylePreset['category']) || 'ugc',
+          audioMode: (p.audioMode as StylePreset['audioMode']) || 'talking',
+          aspectRatio: (p.aspectRatio as StylePreset['aspectRatio']) || '9:16',
+          durationSec: Number(p.durationSec || 8),
+          description: String(p.description || ''),
+          imagePromptTemplate: typeof p.imagePromptTemplate === 'string' ? p.imagePromptTemplate : undefined,
+          promptTemplate: String(p.promptTemplate || ''),
+          gradient: Array.isArray(p.gradient) && p.gradient.length === 2
+            ? [String(p.gradient[0]), String(p.gradient[1])]
+            : ['#0f766e', '#14b8a6'],
+          badge: String(p.badge || 'Custom'),
+          favorite: Boolean(p.favorite),
+          builtIn: false,
+        };
+        this.store.update((d) => {
+          d.styles.unshift(st);
+        });
+        return st;
+      }
+
+      case 'styles.toggleFavorite': {
+        const id = String(p.id);
+        this.store.update((d) => {
+          const st = d.styles.find((x) => x.id === id);
+          if (st) st.favorite = !st.favorite;
+        });
+        return state.styles.find((x) => x.id === id) || null;
+      }
+
+      case 'styles.delete': {
+        const id = String(p.id);
+        this.store.update((d) => {
+          d.styles = d.styles.filter((x) => x.id !== id);
+        });
+        return { ok: true };
+      }
+
+      case 'styles.suggestPrompt': {
+        const product = state.products.find((x) => x.id === p.productId) || null;
+        const presenter = state.presenters.find((x) => x.id === p.presenterId) || null;
+        const style = state.styles.find((x) => x.id === p.styleId) || null;
+        return generateCreativePromptAndScript(
+          state.settings.llm,
+          product,
+          presenter,
+          style,
+          state.settings.language,
+        );
+      }
+
+      // ---------- WATERMARKS ----------
+      case 'watermarks.list':
+        return state.watermarks;
+
+      case 'watermarks.save': {
+        const incoming = p as Partial<WatermarkPreset>;
+        const imageRaw = incoming.imagePath;
+        const resolvedImg =
+          imageRaw && imageRaw.startsWith('data:image/')
+            ? this.store.saveDataUrlToMedia(imageRaw, 'watermarks', 'wmlogo')
+            : imageRaw ?? null;
+
+        if (incoming.id) {
+          let updated: WatermarkPreset | null = null;
+          this.store.update((d) => {
+            const existing = d.watermarks.find((w) => w.id === incoming.id);
+            if (existing) {
+              Object.assign(existing, incoming, { imagePath: resolvedImg });
+              updated = existing;
+            }
+          });
+          if (updated) return updated;
+        }
+
+        const created: WatermarkPreset = {
+          id: newId('wm'),
+          name: incoming.name || 'New Watermark',
+          kind: incoming.kind || 'text',
+          text: incoming.text || '@MyChannel',
+          imagePath: resolvedImg,
+          fontFamily: incoming.fontFamily || 'IBM Plex Sans Thai',
+          fontSize: incoming.fontSize || 34,
+          fontWeight: incoming.fontWeight || 700,
+          color: incoming.color || '#ffffff',
+          strokeColor: incoming.strokeColor || '#0f172a',
+          strokeWidth: incoming.strokeWidth ?? 4,
+          boxEnabled: incoming.boxEnabled ?? true,
+          boxColor: incoming.boxColor || '#0f172a',
+          boxOpacity: incoming.boxOpacity ?? 0.45,
+          opacity: incoming.opacity ?? 0.9,
+          positionX: incoming.positionX ?? 50,
+          positionY: incoming.positionY ?? 85,
+          animation: incoming.animation || 'static',
+          direction: incoming.direction || 'ltr',
+          speed: incoming.speed ?? 3,
+          scale: incoming.scale ?? 1,
+          createdAt: new Date().toISOString(),
+        };
+        this.store.update((d) => {
+          d.watermarks.unshift(created);
+        });
+        return created;
+      }
+
+      case 'watermarks.delete': {
+        const id = String(p.id);
+        this.store.update((d) => {
+          d.watermarks = d.watermarks.filter((w) => w.id !== id);
+        });
+        return { ok: true };
+      }
+
+      // ---------- GENERATIONS ----------
+      case 'generations.list':
+        return state.generations;
+
+      case 'generations.create': {
+        const now = new Date().toISOString();
+        const product = state.products.find((x) => x.id === p.productId) || null;
+        const style = state.styles.find((x) => x.id === p.styleId) || null;
+        const watermark = state.watermarks.find((x) => x.id === p.watermarkId) || null;
+
+        const job: GenerationJob = {
+          id: newId('gen'),
+          productId: product?.id ?? null,
+          presenterId: typeof p.presenterId === 'string' ? p.presenterId : null,
+          styleId: style?.id ?? null,
+          watermarkId: watermark?.id ?? null,
+          accountId: typeof p.accountId === 'string' ? p.accountId : null,
+          engine: (p.engine as GenerationEngine) || 'local_motion',
+          aspectRatio: (p.aspectRatio as GenerationJob['aspectRatio']) || state.settings.defaultAspectRatio,
+          durationSec: Number(p.durationSec || state.settings.defaultDurationSec || 8),
+          sceneDurationSec: Number(p.sceneDurationSec || 8),
+          sceneCount: Number(p.sceneCount || 1),
+          noLaugh: Boolean(p.noLaugh),
+          autoEdit: Boolean(p.autoEdit),
+          count: Math.max(1, Math.min(4, Number(p.count || 1))),
+          imagePrompt: typeof p.imagePrompt === 'string' ? p.imagePrompt : undefined,
+          prompt: String(p.prompt || ''),
+          script: String(p.script || ''),
+          hookText: String(p.hookText || product?.shortName || 'SellClip Promo'),
+          status: 'running',
+          progress: 12,
+          stageMessage: 'Preparing video synthesis pipeline...',
+          outputVideoIds: [],
+          errorMessage: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        this.store.update((d) => {
+          d.generations.unshift(job);
+        });
+
+        const overlayPngPath =
+          typeof p.overlayPngDataUrl === 'string' && p.overlayPngDataUrl.startsWith('data:image/')
+            ? this.store.saveDataUrlToMedia(p.overlayPngDataUrl, 'temp', 'card')
+            : null;
+        const watermarkPngPath =
+          typeof p.watermarkPngDataUrl === 'string' && p.watermarkPngDataUrl.startsWith('data:image/')
+            ? this.store.saveDataUrlToMedia(p.watermarkPngDataUrl, 'temp', 'wm')
+            : null;
+
+        // If external browser engine (Google Flow / Meta AI), launch the isolated account session AND optionally render local preview
+        if (job.engine === 'google_flow' || job.engine === 'meta_ai') {
+          const platform: PlatformId = job.engine === 'google_flow' ? 'google_flow' : 'meta_ai';
+          const targetAcct =
+            state.accounts.find((a) => a.id === job.accountId) ||
+            state.accounts.find((a) => a.platform === platform);
+          if (targetAcct) {
+            await this.sessions.openAccountWindow(targetAcct.id, platform, 'studio');
+          }
+          this.store.update((d) => {
+            const g = d.generations.find((x) => x.id === job.id);
+            if (g) {
+              g.status = 'completed';
+              g.progress = 100;
+              g.stageMessage = `Opened ${platform === 'google_flow' ? 'Google Flow' : 'Meta AI'} studio session — paste prompt & download into Video Library.`;
+              g.updatedAt = new Date().toISOString();
+            }
+          });
+          this.store.logHistory('generation', `Launched ${platform} Studio`, job.hookText);
+          return this.store.getState().generations.find((g) => g.id === job.id);
+        }
+
+        // Real Local FFmpeg Motion Showcase Video Synthesis
+        try {
+          const producedIds: string[] = [];
+          const primaryImage =
+            product && product.images.length
+              ? product.images[product.mainImageIndex] || product.images[0]
+              : null;
+
+          for (let idx = 0; idx < job.count; idx++) {
+            this.emit({
+              type: 'job-progress',
+              payload: {
+                id: job.id,
+                progress: Math.round(((idx + 0.3) / job.count) * 90),
+                stageMessage: `Rendering clip ${idx + 1}/${job.count} with FFmpeg...`,
+              },
+            });
+
+            const vidId = newId('vid');
+            const rendered = await synthesizeLocalShowcaseVideo(this.store, {
+              outputId: vidId,
+              aspectRatio: job.aspectRatio,
+              durationSec: job.durationSec,
+              imagePath: primaryImage,
+              overlayPngPath,
+              watermark,
+              watermarkPngPath,
+            });
+
+            const videoItem: VideoItem = {
+              id: vidId,
+              title:
+                job.count > 1
+                  ? `${product?.shortName || job.hookText || 'Studio Clip'} #${idx + 1}`
+                  : `${product?.shortName || job.hookText || 'Studio Clip'}`,
+              productId: product?.id ?? null,
+              generationId: job.id,
+              filePath: rendered.filePath,
+              originalFilePath: rendered.filePath,
+              posterPath: rendered.posterPath,
+              durationSec: rendered.info.durationSec,
+              width: rendered.info.width,
+              height: rendered.info.height,
+              fileSizeBytes: rendered.info.fileSizeBytes,
+              status: 'ready',
+              watermarkAppliedId: watermark?.id ?? null,
+              editSpec: null,
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            };
+
+            producedIds.push(vidId);
+            this.store.update((d) => {
+              d.videos.unshift(videoItem);
+            });
+          }
+
+          this.store.update((d) => {
+            const g = d.generations.find((x) => x.id === job.id);
+            if (g) {
+              g.status = 'completed';
+              g.progress = 100;
+              g.outputVideoIds = producedIds;
+              g.stageMessage = `Generated ${producedIds.length} MP4 clip(s) into Video Library.`;
+              g.updatedAt = new Date().toISOString();
+            }
+          });
+          this.store.logHistory(
+            'generation',
+            `Rendered ${producedIds.length} showcase clip(s)`,
+            product?.shortName || job.hookText,
+            'ok',
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.store.update((d) => {
+            const g = d.generations.find((x) => x.id === job.id);
+            if (g) {
+              g.status = 'failed';
+              g.errorMessage = msg;
+              g.stageMessage = 'Render failed';
+              g.updatedAt = new Date().toISOString();
+            }
+          });
+          this.store.logHistory('generation', 'Video synthesis failed', msg, 'error');
+        }
+        return this.store.getState().generations.find((g) => g.id === job.id);
+      }
+
+      case 'generations.cancel': {
+        const id = String(p.id);
+        this.store.update((d) => {
+          const g = d.generations.find((x) => x.id === id);
+          if (g && (g.status === 'queued' || g.status === 'running')) {
+            g.status = 'cancelled';
+            g.updatedAt = new Date().toISOString();
+          }
+        });
+        return { ok: true };
+      }
+
+      case 'generations.delete': {
+        const id = String(p.id);
+        this.store.update((d) => {
+          d.generations = d.generations.filter((x) => x.id !== id);
+        });
+        return { ok: true };
+      }
+
+      // ---------- VIDEOS & WATERMARK BURN / AI EDIT ----------
+      case 'videos.list':
+        return state.videos;
+
+      case 'videos.importFromPicker': {
+        if (!this.hooks.pickFiles) return [];
+        const picked = await this.hooks.pickFiles('videos', true);
+        const imported: VideoItem[] = [];
+        for (const src of picked) {
+          const dest = this.store.copyFileToMedia(src, 'videos', 'imp');
+          const id = newId('vid');
+          const info = await probeVideo(this.store, dest);
+          const posterPath = await extractPosterFrame(this.store, dest, id);
+          const item: VideoItem = {
+            id,
+            title: path.basename(src, path.extname(src)),
+            productId: typeof p.productId === 'string' ? p.productId : null,
+            generationId: null,
+            filePath: dest,
+            originalFilePath: dest,
+            posterPath,
+            durationSec: info.durationSec,
+            width: info.width,
+            height: info.height,
+            fileSizeBytes: info.fileSizeBytes,
+            status: 'ready',
+            watermarkAppliedId: null,
+            editSpec: null,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          };
+          imported.push(item);
+          this.store.update((d) => {
+            d.videos.unshift(item);
+          });
+        }
+        if (imported.length) {
+          this.store.logHistory('system', `Imported ${imported.length} video(s)`, imported.map((v) => v.title).join(', '));
+        }
+        return imported;
+      }
+
+      case 'videos.setStatus': {
+        const id = String(p.id);
+        const status = p.status as VideoStatus;
+        this.store.update((d) => {
+          const v = d.videos.find((x) => x.id === id);
+          if (v) {
+            v.status = status;
+            v.updatedAt = new Date().toISOString();
+          }
+        });
+        return state.videos.find((x) => x.id === id) || null;
+      }
+
+      case 'videos.delete': {
+        const id = String(p.id);
+        this.store.update((d) => {
+          d.videos = d.videos.filter((x) => x.id !== id);
+        });
+        return { ok: true };
+      }
+
+      case 'videos.applyWatermark': {
+        const videoId = String(p.videoId);
+        const watermarkId = String(p.watermarkId);
+        const wmPngDataUrl = String(p.watermarkPngDataUrl || '');
+        const video = state.videos.find((v) => v.id === videoId);
+        const wm = state.watermarks.find((w) => w.id === watermarkId);
+        if (!video || !wm) throw new Error('Video or watermark preset not found');
+        if (!wmPngDataUrl.startsWith('data:image/')) {
+          throw new Error('Watermark overlay PNG data is required');
+        }
+        const wmPngPath = this.store.saveDataUrlToMedia(wmPngDataUrl, 'temp', 'wm');
+        const source = video.originalFilePath && fs.existsSync(video.originalFilePath)
+          ? video.originalFilePath
+          : video.filePath;
+        const result = await burnWatermarkOnVideo(this.store, source, wm, wmPngPath, video.id);
+        this.store.update((d) => {
+          const target = d.videos.find((x) => x.id === videoId);
+          if (target) {
+            if (!target.originalFilePath) target.originalFilePath = target.filePath;
+            target.filePath = result.filePath;
+            target.posterPath = result.posterPath || target.posterPath;
+            target.fileSizeBytes = result.info.fileSizeBytes;
+            target.watermarkAppliedId = wm.id;
+            target.status = 'edited';
+            target.updatedAt = new Date().toISOString();
+          }
+        });
+        this.store.logHistory('watermark', `Applied watermark "${wm.name}"`, video.title);
+        return this.store.getState().videos.find((x) => x.id === videoId);
+      }
+
+      case 'videos.renderEdit': {
+        const videoId = String(p.videoId);
+        const spec = p.spec as EditSpec;
+        const rawOverlays = (p.timedOverlays as Array<{ pngDataUrl: string; startSec: number; endSec: number }>) || [];
+        const video = state.videos.find((v) => v.id === videoId);
+        if (!video) throw new Error('Video not found');
+
+        const source = video.originalFilePath && fs.existsSync(video.originalFilePath)
+          ? video.originalFilePath
+          : video.filePath;
+
+        const savedOverlays = rawOverlays
+          .filter((o) => o.pngDataUrl?.startsWith('data:image/'))
+          .map((o, idx) => ({
+            pngPath: this.store.saveDataUrlToMedia(o.pngDataUrl, 'temp', `sub_${idx}`),
+            startSec: o.startSec,
+            endSec: o.endSec,
+          }));
+
+        const result = await renderEditedVideo(this.store, source, video.id, spec, savedOverlays);
+        this.store.update((d) => {
+          const target = d.videos.find((x) => x.id === videoId);
+          if (target) {
+            if (!target.originalFilePath) target.originalFilePath = target.filePath;
+            target.filePath = result.filePath;
+            target.posterPath = result.posterPath || target.posterPath;
+            target.durationSec = result.info.durationSec;
+            target.fileSizeBytes = result.info.fileSizeBytes;
+            target.editSpec = spec;
+            target.status = 'edited';
+            target.updatedAt = new Date().toISOString();
+          }
+        });
+        this.store.logHistory(
+          'edit',
+          `Rendered edited video`,
+          `${video.title} (${spec.subtitles.length} subtitles, ${spec.sfxCues.length} SFX)`,
+        );
+        return this.store.getState().videos.find((x) => x.id === videoId);
+      }
+
+      case 'videos.revertEdit': {
+        const videoId = String(p.videoId);
+        this.store.update((d) => {
+          const v = d.videos.find((x) => x.id === videoId);
+          if (v && v.originalFilePath && fs.existsSync(v.originalFilePath)) {
+            v.filePath = v.originalFilePath;
+            v.editSpec = null;
+            v.watermarkAppliedId = null;
+            v.status = 'ready';
+            v.updatedAt = new Date().toISOString();
+          }
+        });
+        this.store.logHistory('edit', 'Reverted video to original', videoId);
+        return this.store.getState().videos.find((x) => x.id === videoId);
+      }
+
+      // ---------- POSTING & PHONE ADB ----------
+      case 'posts.list':
+        return state.posts;
+
+      case 'posts.generateCaption': {
+        const platform = (p.platform as PostPlatform) || 'tiktok';
+        const product = state.products.find((x) => x.id === p.productId) || null;
+        const video = state.videos.find((x) => x.id === p.videoId) || null;
+        return generatePlatformCaption(
+          state.settings.llm,
+          platform,
+          product,
+          String(p.videoTitle || video?.title || 'Product Clip'),
+        );
+      }
+
+      case 'posts.create': {
+        const now = new Date().toISOString();
+        const post: PostItem = {
+          id: newId('post'),
+          platform: (p.platform as PostPlatform) || 'tiktok',
+          accountId: typeof p.accountId === 'string' ? p.accountId : null,
+          videoId: typeof p.videoId === 'string' ? p.videoId : null,
+          productId: typeof p.productId === 'string' ? p.productId : null,
+          title: String(p.title || 'Affiliate Post'),
+          caption: String(p.caption || ''),
+          hashtags: Array.isArray(p.hashtags) ? p.hashtags.map(String) : [],
+          affiliateLink: String(p.affiliateLink || ''),
+          firstComment: String(p.firstComment || ''),
+          pinBasket: p.pinBasket !== undefined ? Boolean(p.pinBasket) : undefined,
+          autoSound: p.autoSound !== undefined ? Boolean(p.autoSound) : undefined,
+          linkPlacement: (p.linkPlacement as PostItem['linkPlacement']) || undefined,
+          scheduledAt: typeof p.scheduledAt === 'string' && p.scheduledAt ? p.scheduledAt : null,
+          status: (p.status as PostStatus) || (p.scheduledAt ? 'scheduled' : 'draft'),
+          resultNote: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        this.store.update((d) => {
+          d.posts.unshift(post);
+        });
+        this.store.logHistory('post', `Queued ${post.platform} post`, post.title);
+        return post;
+      }
+
+      case 'posts.publish': {
+        const id = String(p.id);
+        const post = state.posts.find((x) => x.id === id);
+        if (!post) throw new Error('Post not found');
+
+        const acct =
+          state.accounts.find((a) => a.id === post.accountId) ||
+          state.accounts.find((a) => a.platform === post.platform);
+
+        let openedUrl = '';
+        if (acct) {
+          const res = await this.sessions.openAccountWindow(acct.id, post.platform, 'studio');
+          openedUrl = res.url;
+        }
+        const vid = state.videos.find((v) => v.id === post.videoId);
+        if (vid && this.hooks.revealPath && p.revealFile !== false) {
+          await this.hooks.revealPath(vid.filePath);
+        }
+
+        this.store.update((d) => {
+          const target = d.posts.find((x) => x.id === id);
+          if (target) {
+            target.status = 'published';
+            target.resultNote = openedUrl
+              ? `Opened ${post.platform} studio (${openedUrl}) with ready clip & caption.`
+              : `Marked published at ${new Date().toLocaleTimeString()}.`;
+            target.updatedAt = new Date().toISOString();
+          }
+          if (vid) {
+            const vTarget = d.videos.find((v) => v.id === vid.id);
+            if (vTarget) vTarget.status = 'posted';
+          }
+        });
+        this.store.logHistory('post', `Published to ${post.platform}`, post.title);
+        return this.store.getState().posts.find((x) => x.id === id);
+      }
+
+      case 'posts.delete': {
+        const id = String(p.id);
+        this.store.update((d) => {
+          d.posts = d.posts.filter((x) => x.id !== id);
+        });
+        return { ok: true };
+      }
+
+      case 'phone.devices':
+        return listAdbDevices(this.store);
+
+      // ---------- MCP ----------
+      case 'mcp.status':
+        return this.mcp.getStatus();
+
+      case 'mcp.setEnabled':
+        return this.mcp.setEnabled(Boolean(p.enabled));
+
+      case 'mcp.rotateToken':
+        return this.mcp.rotateToken();
+
+      // ---------- HISTORY ----------
+      case 'history.clear':
+        this.store.update((d) => {
+          d.history = [];
+        });
+        return { ok: true };
+
+      default:
+        throw new Error(`Unknown RPC method: ${method}`);
+    }
+  }
+
+  private normalizeIncomingImages(raw: unknown): string[] {
+    if (!Array.isArray(raw)) return [];
+    const out: string[] = [];
+    for (const item of raw) {
+      if (typeof item !== 'string' || !item.trim()) continue;
+      if (item.startsWith('data:image/')) {
+        out.push(this.store.saveDataUrlToMedia(item, 'images', 'prod'));
+      } else {
+        out.push(item);
+      }
+    }
+    return out;
+  }
+
+  private async handleMcpTool(name: string, args: Record<string, unknown>): Promise<unknown> {
+    const db = this.store.getState();
+    switch (name) {
+      case 'studio_overview':
+        return {
+          app: 'SellClip Studio',
+          counts: {
+            accounts: db.accounts.length,
+            products: db.products.length,
+            presenters: db.presenters.length,
+            styles: db.styles.length,
+            watermarks: db.watermarks.length,
+            generations: db.generations.length,
+            videos: db.videos.length,
+            posts: db.posts.length,
+          },
+          activeLlmProvider: db.settings.llm.activeProvider,
+          tools: await inspectSystemTools(this.store),
+        };
+      case 'list_products':
+        return db.products.filter(
+          (x) =>
+            (!args.category || x.category === args.category) &&
+            (!args.favoritesOnly || x.favorite),
+        );
+      case 'get_product':
+        return db.products.find((x) => x.id === args.id) || null;
+      case 'create_product':
+        return this.dispatch('products.create', args);
+      case 'list_market_products':
+        return db.market.filter((x) => !args.category || x.category === args.category);
+      case 'add_market_product':
+        return this.dispatch('market.addToProducts', { id: args.marketId });
+      case 'list_styles':
+        return db.styles;
+      case 'list_presenters':
+        return db.presenters;
+      case 'list_watermarks':
+        return db.watermarks;
+      case 'list_accounts':
+        return db.accounts;
+      case 'list_llm_providers':
+        return {
+          activeProvider: db.settings.llm.activeProvider,
+          providers: Object.fromEntries(
+            Object.entries(db.settings.llm.providers).map(([k, v]) => [
+              k,
+              { model: v.model, baseUrl: v.baseUrl, hasApiKey: Boolean(v.apiKey) },
+            ]),
+          ),
+        };
+      case 'list_generations':
+        return db.generations;
+      case 'get_generation':
+        return db.generations.find((x) => x.id === args.id) || null;
+      case 'create_generation':
+        return this.dispatch('generations.create', { ...args, engine: 'local_motion' });
+      case 'cancel_generation':
+        return this.dispatch('generations.cancel', { id: args.id });
+      case 'list_videos':
+        return db.videos.filter((v) => !args.status || v.status === args.status);
+      case 'set_video_status':
+        return this.dispatch('videos.setStatus', args);
+      case 'list_posts':
+        return db.posts.filter((p) => !args.platform || p.platform === args.platform);
+      case 'write_captions':
+        return this.dispatch('posts.generateCaption', args);
+      case 'create_post':
+        return this.dispatch('posts.create', args);
+      case 'publish_post':
+        return this.dispatch('posts.publish', { id: args.id, revealFile: false });
+      case 'list_history':
+        return db.history.slice(0, Number(args.limit || 25));
+      default:
+        throw new Error(`Unknown MCP tool: ${name}`);
+    }
+  }
+}

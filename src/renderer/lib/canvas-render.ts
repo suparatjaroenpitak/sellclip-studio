@@ -1,0 +1,274 @@
+import type { EditSpec, SubtitleCue, WatermarkPreset } from '@shared/types';
+import { resolveMediaUrl } from './api';
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace('#', '');
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean.padEnd(6, '0').slice(0, 6);
+  const r = parseInt(full.slice(0, 2), 16) || 0;
+  const g = parseInt(full.slice(2, 4), 16) || 0;
+  const b = parseInt(full.slice(4, 6), 16) || 0;
+  return `rgba(${r},${g},${b},${alpha})`;
+}
+
+/**
+ * Renders a watermark preset onto an isolated transparent PNG data URL using HTML5 Canvas.
+ * Ensures 100% accurate Thai tone mark & vowel layout before handing off to FFmpeg overlay.
+ */
+export async function renderWatermarkToPngDataUrl(preset: WatermarkPreset): Promise<string> {
+  if (preset.kind === 'image' && preset.imagePath) {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = reject;
+      img.src = resolveMediaUrl(preset.imagePath);
+    });
+    const maxW = 360;
+    const ratio = img.width > maxW ? maxW / img.width : 1;
+    const w = Math.max(32, Math.round(img.width * ratio));
+    const h = Math.max(32, Math.round(img.height * ratio));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d')!;
+    ctx.drawImage(img, 0, 0, w, h);
+    return canvas.toDataURL('image/png');
+  }
+
+  const text = preset.text?.trim() || '@SellClip';
+  const fontSize = Math.max(14, Math.min(96, preset.fontSize || 34));
+  const fontSpec = `${preset.fontWeight || 700} ${fontSize}px "${preset.fontFamily || 'IBM Plex Sans Thai'}", sans-serif`;
+
+  const measureCanvas = document.createElement('canvas');
+  const mctx = measureCanvas.getContext('2d')!;
+  mctx.font = fontSpec;
+  const metrics = mctx.measureText(text);
+
+  const padX = preset.boxEnabled ? 26 : 16;
+  const padY = preset.boxEnabled ? 18 : 14;
+  const stroke = Math.max(0, preset.strokeWidth || 0);
+  const w = Math.ceil(metrics.width + padX * 2 + stroke * 2);
+  const h = Math.ceil(fontSize * 1.65 + padY * 2 + stroke * 2);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(64, w);
+  canvas.height = Math.max(48, h);
+  const ctx = canvas.getContext('2d')!;
+
+  if (preset.boxEnabled) {
+    ctx.fillStyle = hexToRgba(preset.boxColor || '#0f172a', preset.boxOpacity ?? 0.45);
+    const radius = Math.min(18, canvas.height / 3);
+    ctx.beginPath();
+    ctx.roundRect(0, 0, canvas.width, canvas.height, radius);
+    ctx.fill();
+  }
+
+  ctx.font = fontSpec;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round';
+
+  if (stroke > 0) {
+    ctx.strokeStyle = preset.strokeColor || '#0f172a';
+    ctx.lineWidth = stroke * 2;
+    ctx.strokeText(text, canvas.width / 2, canvas.height / 2 + 2);
+  }
+
+  ctx.fillStyle = preset.color || '#ffffff';
+  ctx.fillText(text, canvas.width / 2, canvas.height / 2 + 2);
+
+  return canvas.toDataURL('image/png');
+}
+
+/**
+ * Renders a full-frame transparent PNG hook card overlay for local FFmpeg showcase synthesis.
+ */
+export function renderShowcaseOverlayPng(options: {
+  aspectRatio: '9:16' | '16:9' | '1:1';
+  hookText: string;
+  priceText?: string;
+  badgeText?: string;
+  ctaText?: string;
+}): string {
+  const dims =
+    options.aspectRatio === '16:9'
+      ? { w: 1280, h: 720 }
+      : options.aspectRatio === '1:1'
+        ? { w: 720, h: 720 }
+        : { w: 720, h: 1280 };
+
+  const canvas = document.createElement('canvas');
+  canvas.width = dims.w;
+  canvas.height = dims.h;
+  const ctx = canvas.getContext('2d')!;
+
+  // Top gradient vignette for legibility
+  const topGrad = ctx.createLinearGradient(0, 0, 0, dims.h * 0.28);
+  topGrad.addColorStop(0, 'rgba(8, 15, 22, 0.72)');
+  topGrad.addColorStop(1, 'rgba(8, 15, 22, 0)');
+  ctx.fillStyle = topGrad;
+  ctx.fillRect(0, 0, dims.w, dims.h * 0.28);
+
+  // Bottom gradient vignette for CTA pill
+  const botGrad = ctx.createLinearGradient(0, dims.h * 0.74, 0, dims.h);
+  botGrad.addColorStop(0, 'rgba(8, 15, 22, 0)');
+  botGrad.addColorStop(1, 'rgba(8, 15, 22, 0.82)');
+  ctx.fillStyle = botGrad;
+  ctx.fillRect(0, dims.h * 0.74, dims.w, dims.h * 0.26);
+
+  // Badge pill top-left
+  if (options.badgeText) {
+    ctx.font = '700 22px "IBM Plex Sans Thai", sans-serif';
+    const bw = ctx.measureText(options.badgeText).width + 36;
+    ctx.fillStyle = '#0d9488';
+    ctx.beginPath();
+    ctx.roundRect(40, 56, bw, 44, 22);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillText(options.badgeText, 58, 79);
+  }
+
+  // Main hook headline (wrapped to max 2 lines)
+  const hook = options.hookText?.trim() || 'สินค้าขายดีประจำสัปดาห์';
+  ctx.font = '800 44px "Kanit", "IBM Plex Sans Thai", sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+
+  const maxLineW = dims.w - 84;
+  const lines = wrapThaiText(ctx, hook, maxLineW, 2);
+  let y = 120;
+  for (const line of lines) {
+    ctx.lineWidth = 8;
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.9)';
+    ctx.strokeText(line, 42, y);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(line, 42, y);
+    y += 58;
+  }
+
+  // Bottom price & CTA pill
+  const footerY = dims.h - 150;
+  if (options.priceText) {
+    ctx.font = '800 34px "Kanit", "IBM Plex Sans Thai", sans-serif';
+    const pw = ctx.measureText(options.priceText).width + 44;
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.roundRect(42, footerY - 56, pw, 50, 14);
+    ctx.fill();
+    ctx.fillStyle = '#0f172a';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(options.priceText, 64, footerY - 30);
+  }
+
+  if (options.ctaText) {
+    ctx.font = '700 28px "IBM Plex Sans Thai", sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.95)';
+    ctx.textBaseline = 'top';
+    ctx.fillText(options.ctaText, 44, footerY + 14);
+  }
+
+  return canvas.toDataURL('image/png');
+}
+
+/**
+ * Renders one timed subtitle or hook banner frame as a full-frame transparent PNG
+ * for FFmpeg overlay burn-in.
+ */
+export function renderSubtitleOverlayPng(
+  width: number,
+  height: number,
+  spec: EditSpec,
+  cue: SubtitleCue | { text: string; isHook?: boolean },
+): string {
+  const canvas = document.createElement('canvas');
+  canvas.width = width || 720;
+  canvas.height = height || 1280;
+  const ctx = canvas.getContext('2d')!;
+
+  const isHook = 'isHook' in cue && cue.isHook;
+  const fontSize = isHook ? Math.round((spec.subtitleSize || 42) * 1.1) : spec.subtitleSize || 42;
+  const fontFamily = spec.subtitleFont || 'Kanit';
+  ctx.font = `800 ${fontSize}px "${fontFamily}", "IBM Plex Sans Thai", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  const lines = wrapThaiText(ctx, cue.text, canvas.width - 90, 3);
+  const lineH = fontSize * 1.38;
+  const blockH = lines.length * lineH + 28;
+  const maxW = Math.max(...lines.map((l) => ctx.measureText(l).width), 120) + 52;
+
+  const centerY = isHook
+    ? canvas.height * 0.16
+    : spec.subtitlePosition === 'top'
+      ? canvas.height * 0.2
+      : spec.subtitlePosition === 'center'
+        ? canvas.height * 0.52
+        : canvas.height * 0.78;
+
+  // Pill backdrop
+  ctx.fillStyle = isHook ? 'rgba(13, 148, 136, 0.92)' : 'rgba(15, 23, 42, 0.78)';
+  ctx.beginPath();
+  ctx.roundRect((canvas.width - maxW) / 2, centerY - blockH / 2, maxW, blockH, 18);
+  ctx.fill();
+
+  const startY = centerY - ((lines.length - 1) * lineH) / 2;
+  lines.forEach((line, idx) => {
+    const ly = startY + idx * lineH;
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 7;
+    ctx.strokeStyle = 'rgba(2, 6, 23, 0.9)';
+    ctx.strokeText(line, canvas.width / 2, ly);
+    ctx.fillStyle = isHook ? '#ffffff' : spec.subtitleColor || '#ffffff';
+    ctx.fillText(line, canvas.width / 2, ly);
+  });
+
+  return canvas.toDataURL('image/png');
+}
+
+function wrapThaiText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  maxLines: number,
+): string[] {
+  const words = text.trim().split(/\s+/);
+  const lines: string[] = [];
+  let current = '';
+
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (ctx.measureText(candidate).width <= maxWidth) {
+      current = candidate;
+    } else if (!current) {
+      // Character-level wrap for long Thai runs without spaces
+      let chunk = '';
+      for (const ch of word) {
+        if (ctx.measureText(chunk + ch).width > maxWidth && chunk) {
+          lines.push(chunk);
+          chunk = ch;
+          if (lines.length >= maxLines) return lines.slice(0, maxLines);
+        } else {
+          chunk += ch;
+        }
+      }
+      current = chunk;
+    } else {
+      lines.push(current);
+      current = word;
+      if (lines.length >= maxLines) return lines.slice(0, maxLines);
+    }
+  }
+  if (current && lines.length < maxLines) {
+    lines.push(current);
+  }
+  return lines.length ? lines : [text];
+}
