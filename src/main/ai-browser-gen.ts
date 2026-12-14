@@ -854,46 +854,80 @@ interface MetaSidebarSnapshot {
 
 /**
  * Snapshots left-sidebar chat entries on Meta.ai ("ประวัติ / History") BEFORE submitting a prompt.
- * Meta.ai renders each history item as `<li><div><a href="/prompt/<UUID>"><span>title</span></a></div></li>`
- * (with StyleX fallback for non-anchor rows). Captures ALL unique `/prompt/<UUID>` hrefs below "ประวัติ".
+ * Auto-expands collapsed sidebar & waits briefly for History links to hydrate so `beforeSnap.hrefs`
+ * contains EVERY existing chat UUID — preventing us from ever mistaking an old/lower chat for a new one!
  */
 async function snapshotMetaSidebarChats(win: import('electron').BrowserWindow): Promise<MetaSidebarSnapshot> {
   if (win.isDestroyed()) return { count: 0, topHref: '', hrefs: [], keys: [] };
   try {
-    return (await win.webContents.executeJavaScript(
-      `(() => {
-        const NAV_SKIP_RE = /^(แชทใหม่|ค้นหา|สื่อ|อาร์ติแฟกต์|กำหนดเวลาแล้ว|vibes|new chat|search|media|artifacts|scheduled|ปักหมุดแล้ว|pinned|ประวัติ|history|recent|today|วันนี้|เพิ่มเติม|see more|more)$/i;
-        const historyHeading = Array.from(document.querySelectorAll('div, span, h2, h3, p')).find((el) => {
-          if (el.childElementCount > 2) return false;
-          const r = el.getBoundingClientRect();
-          if (r.left > 280 || r.width > 280 || r.width < 12 || r.height < 10) return false;
-          return /^(ประวัติ|history|recent|ล่าสุด|วันนี้|today)$/i.test((el.innerText || '').trim());
-        });
-        const pinnedHeading = Array.from(document.querySelectorAll('div, span, h2, h3, p')).find((el) => {
-          if (el.childElementCount > 2) return false;
-          const r = el.getBoundingClientRect();
-          if (r.left > 280 || r.width > 280 || r.width < 12) return false;
-          return /^(ปักหมุดแล้ว|pinned)$/i.test((el.innerText || '').trim());
-        });
-        const minY = historyHeading
-          ? historyHeading.getBoundingClientRect().bottom - 4
-          : pinnedHeading
-            ? pinnedHeading.getBoundingClientRect().bottom + 140
-            : 210;
+    // Expand collapsed sidebar first so History links are rendered before taking the baseline snapshot
+    const expandBtn = (await win.webContents
+      .executeJavaScript(
+        `(() => {
+          const hasSidebarText = Array.from(document.querySelectorAll('div, span, a, button')).some((el) => {
+            const r = el.getBoundingClientRect();
+            if (r.left > 260 || r.width < 10) return false;
+            return /^(ประวัติ|แชทใหม่|ปักหมุดแล้ว|history|new chat)$/i.test((el.innerText || '').trim());
+          });
+          if (hasSidebarText) return null;
+          const toggle = Array.from(document.querySelectorAll('button, [role="button"]')).find((b) => {
+            if (b.closest?.('#sellclip-ai-hud')) return false;
+            const r = b.getBoundingClientRect();
+            if (r.left > 240 || r.top > 110 || r.width < 18 || r.width > 56 || r.height < 18 || r.height > 56) return false;
+            const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
+            return /sidebar|menu|expand|open|toggle|แถบด้านข้าง|เมนู|เปิด|ประวัติ/i.test(lbl) || r.left >= 44;
+          });
+          if (!toggle) return null;
+          const r = toggle.getBoundingClientRect();
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        })()`,
+        true,
+      )
+      .catch(() => null)) as { x: number; y: number } | null;
 
-        // Primary: exact <a href="/prompt/..."> / <a href="/c/..."> chat links under "ประวัติ"
-        const anchors = Array.from(document.querySelectorAll('a[href*="/prompt/"], a[href*="/c/"]'))
-          .filter((a) => {
-            if (a.closest?.('#sellclip-ai-hud')) return false;
-            const r = a.getBoundingClientRect();
-            return r.width >= 60 && r.height >= 18 && r.left <= 160 && r.right <= 360 && r.top >= minY;
-          })
-          .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+    if (expandBtn) {
+      await trustedClickAt(win, expandBtn.x, expandBtn.y);
+      await sleep(750);
+    }
 
-        if (anchors.length > 0) {
+    // Retry up to 3 times (max ~2.4s) if sidebar History links are still hydrating right after page load
+    let lastSnap: MetaSidebarSnapshot = { count: 0, topHref: '', hrefs: [], keys: [] };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      lastSnap = (await win.webContents.executeJavaScript(
+        `(() => {
+          const NAV_SKIP_RE = /^(แชทใหม่|ค้นหา|สื่อ|อาร์ติแฟกต์|กำหนดเวลาแล้ว|vibes|new chat|search|media|artifacts|scheduled|ปักหมุดแล้ว|pinned|ประวัติ|history|recent|today|วันนี้|เพิ่มเติม|see more|more)$/i;
+          const historyHeading = Array.from(document.querySelectorAll('div, span, h2, h3, p')).find((el) => {
+            if (el.childElementCount > 2) return false;
+            const r = el.getBoundingClientRect();
+            if (r.left > 280 || r.width > 280 || r.width < 12 || r.height < 10) return false;
+            return /^(ประวัติ|history|recent|ล่าสุด|วันนี้|today)$/i.test((el.innerText || '').trim());
+          });
+          const pinnedHeading = Array.from(document.querySelectorAll('div, span, h2, h3, p')).find((el) => {
+            if (el.childElementCount > 2) return false;
+            const r = el.getBoundingClientRect();
+            if (r.left > 280 || r.width > 280 || r.width < 12) return false;
+            return /^(ปักหมุดแล้ว|pinned)$/i.test((el.innerText || '').trim());
+          });
+          const minY = historyHeading
+            ? historyHeading.getBoundingClientRect().bottom - 4
+            : pinnedHeading
+              ? pinnedHeading.getBoundingClientRect().bottom + 140
+              : 210;
+
+          // Collect ALL <a href="/prompt/..."> / <a href="/c/..."> links in the left sidebar (pinned + history)
+          // so we NEVER accidentally treat any pre-existing chat as a brand-new chat!
+          const allSidebarAnchors = Array.from(document.querySelectorAll('a[href*="/prompt/"], a[href*="/c/"]'))
+            .filter((a) => {
+              if (a.closest?.('#sellclip-ai-hud')) return false;
+              const r = a.getBoundingClientRect();
+              return r.width >= 60 && r.height >= 18 && r.left <= 160 && r.right <= 360;
+            })
+            .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+
+          const historyAnchors = allSidebarAnchors.filter((a) => a.getBoundingClientRect().top >= minY);
           const hrefs = [];
           const keys = [];
-          for (const a of anchors) {
+          for (const a of allSidebarAnchors) {
             const href = a.getAttribute('href') || '';
             const txt = (a.innerText || '').replace(/\\s+/g, ' ').trim();
             if (!href || NAV_SKIP_RE.test(txt)) continue;
@@ -902,37 +936,15 @@ async function snapshotMetaSidebarChats(win: import('electron').BrowserWindow): 
               keys.push(href + '|' + txt.slice(0, 60));
             }
           }
-          return { count: hrefs.length, topHref: hrefs[0] || '', hrefs, keys };
-        }
-
-        // Fallback: StyleX clickable rows if Meta.ai ever removes <a> tags
-        const raw = [];
-        const nodes = Array.from(document.querySelectorAll('[role="link"], [role="button"], [tabindex="0"], [role="listitem"], div'));
-        for (const el of nodes) {
-          if (el.closest?.('#sellclip-ai-hud')) continue;
-          const r = el.getBoundingClientRect();
-          if (r.left > 140 || r.right > 360 || r.width < 75 || r.height < 20 || r.height > 64) continue;
-          if (r.top < minY || r.bottom > window.innerHeight - 40) continue;
-          const role = el.getAttribute('role') || '';
-          const interactive = role === 'link' || role === 'button' || role === 'listitem' || el.getAttribute('tabindex') === '0' || getComputedStyle(el).cursor === 'pointer';
-          if (!interactive) continue;
-          const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
-          if (!txt || txt.length > 140 || NAV_SKIP_RE.test(txt)) continue;
-          const href = el.getAttribute('href') || el.closest?.('a')?.getAttribute('href') || el.querySelector?.('a')?.getAttribute('href') || '';
-          raw.push({ top: r.top, width: r.width, href, key: href + '|' + txt.slice(0, 60) });
-        }
-        raw.sort((a, b) => a.top - b.top);
-        const rows = [];
-        for (const item of raw) {
-          const existing = rows.find((x) => Math.abs(x.top - item.top) < 14);
-          if (!existing) rows.push(item);
-        }
-        const hrefs = rows.map((x) => x.href).filter(Boolean);
-        const keys = rows.map((x) => x.key);
-        return { count: rows.length, topHref: hrefs[0] || '', hrefs, keys };
-      })()`,
-      true,
-    )) as MetaSidebarSnapshot;
+          const topHref = historyAnchors[0]?.getAttribute('href') || '';
+          return { count: historyAnchors.length, topHref, hrefs, keys };
+        })()`,
+        true,
+      )) as MetaSidebarSnapshot;
+      if (lastSnap.hrefs.length > 0) return lastSnap;
+      await sleep(800);
+    }
+    return lastSnap;
   } catch {
     return { count: 0, topHref: '', hrefs: [], keys: [] };
   }
@@ -1114,33 +1126,36 @@ async function ensureInsideActiveMetaChat(
         }
 
         const chooseTarget = () => {
-          // Priority 1: Brand-new chat UUID under "ประวัติ" created after submit that we are NOT currently viewing!
-          const newUnopened = candidates.find((c) => c.isNew && !c.isActive);
-          if (newUnopened) return { ...newUnopened, reason: 'new_sidebar_chat' };
+          // Rule 0: If Meta.ai ALREADY navigated into a brand-new chat URL (not in prevHrefSet), stay right here!
+          if (path !== '/' && (path.startsWith('/prompt/') || path.startsWith('/c/')) && prevHrefSet.size > 0 && !prevHrefSet.has(path)) {
+            return null;
+          }
 
-          // Priority 2: Topmost chat under "ประวัติ" changed from beforeSnap.topHref and we are NOT viewing it!
-          if (candidates[0] && prevSnap.topHref && candidates[0].href && candidates[0].href !== prevSnap.topHref && !candidates[0].isActive) {
+          // Rule 1: STRICTLY inspect ONLY the topmost 2 rows directly under "ประวัติ" (NEVER older/lower chats!)
+          const topRows = candidates.slice(0, 2);
+
+          // Priority 1: A brand-new chat UUID at the very top of "ประวัติ" that did NOT exist before submit!
+          const brandNewTop = topRows.find((c) => c.href && !prevHrefSet.has(c.href) && !c.isActive);
+          if (brandNewTop) return { ...brandNewTop, reason: 'new_top_chat' };
+
+          // Priority 2: Topmost chat (#1) changed to a different href than beforeSnap.topHref and isn't active yet
+          if (
+            candidates[0] &&
+            candidates[0].href &&
+            prevSnap.topHref &&
+            candidates[0].href !== prevSnap.topHref &&
+            !prevHrefSet.has(candidates[0].href) &&
+            !candidates[0].isActive
+          ) {
             return { ...candidates[0], reason: 'top_href_changed' };
           }
 
-          // Priority 3: List grew and topmost row is not active
-          if (candidates.length > prevCount && candidates[0] && !candidates[0].isActive) {
-            return { ...candidates[0], reason: 'prepended_top_chat' };
+          // Priority 3: Brand-new Meta.ai account with 0 prior history (prevHrefSet was empty) still on Home -> click #1 ONLY!
+          if (prevHrefSet.size === 0 && onHomeWelcome && candidates[0] && !candidates[0].isActive) {
+            return { ...candidates[0], reason: 'first_account_chat' };
           }
 
-          // Priority 4: Still stuck on Home welcome screen ("ฉันช่วยอะไรคุณได้บ้าง" or path === '/') -> click top history chat!
-          if (onHomeWelcome && candidates.length > 0) {
-            const hintWords = (hint || '').split(/\\s+/).filter((w) => w.length >= 4).slice(0, 6);
-            const matched =
-              candidates.find((c) => c.isNew) ||
-              candidates.find((c) => c.hasBlueDot && !c.isActive) ||
-              candidates.find((c) => hintWords.some((w) => c.txt.toLowerCase().includes(w.toLowerCase()))) ||
-              candidates[0];
-            if (matched && !matched.isActive) {
-              return { ...matched, reason: 'home_top_history' };
-            }
-          }
-
+          // Otherwise: new chat hasn't appeared at the top of "ประวัติ" yet — WAIT instead of clicking an old/lower tab!
           return null;
         };
 
