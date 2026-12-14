@@ -591,6 +591,38 @@ async function snapshotMediaUrls(win: import('electron').BrowserWindow): Promise
   }
 }
 
+async function downloadViaChromiumNative(
+  win: import('electron').BrowserWindow,
+  sess: import('electron').Session,
+  url: string,
+  destPath: string,
+): Promise<boolean> {
+  if (!url || !/^https?:\/\//i.test(url) || win.isDestroyed()) return false;
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sess.removeListener('will-download', onDl);
+      resolve(ok);
+    };
+    const onDl = (_evt: Electron.Event, item: Electron.DownloadItem) => {
+      item.setSavePath(destPath);
+      item.once('done', (_e, state) => {
+        finish(state === 'completed' && fs.existsSync(destPath) && fs.statSync(destPath).size > 2000);
+      });
+    };
+    sess.on('will-download', onDl);
+    const timer = setTimeout(() => finish(false), 25_000);
+    try {
+      win.webContents.downloadURL(url);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
 async function downloadBrowserAsset(
   win: import('electron').BrowserWindow,
   sess: import('electron').Session,
@@ -598,7 +630,17 @@ async function downloadBrowserAsset(
 ): Promise<{ buf: Buffer; contentType: string } | null> {
   if (!assetUrl) return null;
 
-  // Handle blob: URLs inside the page context
+  // Handle inline data: URLs (e.g. data:image/jpeg;base64,...)
+  if (assetUrl.startsWith('data:')) {
+    const m = /^data:([^;,]+);base64,(.+)$/i.exec(assetUrl);
+    if (m) {
+      const buf = Buffer.from(m[2], 'base64');
+      if (buf.byteLength >= 500) return { buf, contentType: m[1] };
+    }
+    return null;
+  }
+
+  // Handle blob: URLs inside the page context (works for Blob URLs; MSE MediaSource blobs throw & return null cleanly)
   if (assetUrl.startsWith('blob:')) {
     try {
       const res = (await win.webContents.executeJavaScript(
@@ -622,7 +664,7 @@ async function downloadBrowserAsset(
     }
   }
 
-  // Handle https:// URLs via authenticated partition session (with in-page fetch fallback)
+  // Handle https:// URLs via authenticated partition session (with in-page fetch & native Chromium downloadURL fallback)
   if (/^https?:\/\//i.test(assetUrl)) {
     try {
       const resp = await sess.fetch(assetUrl, {
@@ -640,7 +682,7 @@ async function downloadBrowserAsset(
         }
       }
     } catch {
-      // fall through to in-page fetch
+      // fall through
     }
 
     // Fallback: in-page fetch with page cookies/origin
@@ -674,7 +716,9 @@ async function downloadBrowserAsset(
 }
 
 /**
- * Layer 3: Clicks the platform's official Download button on the generated video card
+ * Layer 3: Clicks the platform's official Download action on the generated video card
+ * (handles direct Download icon, Meta.ai hover -> "..." More/เพิ่มเติม menu -> ดาวน์โหลด,
+ *  and clicking the video card to open its Lightbox viewer -> ดาวน์โหลด)
  * and intercepts Electron's will-download silently straight to outPath (ZERO Save As dialog!).
  */
 async function tryOfficialDownloadButton(
@@ -705,11 +749,76 @@ async function tryOfficialDownloadButton(
     };
 
     sess.on('will-download', onDownload);
-    const timer = setTimeout(() => finish(false), 14_000);
+    const timer = setTimeout(() => finish(false), 24_000);
+
+    const findDownloadControl = async (nearRect?: { left: number; right: number; top: number; bottom: number } | null) =>
+      (await win.webContents
+        .executeJavaScript(
+          `((near) => {
+            const controls = Array.from(
+              document.querySelectorAll('button, [role="button"], [role="menuitem"], a[download], a'),
+            ).filter((el) => {
+              if (el.id === 'sellclip-hud-action' || el.closest?.('#sellclip-ai-hud')) return false;
+              const r = el.getBoundingClientRect();
+              if (r.width < 14 || r.height < 14 || r.top < 0 || r.bottom > window.innerHeight) return false;
+              const lbl = (
+                (el.getAttribute('aria-label') || '') + ' ' +
+                (el.getAttribute('title') || '') + ' ' +
+                (el.innerText || '')
+              ).toLowerCase();
+              return /download|ดาวน์โหลด|บันทึกวิดีโอ|save video/i.test(lbl) || el.hasAttribute('download');
+            });
+            if (controls.length === 0) return null;
+            if (near) {
+              controls.sort((a, b) => {
+                const ra = a.getBoundingClientRect();
+                const rb = b.getBoundingClientRect();
+                const da = Math.hypot((ra.left + ra.right) / 2 - (near.left + near.right) / 2, (ra.top + ra.bottom) / 2 - (near.top + near.bottom) / 2);
+                const db = Math.hypot((rb.left + rb.right) / 2 - (near.left + near.right) / 2, (rb.top + rb.bottom) / 2 - (near.top + near.bottom) / 2);
+                return da - db;
+              });
+              const r = controls[0].getBoundingClientRect();
+              return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+            }
+            const target = controls[controls.length - 1];
+            const r = target.getBoundingClientRect();
+            return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+          })(${JSON.stringify(nearRect || null)})`,
+          true,
+        )
+        .catch(() => null)) as { x: number; y: number } | null;
+
+    const findMoreMenuControl = async (nearRect?: { left: number; right: number; top: number; bottom: number } | null) =>
+      (await win.webContents
+        .executeJavaScript(
+          `((near) => {
+            const controls = Array.from(document.querySelectorAll('button, [role="button"]')).filter((el) => {
+              if (el.id === 'sellclip-hud-action' || el.closest?.('#sellclip-ai-hud')) return false;
+              const r = el.getBoundingClientRect();
+              if (r.width < 16 || r.height < 16 || r.width > 90 || r.top < 0 || r.bottom > window.innerHeight) return false;
+              const lbl = (
+                (el.getAttribute('aria-label') || '') + ' ' +
+                (el.getAttribute('title') || '') + ' ' +
+                (el.innerText || '')
+              ).toLowerCase();
+              const isMore = /more|options|เพิ่มเติม|ตัวเลือก|เมนู|actions/i.test(lbl) || el.getAttribute('aria-haspopup') === 'menu';
+              if (!isMore) return false;
+              if (!near) return true;
+              // Must be reasonably close to the video card (not top nav bar far away unless inside lightbox)
+              return r.left >= near.left - 80 && r.right <= near.right + 120 && r.top >= near.top - 80 && r.bottom <= near.bottom + 120;
+            });
+            if (controls.length === 0) return null;
+            const target = controls[controls.length - 1];
+            const r = target.getBoundingClientRect();
+            return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+          })(${JSON.stringify(nearRect || null)})`,
+          true,
+        )
+        .catch(() => null)) as { x: number; y: number } | null;
 
     void (async () => {
       try {
-        // First hover over the latest <video> element to reveal overlay action buttons (like Meta.ai Download icon)
+        win.focus();
         const vidRect = (await win.webContents.executeJavaScript(
           `(() => {
             const vids = Array.from(document.querySelectorAll('video'));
@@ -724,32 +833,54 @@ async function tryOfficialDownloadButton(
 
         if (vidRect) {
           win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.round(vidRect.x), y: Math.round(vidRect.y) });
-          await sleep(500);
+          await sleep(600);
         }
 
-        // Locate Download / ดาวน์โหลด button near the latest video
-        const dlCoords = (await win.webContents.executeJavaScript(
-          `(() => {
-            const controls = Array.from(document.querySelectorAll('button, [role="button"], a[download], a')).filter((el) => {
-              if (el.id === 'sellclip-hud-action' || el.closest?.('#sellclip-ai-hud')) return false;
-              const r = el.getBoundingClientRect();
-              if (r.width < 16 || r.height < 16 || r.top < 0 || r.bottom > window.innerHeight) return false;
-              const lbl = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || '')).toLowerCase();
-              return /download|ดาวน์โหลด|บันทึกวิดีโอ|save video/i.test(lbl) || el.hasAttribute('download');
-            });
-            if (controls.length === 0) return null;
-            const target = controls[controls.length - 1];
-            const r = target.getBoundingClientRect();
-            return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-          })()`,
-          true,
-        )) as { x: number; y: number } | null;
-
-        if (!dlCoords) {
-          finish(false);
-          return;
+        // Pass 1: Direct Download button near the video
+        let dlCoords = await findDownloadControl(vidRect);
+        if (dlCoords) {
+          await trustedClickAt(win, dlCoords.x, dlCoords.y);
+          await sleep(3500);
+          if (settled) return;
         }
-        await trustedClickAt(win, dlCoords.x, dlCoords.y);
+
+        // Pass 2: Meta.ai "..." (More / เพิ่มเติม) menu on the video card -> "ดาวน์โหลด / Download"
+        const moreCoords = await findMoreMenuControl(vidRect);
+        if (moreCoords) {
+          await trustedClickAt(win, moreCoords.x, moreCoords.y);
+          await sleep(800);
+          dlCoords = await findDownloadControl(null);
+          if (dlCoords) {
+            await trustedClickAt(win, dlCoords.x, dlCoords.y);
+            await sleep(3500);
+            if (settled) return;
+          }
+        }
+
+        // Pass 3: Click the video card to open Meta.ai's full-screen media lightbox viewer -> Download or More -> Download
+        if (vidRect) {
+          await trustedClickAt(win, vidRect.x, vidRect.y);
+          await sleep(1200);
+          dlCoords = await findDownloadControl(null);
+          if (dlCoords) {
+            await trustedClickAt(win, dlCoords.x, dlCoords.y);
+            await sleep(4000);
+            if (settled) return;
+          }
+          const lightboxMore = await findMoreMenuControl(null);
+          if (lightboxMore) {
+            await trustedClickAt(win, lightboxMore.x, lightboxMore.y);
+            await sleep(800);
+            dlCoords = await findDownloadControl(null);
+            if (dlCoords) {
+              await trustedClickAt(win, dlCoords.x, dlCoords.y);
+              await sleep(4000);
+              if (settled) return;
+            }
+          }
+        }
+
+        if (!settled) finish(false);
       } catch {
         finish(false);
       }
@@ -1054,6 +1185,13 @@ export async function runAiBrowserGeneration(
         if (dl) {
           const ext = dl.contentType.includes('png') ? 'png' : dl.contentType.includes('webp') ? 'webp' : 'jpg';
           generatedImagePath = store.saveBufferToMedia(dl.buf, 'images', ext, 'aigen');
+        } else if (/^https?:\/\//i.test(foundImgUrl)) {
+          const nativeImgDest = path.join(store.getMediaDir('images'), `aigen_${Date.now()}.jpg`);
+          if (await downloadViaChromiumNative(win, sess, foundImgUrl, nativeImgDest)) {
+            generatedImagePath = nativeImgDest;
+          }
+        }
+        if (generatedImagePath) {
           req.onProgress(2, 54, 'สร้างภาพสำเร็จ! กำลังเริ่มขั้นตอนสร้างวิดีโอจากภาพ...', generatedImagePath);
         }
       }
@@ -1097,9 +1235,21 @@ export async function runAiBrowserGeneration(
       )?.[1]?.[0] || '';
       const isVideoResp =
         /video\/mp4|video\/webm/i.test(ctHeader) ||
-        (/\.mp4(\?|$)/i.test(u) && !/bytestart=|byteend=/i.test(u));
-      if (isVideoResp && !/bytestart=|byteend=/i.test(u) && !capturedMp4Urls.includes(u)) {
-        capturedMp4Urls.push(u);
+        /fbcdn\.net.*\.mp4|video.*\.fbcdn|\.mp4(\?|$)/i.test(u);
+      if (isVideoResp) {
+        // Strip Facebook/Meta.ai DASH byte-range params so we obtain the clean full-file MP4 URL!
+        let cleanUrl = u;
+        try {
+          const parsed = new URL(u);
+          parsed.searchParams.delete('bytestart');
+          parsed.searchParams.delete('byteend');
+          cleanUrl = parsed.toString();
+        } catch {
+          // keep original
+        }
+        if (!capturedMp4Urls.includes(cleanUrl)) {
+          capturedMp4Urls.push(cleanUrl);
+        }
       }
     };
     vidSess.webRequest.onResponseStarted(
@@ -1169,14 +1319,16 @@ export async function runAiBrowserGeneration(
       .catch(() => {});
 
     const noLaughClause = req.noLaugh
-      ? ' Do not laugh or grin exaggeratedly; keep a calm, natural, confident facial expression.'
+      ? ' ห้ามคนในวิดีโอหัวเราะ ให้สีหน้าเป็นธรรมชาติและสงบ (no laughing, calm natural expression).'
       : '';
     const fullVideoPrompt =
-      `Create a vertical ${req.aspectRatio} ${req.durationSec}-second product video: ${req.videoPrompt}${noLaughClause}`.trim();
+      sameAccountAndProvider && req.videoEngine === 'meta_ai' && req.imageEngine !== 'none'
+        ? `สร้างวิดีโอจากภาพที่เพิ่งสร้างด้านบน (ใช้ภาพนั้นเป็นเฟรมแรก ไม่ต้องสร้างภาพใหม่) ความยาว ${req.durationSec} วินาที: ${req.videoPrompt}${noLaughClause}`.trim()
+        : `สร้างวิดีโอ ${req.aspectRatio} ความยาว ${req.durationSec} วินาที โดยใช้คนและสินค้าจากภาพที่แนบ: ${req.videoPrompt}${noLaughClause}`.trim();
 
     let triggeredInPlaceAnimate = false;
     if (sameAccountAndProvider && req.videoEngine === 'meta_ai') {
-      // Try clicking Meta.ai's "Animate" / "สร้างวิดีโอ" button right on the newly generated image using trusted click
+      // First try clicking Meta.ai's "Animate" / "สร้างวิดีโอ" button right on the newly generated image
       const animCoords = (await vidWin.webContents
         .executeJavaScript(
           `(() => {
@@ -1185,7 +1337,7 @@ export async function runAiBrowserGeneration(
               const r = b.getBoundingClientRect();
               if (r.width < 16 || r.height < 16 || r.top < 0 || r.bottom > window.innerHeight) return false;
               const txt = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase();
-              return /animate|สร้างวิดีโอ|ทำเป็นวิดีโอ|เคลื่อนไหว/i.test(txt);
+              return /^animate$|animate image|สร้างวิดีโอ|ทำเป็นวิดีโอ|เคลื่อนไหว/i.test(txt);
             });
             if (btns.length > 0) {
               const r = btns[btns.length - 1].getBoundingClientRect();
@@ -1204,18 +1356,22 @@ export async function runAiBrowserGeneration(
     }
 
     if (!triggeredInPlaceAnimate) {
-      const filesForVideo: string[] = [];
-      if (generatedImagePath && fs.existsSync(generatedImagePath)) {
-        filesForVideo.push(generatedImagePath);
-      } else {
-        const pFile = await ensureLocalImageFile(store, vidSess, req.presenterImageRef, 'ref_pres');
-        const prodFile = await ensureLocalImageFile(store, vidSess, req.productImageRef, 'ref_prod');
-        if (pFile) filesForVideo.push(pFile);
-        if (prodFile) filesForVideo.push(prodFile);
-      }
+      // If we are ALREADY in the same Meta.ai chat right after Stage 2 created the hero image,
+      // DO NOT re-upload the product image — ask Meta.ai to animate the hero image directly above!
+      if (!(sameAccountAndProvider && req.videoEngine === 'meta_ai' && req.imageEngine !== 'none')) {
+        const filesForVideo: string[] = [];
+        if (generatedImagePath && fs.existsSync(generatedImagePath)) {
+          filesForVideo.push(generatedImagePath);
+        } else {
+          const pFile = await ensureLocalImageFile(store, vidSess, req.presenterImageRef, 'ref_pres');
+          const prodFile = await ensureLocalImageFile(store, vidSess, req.productImageRef, 'ref_prod');
+          if (pFile) filesForVideo.push(pFile);
+          if (prodFile) filesForVideo.push(prodFile);
+        }
 
-      if (filesForVideo.length > 0) {
-        await attachImagesToComposer(vidWin, filesForVideo);
+        if (filesForVideo.length > 0) {
+          await attachImagesToComposer(vidWin, filesForVideo);
+        }
       }
       await fillPromptAndSubmit(vidWin, fullVideoPrompt);
     }
@@ -1264,13 +1420,17 @@ export async function runAiBrowserGeneration(
                 v.getAttribute('src') ||
                 '';
               if (!src || base.has(src)) continue;
+              // Must be a real rendered video (skip tiny spinner/loading animations < 150px!)
+              const vw = Math.max(v.videoWidth || 0, v.clientWidth || 0);
+              const vh = Math.max(v.videoHeight || 0, v.clientHeight || 0);
+              if (vw < 150 || vh < 150) continue;
               if (v.readyState >= 1 || /\\.mp4|fbcdn|googleusercontent|blob:/i.test(src)) {
                 fresh.push(src);
               }
             }
             if (fresh.length > 0) return fresh[fresh.length - 1];
-            // Also check explicit download links to mp4
-            const links = Array.from(document.querySelectorAll('a[href*=".mp4"], a[download]'));
+            // Only accept explicit .mp4 links (never generic a[download] which can match still images!)
+            const links = Array.from(document.querySelectorAll('a[href*=".mp4"]'));
             for (let i = links.length - 1; i >= 0; i--) {
               const href = links[i].href || '';
               if (href && !base.has(href)) return href;
@@ -1318,7 +1478,7 @@ export async function runAiBrowserGeneration(
       ]),
     ).filter(Boolean);
 
-    // Layer 1 & 2: Direct authenticated download of full HTTPS MP4 (or non-MSE blob)
+    // Layer 1 & 2: Direct authenticated download + Chromium native downloadURL on full HTTPS MP4 URLs
     for (const u of candidateUrls) {
       const dlVid = await downloadBrowserAsset(vidWin, vidSess, u);
       if (dlVid && dlVid.buf.byteLength >= 15_000) {
@@ -1328,18 +1488,25 @@ export async function runAiBrowserGeneration(
         savedFinalPath = dest;
         break;
       }
+      if (/^https?:\/\//i.test(u)) {
+        const okNative = await downloadViaChromiumNative(vidWin, vidSess, u, outPath);
+        if (okNative && fs.existsSync(outPath) && fs.statSync(outPath).size >= 15_000) {
+          savedFinalPath = outPath;
+          break;
+        }
+      }
     }
 
-    // Layer 3: Silent will-download via Meta.ai / Google Flow official Download button (handles MSE blobs!)
+    // Layer 3: Silent will-download via Meta.ai / Google Flow official Download or "..." More -> ดาวน์โหลด menu
     if (!savedFinalPath) {
-      req.onProgress(4, 94, 'กำลังกดปุ่มดาวน์โหลดวิดีโอต้นฉบับจากหน้าต่างเบราว์เซอร์...', generatedImagePath || undefined);
+      req.onProgress(4, 94, 'กำลังกดเมนูดาวน์โหลด (••• → ดาวน์โหลด) จากหน้าต่างเบราว์เซอร์...', generatedImagePath || undefined);
       const okOfficial = await tryOfficialDownloadButton(vidWin, vidSess, outPath);
       if (okOfficial && fs.existsSync(outPath) && fs.statSync(outPath).size >= 15_000) {
         savedFinalPath = outPath;
       }
     }
 
-    // Layer 4: Zero-failure fallback — capture playing <video> stream + remux to H.264 MP4 via FFmpeg
+    // Layer 4: Fallback — capture playing <video> stream + remux to H.264 MP4 via FFmpeg
     if (!savedFinalPath) {
       req.onProgress(4, 96, 'กำลังบันทึกสตรีมวิดีโอความละเอียดสูงลงคลัง (Stream Capture)...', generatedImagePath || undefined);
       const okStream = await capturePlayingVideoViaStream(store, vidWin, outPath);
@@ -1356,7 +1523,9 @@ export async function runAiBrowserGeneration(
     }
 
     if (!savedFinalPath || !fs.existsSync(savedFinalPath)) {
-      throw new Error('ไม่สามารถดาวน์โหลดไฟล์วิดีโอจากหน้าต่างเบราว์เซอร์ได้');
+      throw new Error(
+        `ไม่สามารถดาวน์โหลดไฟล์วิดีโออัตโนมัติได้ (พบลิงก์ ${candidateUrls.length} รายการ: ${foundVideoUrl.slice(0, 48)}) — กรุณากดดาวน์โหลดในหน้าต่าง Meta.ai แล้วนำเข้าที่หน้า คลังวิดีโอ`,
+      );
     }
 
     await vidWin.webContents
