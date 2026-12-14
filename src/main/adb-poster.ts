@@ -333,11 +333,34 @@ export async function publishShopeeVideoViaAdb(
 
   try {
     // 1. Wake screen & isolate ONLY the current video in /sdcard/Movies/SellClip
-    // Cleaning old clips guarantees the "SellClip" album ALWAYS has exactly 1 clip -> ZERO video mix-up across batch queues!
+    // Also remove any legacy /sdcard/DCIM/SellClip folder so Shopee NEVER shows two duplicate "SellClip" albums!
     logStep(`📱 เชื่อมต่อมือถือ ${req.serial} (${screen.w}x${screen.h} • Android ${diag.androidVersion})`);
     await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', 'KEYCODE_WAKEUP']).catch(() => {});
+    await runAdb(adb, req.serial, ['shell', 'rm', '-rf', '/sdcard/DCIM/SellClip']).catch(() => {});
+    await runAdb(adb, req.serial, [
+      'shell',
+      'content',
+      'call',
+      '--uri',
+      'content://media/external',
+      '--method',
+      'scan_file',
+      '--arg',
+      '/sdcard/DCIM/SellClip',
+    ]).catch(() => {});
     await runAdb(adb, req.serial, ['shell', 'mkdir', '-p', '/sdcard/Movies/SellClip']).catch(() => {});
     await runAdb(adb, req.serial, ['shell', 'rm', '-f', '/sdcard/Movies/SellClip/*']).catch(() => {});
+    await runAdb(adb, req.serial, [
+      'shell',
+      'content',
+      'call',
+      '--uri',
+      'content://media/external',
+      '--method',
+      'scan_file',
+      '--arg',
+      '/sdcard/Movies/SellClip',
+    ]).catch(() => {});
 
     const safeName = `sellclip_${Date.now()}${path.extname(req.videoFilePath) || '.mp4'}`;
     const remotePath = `/sdcard/Movies/SellClip/${safeName}`;
@@ -538,11 +561,22 @@ export async function publishShopeeVideoViaAdb(
       let pickedAlbum = false;
       for (let scrollTry = 0; scrollTry < 5 && !pickedAlbum; scrollTry++) {
         const albumNodes = await dumpUiNodes(adb, req.serial);
-        const sellClipRow = albumNodes.find(
+        const sellClipRows = albumNodes.filter(
           (n) => n.text.trim().toLowerCase() === 'sellclip' && n.cy > screen.h * 0.10,
         );
-        if (sellClipRow) {
-          await safeTap(adb, req.serial, sellClipRow.cx, sellClipRow.cy);
+        // Prefer the SellClip row whose adjacent count text is "1" (our freshly isolated single clip), else pick the last matching row
+        const preferredRow =
+          sellClipRows.find((row) =>
+            albumNodes.some(
+              (cnt) =>
+                cnt.text.trim() === '1' &&
+                Math.abs(cnt.x1 - row.x1) < 120 &&
+                cnt.y1 >= row.y2 - 20 &&
+                cnt.y1 <= row.y2 + 120,
+            ),
+          ) || sellClipRows[sellClipRows.length - 1];
+        if (preferredRow) {
+          await safeTap(adb, req.serial, preferredRow.cx, preferredRow.cy);
           await sleep(1500);
           pickedAlbum = true;
           logStep('✓ เปิดอัลบั้ม SellClip แล้ว');
