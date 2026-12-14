@@ -120,6 +120,7 @@ interface UiNode {
   text: string;
   desc: string;
   resId: string;
+  className: string;
   clickable: boolean;
   cx: number;
   cy: number;
@@ -150,6 +151,7 @@ function parseUiDumpXml(xml: string): UiNode[] {
       text: getAttr('text'),
       desc: getAttr('content-desc'),
       resId: getAttr('resource-id'),
+      className: getAttr('class'),
       clickable: getAttr('clickable') === 'true',
       x1,
       y1,
@@ -278,15 +280,21 @@ async function inputUnicodeTextOnPhone(
 }
 
 /**
- * Captures the live screen PNG via ADB and scans the "แชร์อัตโนมัติไปยัง" WhatsApp icon zone
- * (x = 55%..78%, y = 58%..84%) for WhatsApp's bright green circle (#25D366 / G > 140, G-R > 55, G-B > 55).
- * Returns the exact center (cx, cy) ONLY when WhatsApp auto-share is currently ON (green);
- * returns null when already OFF (gray) so we NEVER accidentally toggle it back ON!
+ * Single fast PNG screenshot analyzer (~150ms) for Shopee's PublishVideoActivity:
+ * 1. `hasDarkCaptionOverlay`: detects Shopee's dimmed gray scrim when the caption EditText cursor
+ *    is still focused (blocks WhatsApp toggle, Add Product, and Post button until "ตกลง" is tapped!).
+ *    Normal white page margin luminance is ~245-255; dimmed scrim drops to ~115-150.
+ * 2. `whatsappGreen`: scans the "แชร์อัตโนมัติไปยัง" zone (x=55%..78%, y=58%..84%) for WhatsApp's
+ *    bright green circle (#25D366) so we ONLY tap it when ON (green), never when already OFF (gray).
  */
-async function findActiveGreenWhatsappButton(
+async function inspectPublishScreenPixels(
   adbPath: string,
   serial: string,
-): Promise<{ cx: number; cy: number; count: number } | null> {
+): Promise<{
+  hasDarkCaptionOverlay: boolean;
+  hasCaptionDoneBtn: boolean;
+  whatsappGreen: { cx: number; cy: number; count: number } | null;
+} | null> {
   try {
     const { stdout } = await execFileAsync(adbPath, ['-s', serial, 'exec-out', 'screencap', '-p'], {
       windowsHide: true,
@@ -295,7 +303,6 @@ async function findActiveGreenWhatsappButton(
       timeout: 15_000,
     });
     const data = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout, 'binary');
-    // Validate PNG signature
     if (data.length < 32 || data[0] !== 0x89 || data[1] !== 0x50 || data[2] !== 0x4e || data[3] !== 0x47) {
       return null;
     }
@@ -324,15 +331,27 @@ async function findActiveGreenWhatsappButton(
     }
 
     if (!w || !h || idatParts.length === 0) return null;
-    const bpp = colorType === 2 ? 3 : 4; // RGB or RGBA
+    const bpp = colorType === 2 ? 3 : 4;
     const raw = zlib.inflateSync(Buffer.concat(idatParts));
     const stride = w * bpp;
     const yMin = Math.floor(h * 0.58);
-    const yMax = Math.min(h - 1, Math.floor(h * 0.84));
+    const yMax = Math.min(h - 1, Math.floor(h * 0.85));
     const xMin = Math.floor(w * 0.55);
     const xMax = Math.min(w - 1, Math.floor(w * 0.78));
 
-    // Reconstruct PNG scanlines up to yMax only (fast!)
+    // Clean margin sample positions to detect dark caption scrim (blank white areas on lower form)
+    const scrimXs = [Math.floor(w * 0.03), Math.floor(w * 0.08), Math.floor(w * 0.5), Math.floor(w * 0.94)];
+    const scrimYMin = Math.floor(h * 0.79);
+    const scrimYMax = Math.min(yMax, Math.floor(h * 0.845));
+    const lumSamples: number[] = [];
+
+    // Top-right "ตกลง" orange text region on PublishVideoActivity (only shown when caption EditText has cursor focus!)
+    const doneYMin = Math.floor(h * 0.048);
+    const doneYMax = Math.floor(h * 0.085);
+    const doneXMin = Math.floor(w * 0.84);
+    const doneXMax = Math.min(w - 1, Math.floor(w * 0.97));
+    let doneOrangeCount = 0;
+
     let prevRow = new Uint8Array(stride);
     let curRow = new Uint8Array(stride);
     let sumX = 0;
@@ -365,6 +384,18 @@ async function findActiveGreenWhatsappButton(
         curRow[i] = val;
       }
 
+      if (y >= doneYMin && y <= doneYMax) {
+        for (let x = doneXMin; x <= doneXMax; x += 2) {
+          const off = x * bpp;
+          const r = curRow[off];
+          const g = curRow[off + 1];
+          const b = curRow[off + 2];
+          if (r > 190 && g < 145 && b < 95 && r - b > 95) {
+            doneOrangeCount++;
+          }
+        }
+      }
+
       if (y >= yMin && (y & 1) === 0) {
         for (let x = xMin; x <= xMax; x += 2) {
           const off = x * bpp;
@@ -379,17 +410,55 @@ async function findActiveGreenWhatsappButton(
         }
       }
 
+      if (y >= scrimYMin && y <= scrimYMax && y % 16 === 0) {
+        for (const sx of scrimXs) {
+          const off = sx * bpp;
+          const lum = Math.round(0.299 * curRow[off] + 0.587 * curRow[off + 1] + 0.114 * curRow[off + 2]);
+          lumSamples.push(lum);
+        }
+      }
+
       const tmp = prevRow;
       prevRow = curRow;
       curRow = tmp;
     }
 
-    if (count >= 150) {
-      return { cx: Math.round(sumX / count), cy: Math.round(sumY / count), count };
+    let hasDarkCaptionOverlay = false;
+    if (lumSamples.length > 0) {
+      lumSamples.sort((a, b) => a - b);
+      const medianLum = lumSamples[Math.floor(lumSamples.length / 2)];
+      // Normal white Shopee background is ~245-255; dark caption scrim drops to ~115-155
+      hasDarkCaptionOverlay = medianLum < 195;
     }
-    return null;
+
+    return {
+      hasDarkCaptionOverlay,
+      hasCaptionDoneBtn: doneOrangeCount >= 28,
+      whatsappGreen: count >= 150 ? { cx: Math.round(sumX / count), cy: Math.round(sumY / count), count } : null,
+    };
   } catch {
     return null;
+  }
+}
+
+/**
+ * Ensures Shopee's caption editor cursor/keyboard/dark-scrim overlay ("ตกลง" mode) is completely dismissed
+ * so taps on AI Label, Add Product, WhatsApp toggle, and Post NEVER get absorbed by the overlay!
+ */
+async function ensureCaptionOverlayDismissed(
+  adbPath: string,
+  serial: string,
+  screen: { w: number; h: number },
+): Promise<void> {
+  await hideKeyboardSafely(adbPath, serial);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const px = await inspectPublishScreenPixels(adbPath, serial);
+    if (!px || (!px.hasDarkCaptionOverlay && !px.hasCaptionDoneBtn)) break;
+    // Tap "ตกลง" at top-right (x=91%, y=6.5%) to commit caption, blur EditText cursor, & clear dark overlay
+    await safeTap(adbPath, serial, screen.w * 0.91, screen.h * 0.065);
+    await sleep(750);
+    await hideKeyboardSafely(adbPath, serial);
+    await sleep(450);
   }
 }
 
@@ -830,7 +899,6 @@ export async function publishShopeeVideoViaAdb(
     await sleep(1200);
 
     // 8. Fill Caption & Hashtags on PublishVideoActivity (smart 150-char fit so hashtags are NEVER truncated!)
-    // Note: PublishVideoActivity always blocks uiautomator dump ("could not get idle state"), so use field-verified relative coordinates directly.
     const fullCaption = formatShopeeCaptionWithHashtags(req.caption, req.hashtags, 150);
     if (fullCaption) {
       logStep(`✍️ กรอกแคปชั่น + แฮชแท็ก (${fullCaption.length}/150 ตัวอักษร)...`);
@@ -839,12 +907,10 @@ export async function publishShopeeVideoViaAdb(
       await sleep(800);
       await inputUnicodeTextOnPhone(adb, req.serial, fullCaption, diag.adbKeyboardInstalled);
       await sleep(400);
-      // CRITICAL: Shopee opens a dark modal scrim over the lower form with "ตกลง" at top-right (x=91%, y=6.5%)!
-      // Tapping "ตกลง" commits the caption & dismisses the dark overlay so AI Label, Add Product, and Post are clickable!
+      // Tap "ตกลง" at top-right (x=91%, y=6.5%) & verify dark caption scrim is 100% gone!
       await safeTap(adb, req.serial, screen.w * 0.91, screen.h * 0.065);
       await sleep(700);
-      await hideKeyboardSafely(adb, req.serial);
-      await sleep(500);
+      await ensureCaptionOverlayDismissed(adb, req.serial, screen);
     }
 
     // 9. Toggle AI-Generated Label BEFORE attaching product (fixed position before product card expands!)
@@ -855,23 +921,47 @@ export async function publishShopeeVideoViaAdb(
       await sleep(700);
     }
 
-    // 10. Attach Affiliate Product via Link ("แตะเพื่อเพิ่มสินค้า" -> 🔗 icon -> "กรอกลิงก์สินค้า" -> "นำเข้า" -> "เลือกทั้งหมด" -> "เพิ่ม")
+    // 10. Attach Affiliate Product via Link (with full retries so links are NEVER silently skipped!)
     if (req.affiliateLink) {
       logStep('🛒 เปิดหน้าเพิ่มสินค้า → แนบลิงก์ Affiliate...');
-      // Verified "แตะเพื่อเพิ่มสินค้า" pill on PublishVideoActivity (x=76%, y=30.8%)
-      await safeTap(adb, req.serial, screen.w * 0.76, screen.h * 0.308);
-      await sleep(2600);
+      let enteredAddProd = false;
+      for (let openTry = 0; openTry < 3 && !enteredAddProd; openTry++) {
+        await ensureCaptionOverlayDismissed(adb, req.serial, screen);
+        // Verified "แตะเพื่อเพิ่มสินค้า" pill on PublishVideoActivity (x=76%, y=30.8%)
+        await safeTap(adb, req.serial, screen.w * 0.76, screen.h * 0.308);
+        await sleep(2800);
+        const addProdAct = await getCurrentActivity(adb, req.serial);
+        if (!/PublishVideoActivity/i.test(addProdAct)) {
+          enteredAddProd = true;
+          break;
+        }
+      }
 
-      const addProdAct = await getCurrentActivity(adb, req.serial);
-      if (!/PublishVideoActivity/i.test(addProdAct)) {
-        // Tap top-right chain-link icon (🔗) on "เพิ่มสินค้า" ReactActivity (verified: x=92.8%, y=6.4%)
-        await safeTap(adb, req.serial, screen.w * 0.928, screen.h * 0.064);
-        await sleep(2000);
+      if (enteredAddProd) {
+        // Wait for ReactActivity "เพิ่มสินค้า" header to finish rendering before tapping 🔗 icon
+        for (let waitRender = 0; waitRender < 4; waitRender++) {
+          const preNodes = await dumpUiNodes(adb, req.serial);
+          if (preNodes.some((n) => /เพิ่มสินค้า|ค้นหาสินค้า|กรอกลิงก์สินค้า/i.test(n.text))) break;
+          await sleep(1000);
+        }
 
-        const linkPageNodes = await dumpUiNodes(adb, req.serial);
-        const onLinkPage = linkPageNodes.some((n) =>
-          /กรอกลิงก์สินค้า|รองรับเฉพาะลิงก์สินค้าใน\s*Shopee/i.test(`${n.text} ${n.desc}`),
-        );
+        // Tap top-right chain-link icon (🔗) with retry up to 3x until "กรอกลิงก์สินค้า" opens!
+        let linkPageNodes: UiNode[] = [];
+        let onLinkPage = false;
+        for (let linkTry = 0; linkTry < 3 && !onLinkPage; linkTry++) {
+          linkPageNodes = await dumpUiNodes(adb, req.serial);
+          onLinkPage = linkPageNodes.some((n) =>
+            /กรอกลิงก์สินค้า|รองรับเฉพาะลิงก์สินค้าใน\s*Shopee/i.test(`${n.text} ${n.desc}`),
+          );
+          if (onLinkPage) break;
+          await safeTap(adb, req.serial, screen.w * 0.928, screen.h * 0.064);
+          await sleep(2200);
+          linkPageNodes = await dumpUiNodes(adb, req.serial);
+          onLinkPage = linkPageNodes.some((n) =>
+            /กรอกลิงก์สินค้า|รองรับเฉพาะลิงก์สินค้าใน\s*Shopee/i.test(`${n.text} ${n.desc}`),
+          );
+        }
+
         if (onLinkPage) {
           // Clear any leftover link from a previous queued post first!
           const clearAllBtn = linkPageNodes.find((n) => /^ลบทั้งหมด$/i.test(n.text.trim()));
@@ -882,44 +972,40 @@ export async function publishShopeeVideoViaAdb(
 
           const urlBox = linkPageNodes.find(
             (n) =>
-              /รองรับเฉพาะลิงก์|ลิงก์สินค้า/i.test(n.text) && n.clickable && n.y2 - n.y1 > 100,
+              (/รองรับเฉพาะลิงก์|ลิงก์สินค้า/i.test(n.text) || /EditText/i.test(n.className)) &&
+              n.clickable &&
+              n.y2 - n.y1 > 80,
           );
-          if (urlBox) {
-            await safeTap(adb, req.serial, urlBox.cx, urlBox.cy);
-          } else {
-            await safeTap(adb, req.serial, screen.w * 0.50, screen.h * 0.22);
-          }
-          await sleep(700);
-
           const safeUrl = req.affiliateLink.trim().replace(/\s+/g, '');
-          // Prefer ADBKeyboard base64 (safe for URLs containing & ? % etc.)
-          if (diag.adbKeyboardInstalled) {
-            await inputUnicodeTextOnPhone(adb, req.serial, safeUrl, true);
-          } else {
-            const quotedUrl = `'${safeUrl.replace(/'/g, "'\\''")}'`;
-            await runAdb(adb, req.serial, ['shell', `input text ${quotedUrl}`]).catch(() => {});
-          }
-          await sleep(800);
-          // Dismiss keyboard ONLY if shown so we never close "กรอกลิงก์สินค้า"
-          await hideKeyboardSafely(adb, req.serial);
-          await sleep(500);
-
-          // Verify "นำเข้า" button activated (if React Native ignored ADB_INPUT_B64, fallback to input text!)
-          let postInputNodes = await dumpUiNodes(adb, req.serial);
-          let hasImportBtn = postInputNodes.some((n) => /^(นำเข้า|import)$/i.test(n.text.trim()));
-          if (!hasImportBtn) {
+          const tapUrlBox = async () => {
             if (urlBox) {
               await safeTap(adb, req.serial, urlBox.cx, urlBox.cy);
             } else {
               await safeTap(adb, req.serial, screen.w * 0.50, screen.h * 0.22);
             }
-            await sleep(500);
-            const quotedUrl = `'${safeUrl.replace(/'/g, "'\\''")}'`;
-            await runAdb(adb, req.serial, ['shell', `input text ${quotedUrl}`]).catch(() => {});
-            await sleep(800);
-            await hideKeyboardSafely(adb, req.serial);
-            await sleep(500);
+            await sleep(700);
+          };
+
+          // Verify URL ACTUALLY appears inside the EditText (NOTE: "นำเข้า" button is always present even when disabled!)
+          let urlPastedOk = false;
+          for (let pasteTry = 0; pasteTry < 3 && !urlPastedOk; pasteTry++) {
+            await tapUrlBox();
+            if (pasteTry === 0 && diag.adbKeyboardInstalled) {
+              await inputUnicodeTextOnPhone(adb, req.serial, safeUrl, true);
+            } else if (pasteTry === 1 || !diag.adbKeyboardInstalled) {
+              // Native ASCII key injection — 100% reliable on React Native TextInput for https://s.shopee.co.th/...
+              const quotedUrl = `'${safeUrl.replace(/'/g, "'\\''")}'`;
+              await runAdb(adb, req.serial, ['shell', `input text ${quotedUrl}`]).catch(() => {});
+            } else {
+              // Last fallback: clear field & re-try ADB_INPUT_B64
+              await inputUnicodeTextOnPhone(adb, req.serial, safeUrl, true);
+            }
+            await sleep(900);
+            const postInputNodes = await dumpUiNodes(adb, req.serial);
+            urlPastedOk = postInputNodes.some((n) => /https?:\/\/|s\.shopee|shopee\.co/i.test(n.text));
           }
+          await hideKeyboardSafely(adb, req.serial);
+          await sleep(500);
 
           // Tap "นำเข้า"
           const importBtn = await tapMatchingNode(
@@ -927,12 +1013,22 @@ export async function publishShopeeVideoViaAdb(
             req.serial,
             (n) => /^(นำเข้า|import)$/i.test(n.text.trim()),
             3,
-            3200,
+            2500,
           );
           if (importBtn) {
-            // Select ONLY the 1 newly-imported product at the top of "รายการสินค้า" (NEVER "เลือกทั้งหมด" first, which would re-select older clips' products!)
-            const importedNodes = await dumpUiNodes(adb, req.serial);
-            const hasProduct = !importedNodes.some((n) => /ไม่มีสินค้า/i.test(n.text));
+            // Poll up to 9s for Shopee server to resolve the Affiliate short link into a product card!
+            let importedNodes: UiNode[] = [];
+            let hasProduct = false;
+            for (let waitImp = 0; waitImp < 6; waitImp++) {
+              importedNodes = await dumpUiNodes(adb, req.serial);
+              hasProduct =
+                importedNodes.length > 0 &&
+                !importedNodes.some((n) => /ไม่มีสินค้า/i.test(n.text)) &&
+                importedNodes.some((n) => /฿|ค่าคอม|ขายแล้ว/i.test(n.text));
+              if (hasProduct) break;
+              await sleep(1500);
+            }
+
             if (hasProduct) {
               const listHeader = importedNodes.find((n) => /^รายการสินค้า$/i.test(n.text.trim()));
               const minY = listHeader ? listHeader.y2 : Math.round(screen.h * 0.45);
@@ -958,7 +1054,6 @@ export async function publishShopeeVideoViaAdb(
               }
               await sleep(800);
 
-              // Tap bottom "เพิ่ม" button -> if product was checked, Shopee immediately returns to PublishVideoActivity!
               const tapAddBtn = async () =>
                 tapMatchingNode(
                   adb,
@@ -997,6 +1092,8 @@ export async function publishShopeeVideoViaAdb(
               logStep('⚠️ Shopee ไม่พบสินค้าจากลิงก์ Affiliate นี้ — กลับไปหน้าโพสต์ต่อ');
             }
           }
+        } else {
+          logStep('⚠️ ไม่สามารถเปิดหน้ากรอกลิงก์สินค้าได้ในรอบนี้');
         }
 
         // Ensure we returned to PublishVideoActivity cleanly (tap extra confirm or Back if still in ReactActivity)
@@ -1015,19 +1112,25 @@ export async function publishShopeeVideoViaAdb(
             await sleep(1200);
           }
         }
+      } else {
+        logStep('⚠️ เปิดหน้าเพิ่มสินค้าไม่สำเร็จใน 3 ครั้ง');
       }
     }
 
-    // 10.5. Disable "แชร์อัตโนมัติไปยัง WhatsApp" ONLY if the WhatsApp circle is currently bright GREEN (ON)
+    // 10.5. CRITICAL: On returning to PublishVideoActivity, Android/Shopee can re-focus the caption EditText cursor
+    // and activate the dark "ตกลง" scrim overlay (which blocks WhatsApp toggle & Post button)!
+    // Always verify & dismiss any caption cursor/keyboard/dark-scrim overlay before tapping WhatsApp or Post!
     const finalAct = await getCurrentActivity(adb, req.serial);
     if (!/PublishVideoActivity/i.test(finalAct)) {
       throw new Error(`หลุดออกจากหน้าโพสต์ Shopee Video ก่อนกดโพสต์ (หน้าปัจจุบัน: ${finalAct || 'ไม่ทราบ'})`);
     }
+    await sleep(900);
+    await ensureCaptionOverlayDismissed(adb, req.serial, screen);
 
     if (req.disableWhatsappShare !== false) {
-      const waBtn = await findActiveGreenWhatsappButton(adb, req.serial);
-      if (waBtn) {
-        await safeTap(adb, req.serial, waBtn.cx, waBtn.cy);
+      const px = await inspectPublishScreenPixels(adb, req.serial);
+      if (px?.whatsappGreen) {
+        await safeTap(adb, req.serial, px.whatsappGreen.cx, px.whatsappGreen.cy);
         await sleep(600);
         logStep('🔕 ปิดปุ่มแชร์อัตโนมัติไปยัง WhatsApp แล้ว');
       } else {
@@ -1040,24 +1143,28 @@ export async function publishShopeeVideoViaAdb(
 
     if (req.autoSubmit !== false) {
       logStep('🚀 กำลังกดปุ่ม "โพสต์" ลง Shopee Video...');
-      // Verified wide orange "โพสต์" button on PublishVideoActivity (615/1080, 2172/2400)
-      await safeTap(adb, req.serial, screen.w * 0.57, screen.h * 0.905);
-      await sleep(3000);
-      const afterPostAct = await getCurrentActivity(adb, req.serial);
-      submitted = !/PublishVideoActivity/i.test(afterPostAct);
+      for (let postTry = 0; postTry < 3 && !submitted; postTry++) {
+        // Ensure caption cursor / keyboard / dark scrim isn't intercepting the Post button!
+        await ensureCaptionOverlayDismissed(adb, req.serial, screen);
+        // Verified wide orange "โพสต์" button on PublishVideoActivity (615/1080, 2172/2400)
+        await safeTap(adb, req.serial, screen.w * 0.57, screen.h * 0.905);
+        await sleep(2800);
+        const afterPostAct = await getCurrentActivity(adb, req.serial);
+        if (!/PublishVideoActivity/i.test(afterPostAct)) {
+          submitted = true;
+          break;
+        }
+        // If still on PublishVideoActivity, tap neutral whitespace / "ตกลง" once in case cursor kept focus
+        await safeTap(adb, req.serial, screen.w * 0.91, screen.h * 0.065);
+        await sleep(700);
+        await hideKeyboardSafely(adb, req.serial);
+        await sleep(500);
+      }
+
       if (submitted) {
         logStep('✅ โพสต์วิดีโอลง Shopee Video เรียบร้อยแล้ว!');
       } else {
-        // Retry tap once in case soft UI transition absorbed first tap
-        await safeTap(adb, req.serial, screen.w * 0.57, screen.h * 0.905);
-        await sleep(2500);
-        const retryAct = await getCurrentActivity(adb, req.serial);
-        submitted = !/PublishVideoActivity/i.test(retryAct);
-        logStep(
-          submitted
-            ? '✅ โพสต์วิดีโอลง Shopee Video เรียบร้อยแล้ว!'
-            : 'ℹ️ กรอกข้อมูลบนหน้าโพสต์ Shopee ครบแล้ว — กดปุ่ม "โพสต์" สีส้มด้านล่างบนจอมือถือได้เลย',
-        );
+        logStep('ℹ️ กรอกข้อมูลบนหน้าโพสต์ Shopee ครบแล้ว — กดปุ่ม "โพสต์" สีส้มด้านล่างบนจอมือถือได้เลย');
       }
     } else {
       logStep('ℹ️ หยุดให้ตรวจสอบบนหน้าโพสต์ Shopee ตามที่ตั้งค่าไว้ — กด "โพสต์" บนจอมือถือได้เลย');

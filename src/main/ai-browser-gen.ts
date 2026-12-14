@@ -413,6 +413,239 @@ async function trustedPressEnter(win: import('electron').BrowserWindow): Promise
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
 }
 
+async function trustedPressEscape(win: import('electron').BrowserWindow): Promise<void> {
+  if (win.isDestroyed()) return;
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+  await sleep(40);
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+}
+
+/**
+ * Auto-dismisses intrusive Meta.ai floating suggestion/onboarding popups such as
+ * "ต้องการคำแนะนำไหม" / "เชื่อมต่อแอพของคุณกับ Meta AI" that pop up between image & video generation
+ * and block clicking the composer or pressing Send/Enter. Never touches Download menus or media lightboxes.
+ */
+async function dismissMetaPopups(win: import('electron').BrowserWindow): Promise<boolean> {
+  if (win.isDestroyed()) return false;
+  let dismissedAny = false;
+  try {
+    const curUrl = win.webContents.getURL() || '';
+    if (!/meta\.ai/i.test(curUrl)) return false;
+
+    for (let pass = 0; pass < 2; pass++) {
+      const action = (await win.webContents.executeJavaScript(
+        `(() => {
+          const POPUP_RE = /ต้องการคำแนะนำไหม|ต้องการคำแนะนำ|รับคำแนะนำ|คำแนะนำเพิ่มเติม|คำแนะนำสำหรับ|เชื่อมต่อแอพ|เชื่อมต่อแอป|need suggestions|want suggestions|get suggestions|connect your apps|ช่วยแนะนำไหม/i;
+          const CLOSE_LABEL_RE = /^(×|✕|✖|x|ปิด|close|dismiss|ไม่|ไม่เป็นไร|ไม่ใช่ตอนนี้|ไว้ทีหลัง|ข้าม|not now|no thanks|skip|maybe later|got it)$/i;
+          const AVOID_BTN_RE = /เชื่อมต่อ|connect|ใช่|yes|รับคำแนะนำ|accept|send|ส่ง|สร้าง|create|animate|ดาวน์โหลด|download|stop|หยุด/i;
+
+          const all = Array.from(document.querySelectorAll('div, section, aside, [role="dialog"], [role="alertdialog"], [role="tooltip"], [role="status"], [role="region"]'));
+          const matches = [];
+          for (const el of all) {
+            if (el.id === 'sellclip-ai-hud' || el.closest?.('#sellclip-ai-hud')) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width < 120 || r.height < 36 || r.width > window.innerWidth * 0.92 || r.height > window.innerHeight * 0.72) continue;
+            if (r.bottom <= 0 || r.top >= window.innerHeight) continue;
+            // Never match containers holding the composer, generated video, large generated image, or download menu
+            if (el.querySelector('[contenteditable="true"], textarea, video')) continue;
+            const hasLargeImg = Array.from(el.querySelectorAll('img')).some((im) => {
+              const ir = im.getBoundingClientRect();
+              return ir.width >= 220 || ir.height >= 220;
+            });
+            if (hasLargeImg) continue;
+            const txt = (el.innerText || '').trim();
+            if (!txt || txt.length > 650) continue;
+            if (/ดาวน์โหลด|download/i.test(txt)) continue;
+            if (!POPUP_RE.test(txt)) continue;
+            matches.push({ el, r, area: r.width * r.height });
+          }
+          if (matches.length === 0) return null;
+
+          // Tightest (smallest) matching popup card first
+          matches.sort((a, b) => a.area - b.area);
+          const target = matches[0];
+          const tr = target.r;
+
+          // Look for an explicit close/dismiss button inside the popup card (or its immediate parent wrapper)
+          const searchRoot = target.el.parentElement && target.el.parentElement.getBoundingClientRect().width <= window.innerWidth * 0.92
+            && !target.el.parentElement.querySelector('[contenteditable="true"], textarea, video')
+            ? target.el.parentElement
+            : target.el;
+
+          const btns = Array.from(searchRoot.querySelectorAll('button, [role="button"], [tabindex="0"]')).filter((b) => {
+            if (b.id === 'sellclip-hud-action' || b.closest?.('#sellclip-ai-hud')) return false;
+            const br = b.getBoundingClientRect();
+            return br.width >= 14 && br.height >= 14 && br.width <= 180 && br.height <= 64 && br.top >= 0 && br.bottom <= window.innerHeight;
+          });
+
+          // Priority A: Explicit close / dismiss / "ไม่" / "ปิด" / "×" button
+          const explicitClose = btns.find((b) => {
+            const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.innerText || '')).trim();
+            return CLOSE_LABEL_RE.test(lbl) || (/^(ปิด|close|dismiss)/i.test(lbl) && !AVOID_BTN_RE.test(lbl));
+          });
+          if (explicitClose) {
+            const br = explicitClose.getBoundingClientRect();
+            return { type: 'click', x: br.left + br.width / 2, y: br.top + br.height / 2 };
+          }
+
+          // Priority B: Small top-right icon button (typical "X" icon on Meta.ai cards)
+          const iconBtns = btns
+            .filter((b) => {
+              const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim();
+              if (AVOID_BTN_RE.test(lbl)) return false;
+              const br = b.getBoundingClientRect();
+              return br.width <= 46 && br.height <= 46 && br.left >= tr.left + tr.width * 0.65 && br.top <= tr.top + Math.max(60, tr.height * 0.45);
+            })
+            .sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+          if (iconBtns.length > 0) {
+            const br = iconBtns[0].getBoundingClientRect();
+            return { type: 'click', x: br.left + br.width / 2, y: br.top + br.height / 2 };
+          }
+
+          // Priority C: Dismiss floating dialog/tooltip via Escape
+          const cs = getComputedStyle(target.el);
+          const role = target.el.getAttribute('role') || '';
+          if (cs.position === 'fixed' || cs.position === 'absolute' || /dialog|tooltip/i.test(role)) {
+            return { type: 'escape' };
+          }
+          return null;
+        })()`,
+        true,
+      )) as { type: 'click'; x: number; y: number } | { type: 'escape' } | null;
+
+      if (!action) break;
+      dismissedAny = true;
+      if (action.type === 'click') {
+        await trustedClickAt(win, action.x, action.y);
+      } else {
+        await trustedPressEscape(win);
+      }
+      await sleep(380);
+    }
+  } catch {
+    // ignore
+  }
+  return dismissedAny;
+}
+
+/**
+ * Self-healing guard: if a prompt is still sitting unsent inside the Meta.ai composer
+ * (e.g. blocked by a "ต้องการคำแนะนำไหม" popup or lost window focus), dismiss popups,
+ * focus window, click Send ↑, and press trusted Enter so generation never stalls!
+ */
+async function ensurePromptSubmitted(win: import('electron').BrowserWindow): Promise<boolean> {
+  if (win.isDestroyed()) return false;
+  try {
+    const state = (await win.webContents.executeJavaScript(
+      `(() => {
+        const stopBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find((b) => {
+          if (b.closest?.('#sellclip-ai-hud')) return false;
+          const r = b.getBoundingClientRect();
+          if (r.width < 12 || r.height < 12) return false;
+          return /stop|หยุด/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || ''));
+        });
+        if (stopBtn) return { unsent: false };
+
+        const box =
+          document.querySelector('[contenteditable="true"][role="textbox"]') ||
+          document.querySelector('div[contenteditable="true"]') ||
+          document.querySelector('textarea');
+        if (!box) return { unsent: false };
+        const val = (box.tagName === 'TEXTAREA' ? box.value : box.innerText || '').trim();
+        if (val.length < 12) return { unsent: false };
+
+        const br = box.getBoundingClientRect();
+        return {
+          unsent: true,
+          boxX: br.left + Math.min(80, br.width / 2),
+          boxY: br.top + Math.min(24, br.height / 2),
+        };
+      })()`,
+      true,
+    )) as { unsent: boolean; boxX?: number; boxY?: number } | null;
+
+    if (!state?.unsent) return false;
+
+    await dismissMetaPopups(win);
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+    await sleep(200);
+
+    // Locate Send button near composer
+    const sendCoords = (await win.webContents.executeJavaScript(
+      `(() => {
+        const box =
+          document.querySelector('[contenteditable="true"][role="textbox"]') ||
+          document.querySelector('div[contenteditable="true"]') ||
+          document.querySelector('textarea');
+        const boxRect = box ? box.getBoundingClientRect() : null;
+        if (!boxRect) return null;
+
+        const allControls = Array.from(document.querySelectorAll('button, [role="button"]')).filter((b) => {
+          if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+          if (b.id === 'sellclip-hud-action' || b.closest?.('#sellclip-ai-hud')) return false;
+          const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).toLowerCase();
+          if (/stop|cancel|หยุด|ยกเลิก/i.test(lbl)) return false;
+          const r = b.getBoundingClientRect();
+          return r.width >= 20 && r.height >= 20 && r.width <= 140 && r.top >= 0 && r.bottom <= window.innerHeight;
+        });
+
+        const nearComposer = allControls.filter((b) => {
+          const r = b.getBoundingClientRect();
+          return (
+            r.left >= boxRect.left + boxRect.width * 0.5 &&
+            r.right <= boxRect.right + 80 &&
+            r.top >= boxRect.top - 20 &&
+            r.bottom <= boxRect.bottom + 110
+          );
+        });
+        if (nearComposer.length > 0) {
+          nearComposer.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+          const r = nearComposer[0].getBoundingClientRect();
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        }
+        return null;
+      })()`,
+      true,
+    )) as { x: number; y: number } | null;
+
+    if (sendCoords) {
+      await trustedClickAt(win, sendCoords.x, sendCoords.y);
+      await sleep(900);
+    }
+
+    // Re-check if still unsent -> focus composer & send trusted Return key!
+    const stillUnsent = Boolean(
+      await win.webContents
+        .executeJavaScript(
+          `(() => {
+            const box =
+              document.querySelector('[contenteditable="true"][role="textbox"]') ||
+              document.querySelector('div[contenteditable="true"]') ||
+              document.querySelector('textarea');
+            if (!box) return false;
+            const val = (box.tagName === 'TEXTAREA' ? box.value : box.innerText || '').trim();
+            return val.length >= 12;
+          })()`,
+          true,
+        )
+        .catch(() => false),
+    );
+
+    if (stillUnsent && state.boxX != null && state.boxY != null) {
+      await dismissMetaPopups(win);
+      await trustedClickAt(win, state.boxX, state.boxY);
+      await sleep(220);
+      await trustedPressEnter(win);
+      await sleep(900);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function fillPromptAndSubmit(
   win: import('electron').BrowserWindow,
   promptText: string,
@@ -420,6 +653,12 @@ async function fillPromptAndSubmit(
   if (win.isDestroyed()) return false;
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const electron = require('electron') as typeof import('electron');
+
+  // Dismiss any blocking Meta.ai suggestion/onboarding popup before interacting with composer
+  await dismissMetaPopups(win);
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
 
   // Focus composer and locate its bounding box
   const boxCoords = (await win.webContents.executeJavaScript(
@@ -471,6 +710,8 @@ async function fillPromptAndSubmit(
   }
 
   await sleep(900);
+  // Dismiss any popup (e.g. "ต้องการคำแนะนำไหม") that appeared while typing/pasting
+  await dismissMetaPopups(win);
 
   // Locate Send button — Meta.ai uses <div role="button"> (NOT <button>!) with a circular blue icon at bottom-right of composer
   const sendCoords = (await win.webContents.executeJavaScript(
@@ -559,11 +800,15 @@ async function fillPromptAndSubmit(
   );
 
   if (needsEnterFallback) {
+    await dismissMetaPopups(win);
     await trustedClickAt(win, boxCoords.x, boxCoords.y);
     await sleep(200);
     await trustedPressEnter(win);
     await sleep(900);
   }
+
+  // Final safety check in case a popup stole focus right as Enter was sent
+  await ensurePromptSubmitted(win);
 
   return true;
 }
@@ -591,40 +836,86 @@ async function snapshotMediaUrls(win: import('electron').BrowserWindow): Promise
   }
 }
 
+interface MetaSidebarSnapshot {
+  count: number;
+  topKey: string;
+  keys: string[];
+}
+
 /**
  * Snapshots left-sidebar chat entries on Meta.ai ("ประวัติ / History") BEFORE submitting a prompt
- * so we can detect the exact newly-created chat thread if Meta.ai stays on the Home page instead of opening it!
+ * using StyleX-aware row detection (Meta.ai renders sidebar rows as <div role="button"> / cursor:pointer, NOT <nav><a>!).
  */
-async function snapshotMetaSidebarChats(win: import('electron').BrowserWindow): Promise<string[]> {
-  if (win.isDestroyed()) return [];
+async function snapshotMetaSidebarChats(win: import('electron').BrowserWindow): Promise<MetaSidebarSnapshot> {
+  if (win.isDestroyed()) return { count: 0, topKey: '', keys: [] };
   try {
     return (await win.webContents.executeJavaScript(
       `(() => {
-        const keys = [];
-        const nodes = Array.from(document.querySelectorAll('a[href*="/prompt/"], a[href*="/c/"], nav a, aside a, [role="navigation"] a, [role="navigation"] [role="button"]'));
-        for (const el of nodes) {
+        const NAV_SKIP_RE = /^(แชทใหม่|ค้นหา|สื่อ|อาร์ติแฟกต์|กำหนดเวลาแล้ว|vibes|new chat|search|media|artifacts|scheduled|ปักหมุดแล้ว|pinned|ประวัติ|history|recent|today|วันนี้|เพิ่มเติม|see more|more)$/i;
+        const historyHeading = Array.from(document.querySelectorAll('div, span, h2, h3, p')).find((el) => {
+          if (el.childElementCount > 2) return false;
           const r = el.getBoundingClientRect();
-          if (r.width < 40 || r.height < 18 || r.left > 340 || r.top < 120) continue;
-          const href = el.getAttribute('href') || '';
-          const txt = (el.innerText || '').trim().slice(0, 60);
-          if (href || txt) keys.push(href + '|' + txt);
+          if (r.left > 260 || r.width > 260 || r.width < 12 || r.height < 10) return false;
+          return /^(ประวัติ|history|recent|ล่าสุด|วันนี้|today)$/i.test((el.innerText || '').trim());
+        });
+        const pinnedHeading = Array.from(document.querySelectorAll('div, span, h2, h3, p')).find((el) => {
+          if (el.childElementCount > 2) return false;
+          const r = el.getBoundingClientRect();
+          if (r.left > 260 || r.width > 260 || r.width < 12) return false;
+          return /^(ปักหมุดแล้ว|pinned)$/i.test((el.innerText || '').trim());
+        });
+        const minY = historyHeading
+          ? historyHeading.getBoundingClientRect().bottom - 4
+          : pinnedHeading
+            ? pinnedHeading.getBoundingClientRect().bottom + 140
+            : 210;
+
+        const raw = [];
+        const nodes = Array.from(document.querySelectorAll('a, [role="link"], [role="button"], [tabindex="0"], [role="listitem"], div'));
+        for (const el of nodes) {
+          if (el.closest?.('#sellclip-ai-hud')) continue;
+          const r = el.getBoundingClientRect();
+          if (r.left > 130 || r.right > 345 || r.width < 75 || r.height < 22 || r.height > 64) continue;
+          if (r.top < minY || r.bottom > window.innerHeight - 52) continue;
+          const tag = el.tagName;
+          const role = el.getAttribute('role') || '';
+          const interactive = tag === 'A' || role === 'link' || role === 'button' || role === 'listitem' || el.getAttribute('tabindex') === '0' || getComputedStyle(el).cursor === 'pointer';
+          if (!interactive) continue;
+          const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+          if (!txt || txt.length > 140 || NAV_SKIP_RE.test(txt)) continue;
+          const href = el.getAttribute('href') || el.querySelector?.('a')?.getAttribute('href') || '';
+          raw.push({ top: r.top, width: r.width, isAnchor: tag === 'A', key: href + '|' + txt.slice(0, 60) });
         }
-        return keys;
+
+        // Deduplicate nested elements belonging to the same visual sidebar row (within 14px Y-band)
+        raw.sort((a, b) => a.top - b.top);
+        const rows = [];
+        for (const item of raw) {
+          const existing = rows.find((x) => Math.abs(x.top - item.top) < 14);
+          if (!existing) {
+            rows.push(item);
+          } else if ((item.isAnchor && !existing.isAnchor) || (item.width > existing.width && item.width <= 320)) {
+            Object.assign(existing, item);
+          }
+        }
+        const keys = rows.map((x) => x.key);
+        return { count: rows.length, topKey: keys[0] || '', keys };
       })()`,
       true,
-    )) as string[];
+    )) as MetaSidebarSnapshot;
   } catch {
-    return [];
+    return { count: 0, topKey: '', keys: [] };
   }
 }
 
 /**
  * Ensures the Meta.ai window is actively viewing the newly created chat thread (not stuck on the Home screen
  * "ฉันช่วยอะไรคุณได้บ้าง" while the new chat sits unopened in the left sidebar "ประวัติ") and keeps chat scrolled down!
+ * Supports Meta.ai's StyleX <div> sidebar rows, auto-expands collapsed sidebar, and detects duplicate-prefix new chats.
  */
 async function ensureInsideActiveMetaChat(
   win: import('electron').BrowserWindow,
-  beforeKeys: string[],
+  beforeSnap: MetaSidebarSnapshot,
   promptHint: string,
 ): Promise<boolean> {
   if (win.isDestroyed()) return false;
@@ -632,9 +923,43 @@ async function ensureInsideActiveMetaChat(
     const curUrl = win.webContents.getURL() || '';
     if (!/meta\.ai/i.test(curUrl)) return false;
 
+    // If left sidebar is collapsed (no "ประวัติ" or "แชทใหม่" visible on left), expand it first!
+    const expandBtn = (await win.webContents
+      .executeJavaScript(
+        `(() => {
+          const hasSidebarText = Array.from(document.querySelectorAll('div, span, a, button')).some((el) => {
+            const r = el.getBoundingClientRect();
+            if (r.left > 240 || r.width < 10) return false;
+            return /^(ประวัติ|แชทใหม่|ปักหมุดแล้ว|history|new chat)$/i.test((el.innerText || '').trim());
+          });
+          if (hasSidebarText) return null;
+          const toggle = Array.from(document.querySelectorAll('button, [role="button"]')).find((b) => {
+            if (b.closest?.('#sellclip-ai-hud')) return false;
+            const r = b.getBoundingClientRect();
+            if (r.left > 240 || r.top > 110 || r.width < 18 || r.width > 56 || r.height < 18 || r.height > 56) return false;
+            const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
+            return /sidebar|menu|expand|open|toggle|แถบด้านข้าง|เมนู|เปิด|ประวัติ/i.test(lbl) || r.left >= 44;
+          });
+          if (!toggle) return null;
+          const r = toggle.getBoundingClientRect();
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        })()`,
+        true,
+      )
+      .catch(() => null)) as { x: number; y: number } | null;
+
+    if (expandBtn) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+      await trustedClickAt(win, expandBtn.x, expandBtn.y);
+      await sleep(750);
+    }
+
     const info = (await win.webContents.executeJavaScript(
-      `((prevList, hint) => {
-        const prevSet = new Set(prevList);
+      `((prevSnap, hint) => {
+        const prevSet = new Set(prevSnap.keys || []);
+        const prevCount = prevSnap.count || 0;
         const path = window.location.pathname || '/';
         const bodyTxt = document.body?.innerText || '';
         const onHomeWelcome =
@@ -650,54 +975,95 @@ async function ensureInsideActiveMetaChat(
           s.scrollTop = s.scrollHeight;
         }
 
-        // Collect left-sidebar chat entries below "ประวัติ / History / Today" (x < 340, y > 160)
+        const NAV_SKIP_RE = /^(แชทใหม่|ค้นหา|สื่อ|อาร์ติแฟกต์|กำหนดเวลาแล้ว|vibes|new chat|search|media|artifacts|scheduled|ปักหมุดแล้ว|pinned|ประวัติ|history|recent|today|วันนี้|เพิ่มเติม|see more|more)$/i;
         const historyHeading = Array.from(document.querySelectorAll('div, span, h2, h3, p')).find((el) => {
+          if (el.childElementCount > 2) return false;
           const r = el.getBoundingClientRect();
-          if (r.left > 320 || r.width > 280) return false;
-          return /^(ประวัติ|history|recent|today|วันนี้)$/i.test((el.innerText || '').trim());
+          if (r.left > 260 || r.width > 260 || r.width < 12 || r.height < 10) return false;
+          return /^(ประวัติ|history|recent|ล่าสุด|วันนี้|today)$/i.test((el.innerText || '').trim());
         });
-        const historyTopY = historyHeading ? historyHeading.getBoundingClientRect().bottom : 180;
+        const pinnedHeading = Array.from(document.querySelectorAll('div, span, h2, h3, p')).find((el) => {
+          if (el.childElementCount > 2) return false;
+          const r = el.getBoundingClientRect();
+          if (r.left > 260 || r.width > 260 || r.width < 12) return false;
+          return /^(ปักหมุดแล้ว|pinned)$/i.test((el.innerText || '').trim());
+        });
+        const minY = historyHeading
+          ? historyHeading.getBoundingClientRect().bottom - 4
+          : pinnedHeading
+            ? pinnedHeading.getBoundingClientRect().bottom + 140
+            : 210;
 
-        const candidates = Array.from(
-          document.querySelectorAll('a[href*="/prompt/"], a[href*="/c/"], nav a, aside a, [role="navigation"] a, [role="navigation"] [role="button"], [role="listitem"]'),
-        )
-          .filter((el) => {
-            if (el.closest?.('#sellclip-ai-hud')) return false;
-            const r = el.getBoundingClientRect();
-            if (r.width < 50 || r.height < 20 || r.height > 70 || r.left > 340) return false;
-            if (r.top < Math.max(140, historyTopY - 6) || r.bottom > window.innerHeight - 40) return false;
-            const txt = (el.innerText || '').trim();
-            if (!txt || /^(แชทใหม่|ค้นหา|สื่อ|อาร์ติแฟกต์|กำหนดเวลาแล้ว|vibes|new chat|search|media|ปักหมุดแล้ว|ประวัติ)$/i.test(txt)) return false;
-            return true;
-          })
-          .map((el) => {
-            const r = el.getBoundingClientRect();
-            const href = el.getAttribute('href') || '';
-            const txt = (el.innerText || '').trim();
-            const key = href + '|' + txt.slice(0, 60);
-            const isNew = !prevSet.has(key);
-            // Detect Meta.ai blue unread dot inside the sidebar row
-            const hasBlueDot = Array.from(el.querySelectorAll('span, div, svg')).some((dot) => {
-              const dr = dot.getBoundingClientRect();
-              if (dr.width < 4 || dr.width > 14 || dr.height < 4 || dr.height > 14) return false;
-              const bg = getComputedStyle(dot).backgroundColor || '';
-              return /rgb\(\s*(0|1[0-9]|2[0-9]|3[0-9]|4[0-9]|5[0-9]|6[0-9]),\s*(10[0-9]|11[0-9]|12[0-9]|13[0-9]|14[0-9]|15[0-9]),\s*(2[0-5][0-9])/i.test(bg);
-            });
-            const isActive =
-              (href && path !== '/' && href.includes(path)) ||
-              el.getAttribute('aria-current') === 'page';
-            return {
-              x: r.left + r.width / 2,
-              y: r.top + r.height / 2,
-              top: r.top,
-              href,
-              txt,
-              isNew,
-              hasBlueDot,
-              isActive,
-            };
-          })
-          .sort((a, b) => a.top - b.top);
+        const raw = [];
+        const nodes = Array.from(document.querySelectorAll('a, [role="link"], [role="button"], [tabindex="0"], [role="listitem"], div'));
+        for (const el of nodes) {
+          if (el.closest?.('#sellclip-ai-hud')) continue;
+          const r = el.getBoundingClientRect();
+          if (r.left > 130 || r.right > 345 || r.width < 75 || r.height < 22 || r.height > 64) continue;
+          if (r.top < minY || r.bottom > window.innerHeight - 52) continue;
+          const tag = el.tagName;
+          const role = el.getAttribute('role') || '';
+          const interactive = tag === 'A' || role === 'link' || role === 'button' || role === 'listitem' || el.getAttribute('tabindex') === '0' || getComputedStyle(el).cursor === 'pointer';
+          if (!interactive) continue;
+          const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+          if (!txt || txt.length > 140 || NAV_SKIP_RE.test(txt)) continue;
+          const href = el.getAttribute('href') || el.querySelector?.('a')?.getAttribute('href') || '';
+          const key = href + '|' + txt.slice(0, 60);
+
+          const hasBlueDot = Array.from(el.querySelectorAll('span, div, svg')).some((dot) => {
+            const dr = dot.getBoundingClientRect();
+            if (dr.width < 4 || dr.width > 14 || dr.height < 4 || dr.height > 14) return false;
+            const bg = getComputedStyle(dot).backgroundColor || '';
+            return /rgb\(\s*(0|[1-6][0-9]),\s*(9[0-9]|1[0-5][0-9]),\s*(2[0-5][0-9])/i.test(bg);
+          });
+
+          const bg = getComputedStyle(el).backgroundColor || '';
+          const hasSelectedBg =
+            bg &&
+            bg !== 'transparent' &&
+            bg !== 'rgba(0, 0, 0, 0)' &&
+            bg !== 'rgb(255, 255, 255)' &&
+            bg !== 'rgb(0, 0, 0)';
+          const isActive =
+            (href && path !== '/' && href.includes(path)) ||
+            el.getAttribute('aria-current') === 'page' ||
+            (!onHomeWelcome && hasSelectedBg);
+
+          raw.push({
+            x: r.left + r.width / 2,
+            y: r.top + r.height / 2,
+            top: r.top,
+            width: r.width,
+            isAnchor: tag === 'A',
+            href,
+            txt,
+            key,
+            isNew: !prevSet.has(key),
+            hasBlueDot,
+            isActive,
+          });
+        }
+
+        // Deduplicate nested elements belonging to the same visual sidebar row (within 14px Y-band)
+        raw.sort((a, b) => a.top - b.top);
+        const candidates = [];
+        for (const item of raw) {
+          const existing = candidates.find((x) => Math.abs(x.top - item.top) < 14);
+          if (!existing) {
+            candidates.push(item);
+          } else {
+            existing.hasBlueDot = existing.hasBlueDot || item.hasBlueDot;
+            existing.isActive = existing.isActive || item.isActive;
+            if ((item.isAnchor && !existing.isAnchor) || (item.width > existing.width && item.width <= 320)) {
+              existing.x = item.x;
+              existing.y = item.y;
+              existing.width = item.width;
+              existing.href = item.href || existing.href;
+              existing.key = item.key;
+              existing.isNew = !prevSet.has(item.key);
+            }
+          }
+        }
 
         // Priority 1: A brand-new sidebar chat created after submit that we are NOT currently viewing!
         const newUnopened = candidates.find((c) => c.isNew && !c.isActive);
@@ -705,11 +1071,17 @@ async function ensureInsideActiveMetaChat(
           return { click: { x: newUnopened.x, y: newUnopened.y, txt: newUnopened.txt, reason: 'new_sidebar_chat' } };
         }
 
-        // Priority 2: Still stuck on Home welcome screen -> click the topmost chat under "ประวัติ" (or blue-dot chat)!
+        // Priority 2: A new chat with identical truncated prefix was prepended at top of "ประวัติ" (list grew!) and is NOT active
+        if (candidates.length > prevCount && candidates[0] && !candidates[0].isActive) {
+          return { click: { x: candidates[0].x, y: candidates[0].y, txt: candidates[0].txt, reason: 'prepended_top_chat' } };
+        }
+
+        // Priority 3: Still stuck on Home welcome screen -> click the newest / top chat right under "ประวัติ"!
         if (onHomeWelcome && candidates.length > 0) {
           const hintWords = (hint || '').split(/\s+/).filter((w) => w.length >= 4).slice(0, 5);
           const matched =
-            candidates.find((c) => c.hasBlueDot) ||
+            candidates.find((c) => c.isNew) ||
+            candidates.find((c) => c.hasBlueDot && !c.isActive) ||
             candidates.find((c) => hintWords.some((w) => c.txt.toLowerCase().includes(w.toLowerCase()))) ||
             candidates[0];
           if (matched && !matched.isActive) {
@@ -718,13 +1090,17 @@ async function ensureInsideActiveMetaChat(
         }
 
         return { click: null };
-      })(${JSON.stringify(beforeKeys)}, ${JSON.stringify(promptHint.slice(0, 80))})`,
+      })(${JSON.stringify(beforeSnap)}, ${JSON.stringify(promptHint.slice(0, 80))})`,
       true,
     )) as { click: { x: number; y: number; txt: string; reason: string } | null } | null;
 
     if (info?.click) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+      await sleep(150);
       await trustedClickAt(win, info.click.x, info.click.y);
-      await sleep(1400);
+      await sleep(1500);
       return true;
     }
   } catch {
@@ -1159,6 +1535,8 @@ export async function runAiBrowserGeneration(
     const targetUrl = PLATFORM_LOGIN_URLS[plat].studio;
 
     if (winState.win && !winState.win.isDestroyed() && winState.partition === partition) {
+      if (winState.win.isMinimized()) winState.win.restore();
+      winState.win.show();
       winState.win.focus();
       return { win: winState.win, sess: electron.session.fromPartition(partition) };
     }
@@ -1192,6 +1570,8 @@ export async function runAiBrowserGeneration(
     winState.win = win;
     winState.partition = partition;
     await win.loadURL(targetUrl);
+    win.show();
+    win.focus();
     return { win, sess: electron.session.fromPartition(partition) };
   };
 
@@ -1244,11 +1624,15 @@ export async function runAiBrowserGeneration(
         ? req.imagePrompt
         : `สร้างภาพ (${ratioLabel}): ${req.imagePrompt}`;
 
-      const beforeImgSidebar = req.imageEngine === 'meta_ai' ? await snapshotMetaSidebarChats(win) : [];
+      const beforeImgSidebar: MetaSidebarSnapshot =
+        req.imageEngine === 'meta_ai'
+          ? await snapshotMetaSidebarChats(win)
+          : { count: 0, topKey: '', keys: [] };
       await fillPromptAndSubmit(win, fullImgPrompt);
 
       if (req.imageEngine === 'meta_ai') {
-        await sleep(3200);
+        await sleep(2800);
+        await dismissMetaPopups(win);
         await ensureInsideActiveMetaChat(win, beforeImgSidebar, fullImgPrompt);
       }
 
@@ -1263,8 +1647,16 @@ export async function runAiBrowserGeneration(
       while (Date.now() < imgDeadline) {
         if (req.isCancelled() || win.isDestroyed()) throw new Error('ยกเลิกการสร้างวิดีโอ');
         imgPollTick++;
-        if (req.imageEngine === 'meta_ai' && (imgPollTick === 2 || imgPollTick === 5 || imgPollTick % 6 === 0)) {
-          await ensureInsideActiveMetaChat(win, beforeImgSidebar, fullImgPrompt);
+        if (req.imageEngine === 'meta_ai') {
+          if (imgPollTick <= 5 || imgPollTick % 4 === 0) {
+            await dismissMetaPopups(win);
+          }
+          if (imgPollTick <= 5) {
+            await ensurePromptSubmitted(win);
+          }
+          if (imgPollTick === 1 || imgPollTick === 2 || imgPollTick === 4 || imgPollTick % 5 === 0) {
+            await ensureInsideActiveMetaChat(win, beforeImgSidebar, fullImgPrompt);
+          }
         }
         const elapsedSec = Math.round((Date.now() - (imgDeadline - 240_000)) / 1000);
         await win.webContents
@@ -1479,17 +1871,26 @@ export async function runAiBrowserGeneration(
         ? `สร้างวิดีโอจากภาพที่เพิ่งสร้างด้านบน (ใช้ภาพนั้นเป็นเฟรมแรก ไม่ต้องสร้างภาพใหม่) ความยาว ${req.durationSec} วินาที: ${req.videoPrompt}${noLaughClause}`.trim()
         : `สร้างวิดีโอ ${req.aspectRatio} ความยาว ${req.durationSec} วินาที โดยใช้คนและสินค้าจากภาพที่แนบ: ${req.videoPrompt}${noLaughClause}`.trim();
 
+    if (req.videoEngine === 'meta_ai') {
+      await dismissMetaPopups(vidWin);
+    }
+
     let triggeredInPlaceAnimate = false;
     if (sameAccountAndProvider && req.videoEngine === 'meta_ai') {
-      // First try clicking Meta.ai's "Animate" / "สร้างวิดีโอ" button right on the newly generated image
+      // First try clicking Meta.ai's short "Animate" / "สร้างวิดีโอ" button right on the newly generated image
+      // (strictly skip long suggestion chips or anything inside a "ต้องการคำแนะนำไหม" card!)
       const animCoords = (await vidWin.webContents
         .executeJavaScript(
           `(() => {
             const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter((b) => {
               if (b.id === 'sellclip-hud-action' || b.closest?.('#sellclip-ai-hud')) return false;
               const r = b.getBoundingClientRect();
-              if (r.width < 16 || r.height < 16 || r.top < 0 || r.bottom > window.innerHeight) return false;
-              const txt = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase();
+              if (r.left < 240 || r.width < 16 || r.height < 16 || r.top < 0 || r.bottom > window.innerHeight) return false;
+              const parentTxt = (b.parentElement?.innerText || '').slice(0, 260);
+              if (/ต้องการคำแนะนำ|คำแนะนำเพิ่มเติม|need suggestions/i.test(parentTxt)) return false;
+              const rawTxt = (b.innerText || '').trim();
+              if (rawTxt.length > 26) return false;
+              const txt = (rawTxt + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase();
               return /^animate$|animate image|สร้างวิดีโอ|ทำเป็นวิดีโอ|เคลื่อนไหว/i.test(txt);
             });
             if (btns.length > 0) {
@@ -1508,7 +1909,10 @@ export async function runAiBrowserGeneration(
       }
     }
 
-    const beforeVidSidebar = req.videoEngine === 'meta_ai' ? await snapshotMetaSidebarChats(vidWin) : [];
+    const beforeVidSidebar: MetaSidebarSnapshot =
+      req.videoEngine === 'meta_ai'
+        ? await snapshotMetaSidebarChats(vidWin)
+        : { count: 0, topKey: '', keys: [] };
     if (!triggeredInPlaceAnimate) {
       // If we are ALREADY in the same Meta.ai chat right after Stage 2 created the hero image,
       // DO NOT re-upload the product image — ask Meta.ai to animate the hero image directly above!
@@ -1531,7 +1935,9 @@ export async function runAiBrowserGeneration(
     }
 
     if (req.videoEngine === 'meta_ai') {
-      await sleep(3200);
+      await sleep(2800);
+      await dismissMetaPopups(vidWin);
+      await ensurePromptSubmitted(vidWin);
       await ensureInsideActiveMetaChat(vidWin, beforeVidSidebar, fullVideoPrompt);
     }
 
@@ -1547,8 +1953,16 @@ export async function runAiBrowserGeneration(
         throw new Error('ยกเลิกการสร้างวิดีโอ');
       }
       vidPollTick++;
-      if (req.videoEngine === 'meta_ai' && (vidPollTick === 2 || vidPollTick === 5 || vidPollTick % 5 === 0)) {
-        await ensureInsideActiveMetaChat(vidWin, beforeVidSidebar, fullVideoPrompt);
+      if (req.videoEngine === 'meta_ai') {
+        if (vidPollTick <= 6 || vidPollTick % 4 === 0) {
+          await dismissMetaPopups(vidWin);
+        }
+        if (vidPollTick <= 6) {
+          await ensurePromptSubmitted(vidWin);
+        }
+        if (vidPollTick === 1 || vidPollTick === 3 || vidPollTick % 5 === 0) {
+          await ensureInsideActiveMetaChat(vidWin, beforeVidSidebar, fullVideoPrompt);
+        }
       }
       const elapsedSec = Math.round((Date.now() - videoStart) / 1000);
       const pct = Math.min(88, 62 + Math.round((elapsedSec / Math.max(60, maxVideoMs / 1000)) * 25));
