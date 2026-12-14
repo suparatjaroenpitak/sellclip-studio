@@ -4,7 +4,8 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { ImageGenerationEngine, PlatformId, VideoItem } from '@shared/types';
 import { newId, type StudioStore } from './store';
-import { extractPosterFrame, inspectSystemTools, probeVideo } from './media';
+import { inspectSystemTools, extractPosterFrame, probeVideo } from './media';
+import { sanitizeForAiMediaPrompt } from './llm';
 import { PLATFORM_LOGIN_URLS } from './sessions';
 
 const execFileAsync = promisify(execFile);
@@ -1411,7 +1412,7 @@ async function downloadViaChromiumNative(
       minBytes: 2000,
       onDone: (ok) => finish(ok),
     });
-    const timer = setTimeout(() => finish(false), 30_000);
+    const timer = setTimeout(() => finish(false), 55_000);
     try {
       win.webContents.downloadURL(url);
     } catch {
@@ -1461,7 +1462,7 @@ async function downloadBrowserAsset(
     }
   }
 
-  // Handle https:// URLs via authenticated partition session (with full browser video headers for fbcdn.net!)
+  // Handle https:// URLs via authenticated partition session (NEVER set forbidden Sec-Fetch-* headers which throw ERR_BLOCKED_BY_CLIENT!)
   if (/^https?:\/\//i.test(assetUrl)) {
     try {
       const pageRef = !win.isDestroyed() ? win.webContents.getURL() || 'https://www.meta.ai/' : 'https://www.meta.ai/';
@@ -1469,12 +1470,8 @@ async function downloadBrowserAsset(
         headers: {
           Accept: '*/*',
           Referer: pageRef,
-          'Sec-Fetch-Dest': 'video',
-          'Sec-Fetch-Mode': 'no-cors',
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36',
         },
-        signal: AbortSignal.timeout(45_000),
+        signal: AbortSignal.timeout(30_000),
       });
       if (resp.ok) {
         const ct = (resp.headers.get('content-type') || 'application/octet-stream').toLowerCase();
@@ -1577,14 +1574,20 @@ async function tryOfficialDownloadButton(
             });
             if (controls.length === 0) return null;
             if (near) {
-              controls.sort((a, b) => {
+              // Strictly prefer Download button spatially overlapping/inside the target video card (never an image above it!)
+              const overlapping = controls.filter((c) => {
+                const r = c.getBoundingClientRect();
+                return r.left >= near.left - 35 && r.right <= near.right + 35 && r.top >= near.top - 35 && r.bottom <= near.bottom + 35;
+              });
+              const pool = overlapping.length > 0 ? overlapping : controls;
+              pool.sort((a, b) => {
                 const ra = a.getBoundingClientRect();
                 const rb = b.getBoundingClientRect();
                 const da = Math.hypot((ra.left + ra.right) / 2 - (near.left + near.right) / 2, (ra.top + ra.bottom) / 2 - (near.top + near.bottom) / 2);
                 const db = Math.hypot((rb.left + rb.right) / 2 - (near.left + near.right) / 2, (rb.top + rb.bottom) / 2 - (near.top + near.bottom) / 2);
                 return da - db;
               });
-              const r = controls[0].getBoundingClientRect();
+              const r = pool[0].getBoundingClientRect();
               return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
             }
             const target = controls[controls.length - 1];
@@ -1975,9 +1978,10 @@ export async function runAiBrowserGeneration(
           : req.aspectRatio === '16:9'
             ? 'สัดส่วน 16:9 แนวนอน'
             : 'สัดส่วน 1:1 จัตุรัส';
-      const fullImgPrompt = req.imagePrompt.startsWith('สร้างภาพ')
-        ? req.imagePrompt
-        : `สร้างภาพ (${ratioLabel}): ${req.imagePrompt}`;
+      const cleanImgPrompt = sanitizeForAiMediaPrompt(req.imagePrompt) || req.imagePrompt;
+      const fullImgPrompt = cleanImgPrompt.startsWith('สร้างภาพ')
+        ? cleanImgPrompt
+        : `สร้างภาพ (${ratioLabel}): ${cleanImgPrompt}`;
 
       const beforeImgSidebar: MetaSidebarSnapshot =
         req.imageEngine === 'meta_ai'
@@ -1998,6 +2002,8 @@ export async function runAiBrowserGeneration(
       let stableCandidate = '';
       let stableHits = 0;
       let imgPollTick = 0;
+      let imgRefusalRetried = false;
+      let imgRetryAt = 0;
 
       while (Date.now() < imgDeadline) {
         if (req.isCancelled() || win.isDestroyed()) throw new Error('ยกเลิกการสร้างวิดีโอ');
@@ -2045,20 +2051,33 @@ export async function runAiBrowserGeneration(
           )
           .catch(() => '')) as string;
 
-      // Check if Meta.ai explicitly stopped/rejected the request so we fail fast instead of hanging 4 minutes
-      const requestStopped = Boolean(
-        await win.webContents
-          .executeJavaScript(
-            `(() => {
-              const bodyTxt = document.body?.innerText || '';
-              return /คำขอถูกหยุด|request was stopped|something went wrong/i.test(bodyTxt);
-            })()`,
-            true,
-          )
-          .catch(() => false),
+      // Detect Meta.ai refusals ("สร้างภาพนี้ให้ไม่ได้ในตอนนี้ครับ" / "คำขอถูกหยุด") & auto-retry ONCE with a clean product-only studio brief!
+      const imgRefusal = Boolean(
+        await safeEval<boolean>(
+          win,
+          `(() => {
+            const tail = (document.body?.innerText || '').slice(-1400);
+            return /คำขอถูกหยุด|request was stopped|something went wrong|สร้างภาพนี้ให้ไม่ได้|ไม่สามารถสร้างภาพ|ทำให้ตามที่ขอ.*ไม่ได้|ปรับบรีฟเป็นภาพสินค้าอย่างเดียว|can't create this image|unable to generate/i.test(tail);
+          })()`,
+          8_000,
+          false,
+        ),
       );
-      if (requestStopped && elapsedSec >= 8 && !foundImgUrl) {
-        throw new Error('Meta.ai แจ้ง "คำขอถูกหยุด" — กรุณากดสร้างใหม่ (หากเลือกหลายสินค้า ระบบจะรันทีละคลิปให้อัตโนมัติแล้ว)');
+      const sinceImgRetrySec = imgRetryAt ? Math.round((Date.now() - imgRetryAt) / 1000) : 999;
+      if (imgRefusal && elapsedSec >= 8 && !foundImgUrl) {
+        if (!imgRefusalRetried && req.imageEngine === 'meta_ai') {
+          imgRefusalRetried = true;
+          imgRetryAt = Date.now();
+          req.onProgress(2, 46, 'Meta.ai ปฏิเสธบรีฟเดิม — กำลังปรับบรีฟภาพสินค้าแบบคลีนและลองใหม่ให้อัตโนมัติ...');
+          await dismissMetaPopups(win);
+          const safeRetryImgPrompt = `สร้างภาพ (${ratioLabel}): Clean natural tabletop product photography featuring the product from the attached reference photo with exact original shape and colors, soft daylight studio setting, clean focus, no text, no watermark, no promotional badges.`;
+          await fillPromptAndSubmit(win, safeRetryImgPrompt);
+          await sleep(3000);
+          continue;
+        }
+        if (sinceImgRetrySec >= 12) {
+          throw new Error('Meta.ai ปฏิเสธการสร้างภาพในบรีฟนี้ — ระบบจะเริ่มรอบใหม่ให้อัตโนมัติ');
+        }
       }
 
       if (manualAction === 'USE_LATEST_IMAGE' && candidate) {
@@ -2228,10 +2247,13 @@ export async function runAiBrowserGeneration(
     const noLaughClause = req.noLaugh
       ? ' ห้ามคนในวิดีโอหัวเราะ ให้สีหน้าเป็นธรรมชาติและสงบ (no laughing, calm natural expression).'
       : '';
+    const cleanVidPrompt =
+      sanitizeForAiMediaPrompt(req.videoPrompt) ||
+      'Authentic vertical lifestyle product review video with smooth natural motion, clean focus, no on-screen text.';
     const fullVideoPrompt =
       sameAccountAndProvider && req.videoEngine === 'meta_ai' && req.imageEngine !== 'none'
-        ? `สร้างวิดีโอจากภาพที่เพิ่งสร้างด้านบน (ใช้ภาพนั้นเป็นเฟรมแรก ไม่ต้องสร้างภาพใหม่) ความยาว ${req.durationSec} วินาที: ${req.videoPrompt}${noLaughClause}`.trim()
-        : `สร้างวิดีโอ ${req.aspectRatio} ความยาว ${req.durationSec} วินาที โดยใช้คนและสินค้าจากภาพที่แนบ: ${req.videoPrompt}${noLaughClause}`.trim();
+        ? `สร้างวิดีโอจากภาพที่เพิ่งสร้างด้านบน (ใช้ภาพนั้นเป็นเฟรมแรก ไม่ต้องสร้างภาพใหม่ ไม่มีข้อความขายหรือป้ายโฆษณาบนภาพ) ความยาว ${req.durationSec} วินาที: ${cleanVidPrompt}${noLaughClause}`.trim()
+        : `สร้างวิดีโอ ${req.aspectRatio} ความยาว ${req.durationSec} วินาที แบบรีวิวไลฟ์สไตล์ธรรมชาติ ไม่มีข้อความหรือป้ายโฆษณาบนภาพ: ${cleanVidPrompt}${noLaughClause}`.trim();
 
     if (req.videoEngine === 'meta_ai') {
       await dismissMetaPopups(vidWin);
@@ -2455,7 +2477,7 @@ export async function runAiBrowserGeneration(
               });
               const tail = (document.body?.innerText || '').slice(-1400);
               const isGenerating = stopBtn || /กำลังสร้างวิดีโอ|กำลังสร้าง|generating|animating/i.test(tail);
-              const isStopped = /คำขอถูกหยุด|request was stopped|something went wrong|ไม่สามารถสร้างวิดีโอ|couldn't generate|unable to generate/i.test(tail);
+              const isStopped = /คำขอถูกหยุด|request was stopped|something went wrong|ไม่สามารถสร้างวิดีโอ|วิดีโอแบบนี้.*ไม่ได้|ทำให้ตามที่ขอ.*ไม่ได้|ทำให้ไม่ได้|couldn't generate|unable to generate|can't generate/i.test(tail);
               return { isGenerating, isStopped };
             })()`,
             true,
@@ -2516,8 +2538,20 @@ export async function runAiBrowserGeneration(
       ]),
     ).filter(Boolean);
 
-    // Layer 1 & 2: Direct authenticated download + Chromium native downloadURL on full HTTPS MP4 URLs
+    // Layer 1 (Fastest & 100% Proven on fbcdn.net): Chromium native downloadURL -> permanent silent will-download interceptor (ZERO Save As dialog!)
     for (const u of candidateUrls) {
+      if (/^https?:\/\//i.test(u)) {
+        for (let dlTry = 0; dlTry < 2; dlTry++) {
+          const okNative = await downloadViaChromiumNative(store, vidWin, vidSess, u, outPath);
+          if (okNative && fs.existsSync(outPath) && fs.statSync(outPath).size >= 15_000) {
+            savedFinalPath = outPath;
+            break;
+          }
+          if (dlTry === 0) await sleep(1200);
+        }
+        if (savedFinalPath) break;
+      }
+      // Layer 2: Authenticated session fetch / blob reader fallback
       const dlVid = await downloadBrowserAsset(vidWin, vidSess, u);
       if (dlVid && dlVid.buf.byteLength >= 15_000) {
         const ext = dlVid.contentType.includes('webm') ? 'webm' : 'mp4';
@@ -2525,13 +2559,6 @@ export async function runAiBrowserGeneration(
         fs.writeFileSync(dest, dlVid.buf);
         savedFinalPath = dest;
         break;
-      }
-      if (/^https?:\/\//i.test(u)) {
-        const okNative = await downloadViaChromiumNative(store, vidWin, vidSess, u, outPath);
-        if (okNative && fs.existsSync(outPath) && fs.statSync(outPath).size >= 15_000) {
-          savedFinalPath = outPath;
-          break;
-        }
       }
     }
 

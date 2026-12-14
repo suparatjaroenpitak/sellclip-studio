@@ -172,6 +172,23 @@ export async function testLlmConnection(config: LlmConfig): Promise<LlmTestResul
   }
 }
 
+export function sanitizeForAiMediaPrompt(raw: string): string {
+  return String(raw || '')
+    .replace(/【[^】]*】/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/ค่าคอม\s*[\d.,]*%?/gi, ' ')
+    .replace(/พร้อมลิงก์\s*affiliate/gi, ' ')
+    .replace(/\baffiliate\b/gi, ' ')
+    .replace(/ลิงก์สินค้า|ปักตะกร้า|ตะกร้าส้ม|กดตะกร้า|ชวนคลิก/gi, ' ')
+    .replace(/จัดส่งภายในประเทศ|พร้อมส่ง|ส่งฟรี|ขายดีอันดับ\s*\d+|รับหน้าร้านเท่านั้น|โค้ดส่วนลด|โปรโมชั่น|ลดราคา/gi, ' ')
+    .replace(/energetic\s+short-form\s+commercial/gi, 'authentic short-form lifestyle showcase')
+    .replace(/high-contrast\s+retail\s+energy/gi, 'natural crisp studio lighting')
+    .replace(/\bcommercial\b/gi, 'lifestyle showcase')
+    .replace(/[🔥🚚👉⚡✨💥🛒•]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export async function generateCreativePromptAndScript(
   config: LlmConfig,
   product: ProductItem | null,
@@ -179,21 +196,27 @@ export async function generateCreativePromptAndScript(
   style: StylePreset | null,
   language: 'th' | 'en',
 ): Promise<{ prompt: string; script: string; hookText: string; usedLlm: boolean }> {
-  const productName = product?.shortName || product?.name || 'Trending Affiliate Product';
-  const points = product?.sellingPoints?.length
-    ? product.sellingPoints.join('; ')
-    : product?.description || 'High quality everyday essential';
-  const styleDesc = style ? `${style.name} (${style.audioMode})` : 'Authentic UGC Review';
+  const rawProductName = product?.shortName || product?.name || 'Everyday Product';
+  const productName = sanitizeForAiMediaPrompt(rawProductName).slice(0, 68) || 'Everyday Product';
+  const cleanSellingPoints = (product?.sellingPoints || [])
+    .map((sp) => sanitizeForAiMediaPrompt(sp))
+    .filter((sp) => sp.length >= 4 && !/^(ค่าคอม|affiliate|พร้อมลิงก์)/i.test(sp));
+  const cleanDesc = sanitizeForAiMediaPrompt(product?.description || '');
+  const safePoint = cleanSellingPoints[0] || (cleanDesc.length >= 6 ? cleanDesc.slice(0, 60) : 'practical everyday design and clean details');
+  const points = cleanSellingPoints.length ? cleanSellingPoints.join('; ') : safePoint;
+  const styleDesc = style ? `${style.name} (${style.audioMode})` : 'Authentic Lifestyle Review';
   const presenterDesc = presenter?.promptDescriptor || 'Friendly Thai content creator';
 
-  // Deterministic clean-room fallback
-  const basePrompt = (
-    style?.promptTemplate ||
-    'Vertical 9:16 crisp handheld product showcase of {{product}} highlighting {{selling_point}}, natural lighting.'
-  )
-    .replaceAll('{{product}}', productName)
-    .replaceAll('{{selling_point}}', product?.sellingPoints?.[0] || 'daily convenience')
-    .concat(` Presenter: ${presenterDesc}. Realistic motion, clean focus.`);
+  // Deterministic clean-room fallback (strictly free of ad/commission/affiliate keywords so Meta.ai never refuses!)
+  const basePrompt = sanitizeForAiMediaPrompt(
+    (
+      style?.promptTemplate ||
+      'Vertical 9:16 crisp handheld lifestyle product showcase of {{product}} highlighting {{selling_point}}, natural lighting.'
+    )
+      .replaceAll('{{product}}', productName)
+      .replaceAll('{{selling_point}}', safePoint)
+      .concat(` Presenter: ${presenterDesc}. Natural authentic review mood, realistic motion, clean focus, no text overlay.`),
+  );
 
   const fallbackHook =
     language === 'th'
@@ -230,7 +253,7 @@ export async function generateCreativePromptAndScript(
         if (parsed.prompt && parsed.script) {
           return {
             hookText: parsed.hookText || fallbackHook,
-            prompt: parsed.prompt,
+            prompt: sanitizeForAiMediaPrompt(parsed.prompt),
             script: parsed.script,
             usedLlm: true,
           };

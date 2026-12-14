@@ -37,6 +37,7 @@ import {
   generatePlatformCaption,
   getSuggestedModels,
   normalizeHashtags,
+  sanitizeForAiMediaPrompt,
   suggestProductImprovements,
   testLlmConnection,
 } from './llm';
@@ -1447,9 +1448,13 @@ export class StudioRpcRouter {
                 );
                 if (!vidPrompt) vidPrompt = drafted.prompt;
                 if (!imgPrompt) {
-                  imgPrompt =
-                    style?.imagePromptTemplate?.replaceAll('{{product}}', product?.name || 'Product') ||
-                    `Photorealistic vertical ${job.aspectRatio} frame featuring ${product?.name || 'product'} with exact original shape, label and colors, ${presenter ? `held naturally by ${presenter.name} (${presenter.promptDescriptor})` : 'clean tabletop hero composition'}, soft natural daylight, no on-screen text, no watermark.`;
+                  const cleanProdName =
+                    sanitizeForAiMediaPrompt(product?.shortName || product?.name || 'Product').slice(0, 68) ||
+                    'Product';
+                  imgPrompt = sanitizeForAiMediaPrompt(
+                    style?.imagePromptTemplate?.replaceAll('{{product}}', cleanProdName) ||
+                      `Photorealistic vertical ${job.aspectRatio} frame featuring ${cleanProdName} with exact original shape, label and colors, ${presenter ? `held naturally by ${presenter.name} (${presenter.promptDescriptor})` : 'clean tabletop hero composition'}, soft natural daylight, no on-screen text, no watermark.`,
+                  );
                 }
                 updateJob({ imagePrompt: imgPrompt, prompt: vidPrompt, script: drafted.script, hookText: drafted.hookText });
               }
