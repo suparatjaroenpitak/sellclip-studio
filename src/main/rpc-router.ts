@@ -1112,6 +1112,24 @@ export class StudioRpcRouter {
             try {
               let imgPrompt = job.imagePrompt || '';
               let vidPrompt = job.prompt || '';
+
+              // Safety guard: if a prompt accidentally references a DIFFERENT product in the catalog
+              // instead of THIS job's product, discard it so Shopee NEVER flags a video/product mismatch!
+              if (product && (imgPrompt || vidPrompt)) {
+                const otherProd = this.store
+                  .getState()
+                  .products.find(
+                    (other) =>
+                      other.id !== product.id &&
+                      other.name.length >= 12 &&
+                      (imgPrompt.includes(other.name) || vidPrompt.includes(other.name)),
+                  );
+                if (otherProd && !imgPrompt.includes(product.name)) {
+                  imgPrompt = '';
+                  vidPrompt = '';
+                }
+              }
+
               if (!imgPrompt || !vidPrompt) {
                 const drafted = await generateCreativePromptAndScript(
                   this.store.getState().settings.llm,
@@ -1728,7 +1746,13 @@ export class StudioRpcRouter {
             target.hashtags = normalizeHashtags(Array.isArray(p.hashtags) ? p.hashtags.map(String) : []);
           }
           if (p.affiliateLink !== undefined) target.affiliateLink = String(p.affiliateLink).trim();
-          if (p.productId !== undefined) target.productId = p.productId ? String(p.productId) : null;
+          if (p.productId !== undefined) {
+            target.productId = p.productId ? String(p.productId) : null;
+            if (target.productId) {
+              const np = d.products.find((pr) => pr.id === target.productId);
+              if (np) target.title = np.name;
+            }
+          }
           if (p.aiLabel !== undefined) target.aiLabel = Boolean(p.aiLabel);
           if (p.accountId !== undefined) target.accountId = p.accountId ? String(p.accountId) : null;
           if (p.adbDeviceSerial !== undefined) {

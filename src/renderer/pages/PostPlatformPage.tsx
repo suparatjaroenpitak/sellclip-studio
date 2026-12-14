@@ -95,6 +95,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
 
   // Inline post editor state
   const [editingPostId, setEditingPostId] = useState<string | null>(null);
+  const [editProductId, setEditProductId] = useState('');
   const [editCaption, setEditCaption] = useState('');
   const [editHashtags, setEditHashtags] = useState('');
   const [editLink, setEditLink] = useState('');
@@ -403,6 +404,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
 
   const openInlineEdit = (post: PostItem) => {
     setEditingPostId(post.id);
+    setEditProductId(post.productId || '');
     setEditCaption(post.caption);
     setEditHashtags((post.hashtags || []).join(' '));
     setEditLink(post.affiliateLink || '');
@@ -414,6 +416,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
     try {
       await rpc('posts.update', {
         id: postId,
+        productId: editProductId || null,
         caption: editCaption.trim(),
         hashtags: editHashtags
           .split(/\s+/)
@@ -424,7 +427,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
       });
       await refresh();
       setEditingPostId(null);
-      notify('บันทึกแคปชั่น แฮชแท็ก และลิงก์ของคลิปนี้แล้ว');
+      notify('บันทึกสินค้า แคปชั่น แฮชแท็ก และลิงก์ของคลิปนี้แล้ว');
     } finally {
       setSavingEdit(false);
     }
@@ -435,7 +438,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
     try {
       const res = await rpc<{ caption: string; hashtags: string[] }>('posts.generateCaption', {
         platform: post.platform,
-        productId: post.productId,
+        productId: editProductId || post.productId,
         videoId: post.videoId,
       });
       setEditCaption(res.caption);
@@ -1417,8 +1420,8 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
                 {/* Inline Quick Edit Drawer */}
                 {isEditing && (
                   <div className="mt-3 space-y-2.5 rounded-xl border border-teal-500/40 bg-[var(--studio-surface-2)] p-3">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold">✏️ แก้ไขข้อมูลเฉพาะคลิปนี้</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-bold">✏️ แก้ไขข้อมูลเฉพาะคลิปนี้ (ให้ตรงกับสินค้าในวิดีโอเพื่อกัน Shopee ตัดตะกร้า)</span>
                       <Button
                         size="sm"
                         variant="amber"
@@ -1426,8 +1429,27 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
                         onClick={() => void regenerateInlineEdit(post)}
                       >
                         <Sparkles className="h-3.5 w-3.5" />
-                        {rewritingEdit ? 'กำลังเขียน...' : 'สร้างแคปชั่น+แฮชแท็กใหม่จากสินค้านี้'}
+                        {rewritingEdit ? 'กำลังเขียน...' : 'สร้างแคปชั่น+แฮชแท็กใหม่จากสินค้าที่เลือก'}
                       </Button>
+                    </div>
+                    <div>
+                      <FieldLabel>สินค้าในวิดีโอ (ต้องตรงกับของจริงในคลิป!)</FieldLabel>
+                      <Select
+                        value={editProductId}
+                        onChange={(e) => {
+                          const pid = e.target.value;
+                          setEditProductId(pid);
+                          const np = db.products.find((x) => x.id === pid);
+                          if (np?.affiliateUrl) setEditLink(np.affiliateUrl);
+                        }}
+                      >
+                        <option value="">-- เลือกสินค้าให้ตรงกับวิดีโอ --</option>
+                        {db.products.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name.slice(0, 68)} (฿{p.price})
+                          </option>
+                        ))}
+                      </Select>
                     </div>
                     <Textarea
                       rows={2}

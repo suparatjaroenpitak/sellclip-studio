@@ -31,6 +31,7 @@ import {
 import type {
   GenerationEngine,
   ImageGenerationEngine,
+  ProductItem,
   ProductSourcePlatform,
 } from '@shared/types';
 import { isElectronEnv, resolveMediaUrl, rpc } from '@renderer/lib/api';
@@ -217,6 +218,15 @@ export const CreatePage: React.FC = () => {
     () => products.filter((p) => selectedProductIds.includes(p.id)),
     [products, selectedProductIds],
   );
+
+  // Clear custom prompt fields whenever product selection changes so an old product's prompt NEVER leaks into another product!
+  const selectedKey = selectedProductIds.join(',');
+  useEffect(() => {
+    setImagePrompt('');
+    setPrompt('');
+    setScript('');
+    setHookText('');
+  }, [selectedKey]);
   const selectedPresenter = presenterMode === 'pick' ? presenters.find((p) => p.id === presenterId) || null : null;
   const selectedStyle = styles.find((s) => s.id === styleId) || styles[0] || null;
   const selectedWatermark = enableWatermark ? db?.watermarks.find((w) => w.id === watermarkId) || null : null;
@@ -303,16 +313,31 @@ export const CreatePage: React.FC = () => {
           styleId: selectedStyle?.id,
         },
       );
-      setHookText(res.hookText);
+      const isMulti = selectedProducts.length > 1;
+      setHookText(isMulti ? '' : res.hookText);
       setImagePrompt(
         selectedStyle?.imagePromptTemplate
-          ? selectedStyle.imagePromptTemplate.replaceAll('{{product}}', firstProd.name)
-          : `Photorealistic vertical 9:16 frame showing ${firstProd.name} clearly with exact original shape, label and colors, studio natural lighting, no text overlay, no watermark.`,
+          ? isMulti
+            ? selectedStyle.imagePromptTemplate
+            : selectedStyle.imagePromptTemplate.replaceAll('{{product}}', firstProd.name)
+          : isMulti
+            ? 'Photorealistic vertical 9:16 frame showing {{product}} clearly with exact original shape, label and colors, studio natural lighting, no text overlay, no watermark.'
+            : `Photorealistic vertical 9:16 frame showing ${firstProd.name} clearly with exact original shape, label and colors, studio natural lighting, no text overlay, no watermark.`,
       );
-      setPrompt(res.prompt);
-      setScript(res.script);
+      setPrompt(
+        isMulti
+          ? res.prompt.replaceAll(firstProd.name, '{{product}}').replaceAll(firstProd.shortName, '{{product}}')
+          : res.prompt,
+      );
+      setScript(isMulti ? '' : res.script);
       setShowCustomPrompts(true);
-      notify(res.usedLlm ? 'AI เขียน Prompt ภาพและวิดีโอให้แล้ว!' : 'สร้าง Prompt จากเทมเพลตเรียบร้อย!');
+      notify(
+        isMulti
+          ? 'สร้างเทมเพลต Prompt แล้ว — ระบบจะแทนชื่อและรูปของสินค้าแต่ละชิ้นแยกกันอัตโนมัติ (ไม่ปนกัน!)'
+          : res.usedLlm
+            ? 'AI เขียน Prompt ภาพและวิดีโอให้แล้ว!'
+            : 'สร้าง Prompt จากเทมเพลตเรียบร้อย!',
+      );
     } finally {
       setDrafting(false);
     }
@@ -342,6 +367,29 @@ export const CreatePage: React.FC = () => {
         watermarkPngDataUrl = await renderWatermarkToPngDataUrl(selectedWatermark);
       }
 
+      const isMultiProduct = selectedProducts.length > 1;
+      const firstProdName = selectedProducts[0]?.name || '';
+      const firstProdShort = selectedProducts[0]?.shortName || '';
+      const resolvePerProductText = (raw: string, prod: ProductItem): string | undefined => {
+        const trimmed = raw.trim();
+        if (!trimmed) return undefined;
+        if (trimmed.includes('{{product}}')) {
+          return trimmed.replaceAll('{{product}}', prod.name);
+        }
+        // In multi-product batches, NEVER reuse product #1's hardcoded prompt for products #2..#N!
+        if (isMultiProduct && prod.id !== selectedProducts[0]?.id) {
+          if (
+            (firstProdName && trimmed.includes(firstProdName)) ||
+            (firstProdShort && firstProdShort.length >= 6 && trimmed.includes(firstProdShort))
+          ) {
+            return undefined;
+          }
+          // Let backend generate a fresh product-specific prompt for each distinct product
+          return undefined;
+        }
+        return trimmed;
+      };
+
       for (const prod of selectedProducts) {
         const chosenPresenter =
           presenterMode === 'none'
@@ -354,7 +402,7 @@ export const CreatePage: React.FC = () => {
         if (videoEngine === 'local_motion') {
           overlayPngDataUrl = renderShowcaseOverlayPng({
             aspectRatio,
-            hookText: hookText.trim() || prod.shortName || 'สินค้าขายดี',
+            hookText: (!isMultiProduct && hookText.trim()) || prod.shortName || 'สินค้าขายดี',
             priceText: prod.price ? `฿${prod.price.toLocaleString()}` : undefined,
             badgeText: prod.commissionRate
               ? `${prod.sourcePlatform.toUpperCase()} • คอม ${prod.commissionRate}%`
@@ -379,10 +427,10 @@ export const CreatePage: React.FC = () => {
           noLaugh,
           autoEdit,
           count: 1,
-          hookText: hookText.trim() || prod.shortName,
-          imagePrompt: imagePrompt.trim() || undefined,
-          prompt: prompt.trim() || undefined,
-          script: script.trim() || undefined,
+          hookText: (!isMultiProduct && hookText.trim()) || prod.shortName,
+          imagePrompt: resolvePerProductText(imagePrompt, prod),
+          prompt: resolvePerProductText(prompt, prod),
+          script: resolvePerProductText(script, prod),
           overlayPngDataUrl,
           watermarkPngDataUrl,
         });
