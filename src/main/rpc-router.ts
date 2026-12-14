@@ -70,6 +70,7 @@ export interface HostHooks {
 export class StudioRpcRouter {
   public mcp: StudioMcpServer;
   private cancelledJobs = new Set<string>();
+  private browserGenChain: Promise<void> = Promise.resolve();
 
   constructor(
     public store: StudioStore,
@@ -1052,7 +1053,8 @@ export class StudioRpcRouter {
             ? this.store.saveDataUrlToMedia(p.watermarkPngDataUrl, 'temp', 'wm')
             : null;
 
-        // Real 4-stage Meta.ai / Google Flow (Veo) Electron Browser Automation (runs asynchronously so UI updates live!)
+        // Real 4-stage Meta.ai / Google Flow (Veo) Electron Browser Automation
+        // Serialized through browserGenChain so multi-product batches NEVER clash over the same browser window or clipboard!
         if (job.engine === 'google_flow' || job.engine === 'meta_ai') {
           const browserEngine = job.engine;
           const updateJob = (patch: Partial<GenerationJob>) => {
@@ -1064,14 +1066,25 @@ export class StudioRpcRouter {
             });
           };
 
-          void (async () => {
+          updateJob({
+            status: 'queued',
+            progress: 5,
+            stageMessage: 'อยู่ในคิวสร้างวิดีโอ (รันทีละคลิปเพื่อไม่ให้หน้าต่าง Meta.ai/Flow ชนกัน)...',
+          });
+
+          this.browserGenChain = this.browserGenChain.then(async () => {
+            if (this.cancelledJobs.has(job.id)) {
+              updateJob({ status: 'cancelled', stageMessage: 'ผู้ใช้ยกเลิกงานแล้ว' });
+              this.cancelledJobs.delete(job.id);
+              return;
+            }
+            updateJob({
+              status: 'running',
+              currentStep: 1,
+              progress: 14,
+              stageMessage: 'ขั้นตอน 1/4: กำลังวิเคราะห์สินค้าและเขียน Prompt ภาพ + วิดีโอ...',
+            });
             try {
-              // Stage 1: Analyze product & compose Image + Video prompt
-              updateJob({
-                currentStep: 1,
-                progress: 14,
-                stageMessage: 'ขั้นตอน 1/4: กำลังวิเคราะห์สินค้าและเขียน Prompt ภาพ + วิดีโอ...',
-              });
               let imgPrompt = job.imagePrompt || '';
               let vidPrompt = job.prompt || '';
               if (!imgPrompt || !vidPrompt) {
@@ -1231,7 +1244,7 @@ export class StudioRpcRouter {
             } finally {
               this.cancelledJobs.delete(job.id);
             }
-          })();
+          });
 
           return this.store.getState().generations.find((g) => g.id === job.id);
         }

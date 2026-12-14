@@ -478,24 +478,30 @@ export const CreatePage: React.FC = () => {
                         ? 'emerald'
                         : job.status === 'failed' || job.status === 'cancelled'
                           ? 'rose'
-                          : 'amber'
+                          : job.status === 'queued'
+                            ? 'sky'
+                            : 'amber'
                     }
                   >
-                    {job.status === 'running'
+                    {job.status === 'queued'
                       ? isTh
-                        ? 'กำลังสร้าง'
-                        : 'Running'
-                      : job.status === 'completed'
+                        ? 'รอคิว'
+                        : 'Queued'
+                      : job.status === 'running'
                         ? isTh
-                          ? 'เสร็จสมบูรณ์'
-                          : 'Completed'
-                        : job.status === 'cancelled'
+                          ? 'กำลังสร้าง'
+                          : 'Running'
+                        : job.status === 'completed'
                           ? isTh
-                            ? 'ยกเลิกแล้ว'
-                            : 'Cancelled'
-                          : isTh
-                            ? 'ล้มเหลว'
-                            : 'Failed'}
+                            ? 'เสร็จสมบูรณ์'
+                            : 'Completed'
+                          : job.status === 'cancelled'
+                            ? isTh
+                              ? 'ยกเลิกแล้ว'
+                              : 'Cancelled'
+                            : isTh
+                              ? 'ล้มเหลว'
+                              : 'Failed'}
                   </Badge>
                 </div>
 
@@ -560,7 +566,7 @@ export const CreatePage: React.FC = () => {
                 )}
 
                 <div className="flex flex-wrap items-center gap-3 border-t border-[var(--studio-border)] pt-4">
-                  {job.status === 'running' && (
+                  {(job.status === 'running' || job.status === 'queued') && (
                     <Button
                       size="sm"
                       variant="ghost"

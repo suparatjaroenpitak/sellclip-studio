@@ -1,8 +1,13 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type { ImageGenerationEngine, PlatformId } from '@shared/types';
 import type { StudioStore } from './store';
+import { inspectSystemTools } from './media';
 import { PLATFORM_LOGIN_URLS } from './sessions';
+
+const execFileAsync = promisify(execFile);
 
 export interface BrowserGenRequest {
   jobId: string;
@@ -31,6 +36,46 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function convertToStandardJpgIfNeeded(
+  store: StudioStore,
+  filePath: string,
+): Promise<string> {
+  const ext = path.extname(filePath).toLowerCase();
+  // Electron nativeImage.createFromPath() on Windows fails silently on .webp/.avif!
+  // Convert any non-jpg/png (e.g., Shopee CDN .webp) to crisp standard .jpg via FFmpeg.
+  if (ext === '.jpg' || ext === '.jpeg' || ext === '.png') {
+    // Also verify file header isn't actually RIFF/WEBP saved with a .jpg extension!
+    try {
+      const head = Buffer.alloc(12);
+      const fd = fs.openSync(filePath, 'r');
+      fs.readSync(fd, head, 0, 12, 0);
+      fs.closeSync(fd);
+      const isWebpMagic =
+        head.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        head.subarray(8, 12).toString('ascii') === 'WEBP';
+      if (!isWebpMagic) return filePath;
+    } catch {
+      return filePath;
+    }
+  }
+
+  const tools = await inspectSystemTools(store);
+  if (!tools.ffmpegPath) return filePath;
+  const outJpg = path.join(store.getMediaDir('temp'), `ref_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.jpg`);
+  try {
+    await execFileAsync(tools.ffmpegPath, ['-y', '-i', filePath, '-frames:v', '1', '-q:v', '2', outJpg], {
+      windowsHide: true,
+      timeout: 15_000,
+    });
+    if (fs.existsSync(outJpg) && fs.statSync(outJpg).size > 500) {
+      return outJpg;
+    }
+  } catch {
+    // fall back to original file
+  }
+  return filePath;
+}
+
 async function ensureLocalImageFile(
   store: StudioStore,
   sess: import('electron').Session,
@@ -38,9 +83,10 @@ async function ensureLocalImageFile(
   prefix: string,
 ): Promise<string | null> {
   if (!ref) return null;
-  if (fs.existsSync(ref)) return ref;
+  if (fs.existsSync(ref)) return convertToStandardJpgIfNeeded(store, ref);
   if (ref.startsWith('data:image/')) {
-    return store.saveDataUrlToMedia(ref, 'temp', prefix);
+    const saved = store.saveDataUrlToMedia(ref, 'temp', prefix);
+    return convertToStandardJpgIfNeeded(store, saved);
   }
   if (/^https?:\/\//i.test(ref)) {
     try {
@@ -56,7 +102,8 @@ async function ensureLocalImageFile(
       const ext = ct.includes('png') ? 'png' : ct.includes('webp') ? 'webp' : 'jpg';
       const buf = Buffer.from(await resp.arrayBuffer());
       if (buf.byteLength < 500) return null;
-      return store.saveBufferToMedia(buf, 'temp', ext, prefix);
+      const saved = store.saveBufferToMedia(buf, 'temp', ext, prefix);
+      return convertToStandardJpgIfNeeded(store, saved);
     } catch {
       return null;
     }
@@ -217,12 +264,67 @@ async function attachImagesToComposer(
 
   const beforeImgs = await countComposerImgs();
 
-  // 1. Try native CDP DOM.setFileInputFiles if <input type="file"> is present
+  // 1. Try native CDP DOM.setFileInputFiles (click '+' control at bottom-left of composer if <input type="file"> isn't mounted yet)
   try {
-    const hasInput = await win.webContents.executeJavaScript(
-      `Boolean(document.querySelector('input[type="file"]'))`,
-      true,
+    let hasInput = Boolean(
+      await win.webContents.executeJavaScript(`Boolean(document.querySelector('input[type="file"]'))`, true),
     );
+    if (!hasInput) {
+      const plusCoords = (await win.webContents
+        .executeJavaScript(
+          `(() => {
+            const box =
+              document.querySelector('[contenteditable="true"][role="textbox"]') ||
+              document.querySelector('div[contenteditable="true"]') ||
+              document.querySelector('textarea');
+            const boxRect = box ? box.getBoundingClientRect() : null;
+            const controls = Array.from(document.querySelectorAll('button, [role="button"]')).filter((b) => {
+              if (b.id === 'sellclip-hud-action' || b.closest?.('#sellclip-ai-hud')) return false;
+              const r = b.getBoundingClientRect();
+              return r.width >= 20 && r.height >= 20 && r.width <= 80 && r.height <= 80;
+            });
+            // Match explicit '+' / attach / upload aria-label
+            const labeled = controls.find((b) => {
+              const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
+              return /^\\+$|attach|upload|add image|add photo|add media|เพิ่มรูป|แนบ|อัปโหลด|สื่อ/i.test(lbl);
+            });
+            if (labeled) {
+              const r = labeled.getBoundingClientRect();
+              return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+            }
+            // Fallback: leftmost circular control directly under left edge of composer (Meta.ai '+' button)
+            if (boxRect) {
+              const nearLeft = controls.filter((b) => {
+                const r = b.getBoundingClientRect();
+                return (
+                  r.left >= boxRect.left - 35 &&
+                  r.left <= boxRect.left + 90 &&
+                  r.top >= boxRect.bottom - 15 &&
+                  r.bottom <= boxRect.bottom + 95
+                );
+              });
+              if (nearLeft.length > 0) {
+                nearLeft.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+                const r = nearLeft[0].getBoundingClientRect();
+                return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+              }
+            }
+            return null;
+          })()`,
+          true,
+        )
+        .catch(() => null)) as { x: number; y: number } | null;
+
+      if (plusCoords) {
+        win.focus();
+        await trustedClickAt(win, plusCoords.x, plusCoords.y);
+        await sleep(750);
+        hasInput = Boolean(
+          await win.webContents.executeJavaScript(`Boolean(document.querySelector('input[type="file"]'))`, true),
+        );
+      }
+    }
+
     if (hasInput) {
       const dbg = win.webContents.debugger;
       const alreadyAttached = dbg.isAttached();
@@ -241,7 +343,11 @@ async function attachImagesToComposer(
             nodeId: nodeIds[nodeIds.length - 1],
             files: validFiles,
           });
-          await sleep(1600);
+          await sleep(2200);
+          // Dismiss any open '+' popover cleanly without touching composer
+          win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+          win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+          await sleep(400);
           if ((await countComposerImgs()) > beforeImgs) {
             return true;
           }
@@ -249,24 +355,29 @@ async function attachImagesToComposer(
       } finally {
         if (!alreadyAttached && dbg.isAttached()) dbg.detach();
       }
+    } else {
+      // Close popover if opened without mounting file input
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+      await sleep(300);
     }
   } catch {
     // proceed to trusted clipboard paste
   }
 
-  // 2. Trusted native Electron clipboard paste (works seamlessly on Meta.ai Lexical & Google Flow!)
+  // 2. Trusted native Electron clipboard paste (guaranteed JPG/PNG so nativeImage is never empty!)
   try {
     win.focus();
     await focusComposer();
-    await sleep(350);
+    await sleep(400);
     for (const fp of validFiles) {
       const img = electron.nativeImage.createFromPath(fp);
       if (img.isEmpty()) continue;
       electron.clipboard.writeImage(img);
       await focusComposer();
-      await sleep(250);
+      await sleep(300);
       win.webContents.paste();
-      await sleep(1400);
+      await sleep(2000);
     }
     if ((await countComposerImgs()) > beforeImgs) {
       return true;
@@ -373,6 +484,9 @@ async function fillPromptAndSubmit(
       const allControls = Array.from(document.querySelectorAll('button, [role="button"]')).filter((b) => {
         if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
         if (b.id === 'sellclip-hud-action' || b.closest?.('#sellclip-ai-hud')) return false;
+        const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).toLowerCase();
+        // Never click a Stop / Cancel button!
+        if (/stop|cancel|หยุด|ยกเลิก/i.test(lbl)) return false;
         const r = b.getBoundingClientRect();
         return r.width >= 20 && r.height >= 20 && r.width <= 140 && r.top >= 0 && r.bottom <= window.innerHeight;
       });
@@ -422,11 +536,15 @@ async function fillPromptAndSubmit(
     await sleep(1100);
   }
 
-  // Verify whether prompt was submitted; if text is still sitting inside the composer, send trusted native Enter!
-  const stillHasText = Boolean(
+  // Verify whether prompt was submitted; ONLY send native Enter if text is STILL unsent AND Meta is not already generating!
+  const needsEnterFallback = Boolean(
     await win.webContents
       .executeJavaScript(
         `(() => {
+          const stopBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find((b) =>
+            /stop|หยุด/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')),
+          );
+          if (stopBtn) return false;
           const box =
             document.querySelector('[contenteditable="true"][role="textbox"]') ||
             document.querySelector('div[contenteditable="true"]') ||
@@ -440,7 +558,7 @@ async function fillPromptAndSubmit(
       .catch(() => false),
   );
 
-  if (stillHasText) {
+  if (needsEnterFallback) {
     await trustedClickAt(win, boxCoords.x, boxCoords.y);
     await sleep(200);
     await trustedPressEnter(win);
@@ -678,7 +796,23 @@ export async function runAiBrowserGeneration(
           )
           .catch(() => '')) as string;
 
-        if (manualAction === 'USE_LATEST_IMAGE' && candidate) {
+      // Check if Meta.ai explicitly stopped/rejected the request so we fail fast instead of hanging 4 minutes
+      const requestStopped = Boolean(
+        await win.webContents
+          .executeJavaScript(
+            `(() => {
+              const bodyTxt = document.body?.innerText || '';
+              return /คำขอถูกหยุด|request was stopped|something went wrong/i.test(bodyTxt);
+            })()`,
+            true,
+          )
+          .catch(() => false),
+      );
+      if (requestStopped && elapsedSec >= 8 && !foundImgUrl) {
+        throw new Error('Meta.ai แจ้ง "คำขอถูกหยุด" — กรุณากดสร้างใหม่ (หากเลือกหลายสินค้า ระบบจะรันทีละคลิปให้อัตโนมัติแล้ว)');
+      }
+
+      if (manualAction === 'USE_LATEST_IMAGE' && candidate) {
           foundImgUrl = candidate;
           break;
         }
