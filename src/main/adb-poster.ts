@@ -1084,7 +1084,10 @@ export async function publishShopeeVideoViaAdb(
               n.clickable &&
               n.y2 - n.y1 > 80,
           );
-          const safeUrl = req.affiliateLink.trim().replace(/\s+/g, '');
+          // Sanitize broken internal affiliate.shopee.co.th/offer/product_offer/<id>?trace=... URLs into valid shopee.co.th/product/0/<id>
+          const rawAffUrl = req.affiliateLink.trim().replace(/\s+/g, '');
+          const offerPortalMatch = rawAffUrl.match(/affiliate\.shopee\.co\.th\/offer\/product_offer\/(\d{7,19})/i);
+          const safeUrl = offerPortalMatch ? `https://shopee.co.th/product/0/${offerPortalMatch[1]}` : rawAffUrl;
           const tapUrlBox = async () => {
             if (urlBox) {
               await safeTap(adb, req.serial, urlBox.cx, urlBox.cy);

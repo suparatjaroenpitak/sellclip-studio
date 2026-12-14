@@ -49,7 +49,7 @@ import {
   synthesizeLocalShowcaseVideo,
 } from './media';
 import { listAdbDevices, type SessionLauncher, type ShopeeAutoPullOptions } from './sessions';
-import { runAiBrowserGeneration } from './ai-browser-gen';
+import { abortAiBrowserJob, runAiBrowserGeneration } from './ai-browser-gen';
 import {
   captureAdbScreenshot,
   inspectAdbDevice,
@@ -384,17 +384,34 @@ export class StudioRpcRouter {
       this.emit({ type: 'db-changed', payload: { at: Date.now() } });
     });
     // Recover any stale in-flight posts/generations left over from an earlier abrupt app exit
+    // AND auto-heal any broken Shopee portal URLs (affiliate.shopee.co.th/offer/product_offer/<id>?trace=...) into canonical shopee.co.th/product/0/<id>
     store.update((d) => {
       for (const po of d.posts) {
         if (po.status === 'publishing') {
           po.status = 'failed';
           po.resultNote = 'หยุดค้างจากการปิดโปรแกรมรอบก่อน — สามารถกดโพสต์ใหม่ได้';
         }
+        if (po.status !== 'published' && po.affiliateLink) {
+          const m = po.affiliateLink.match(/affiliate\.shopee\.co\.th\/offer\/product_offer\/(\d{7,19})/i);
+          if (m) {
+            po.affiliateLink = `https://shopee.co.th/product/0/${m[1]}`;
+          }
+        }
       }
       for (const g of d.generations) {
         if (g.status === 'running' || g.status === 'queued') {
           g.status = 'failed';
           g.errorMessage = 'หยุดค้างจากการปิดโปรแกรมรอบก่อน';
+        }
+      }
+      for (const pr of d.products) {
+        if (pr.sourcePlatform === 'shopee' && pr.affiliateUrl) {
+          const m = pr.affiliateUrl.match(/affiliate\.shopee\.co\.th\/offer\/product_offer\/(\d{7,19})/i);
+          if (m) {
+            pr.affiliateUrl = `https://shopee.co.th/product/0/${m[1]}`;
+            pr.externalProductId = m[1];
+            pr.linkStatus = 'unknown';
+          }
         }
       }
     });
@@ -1448,30 +1465,58 @@ export class StudioRpcRouter {
                   : null;
               const presenterImg = presenter?.avatarUrl || null;
 
-              // Stages 2 & 3: Browser Automation (Meta.ai / Google Flow)
-              const result = await runAiBrowserGeneration(this.store, {
-                jobId: job.id,
-                imageEngine,
-                videoEngine: browserEngine,
-                imageAccountId,
-                videoAccountId,
-                aspectRatio: job.aspectRatio,
-                durationSec: job.durationSec,
-                timeoutMinutes,
-                noLaugh: Boolean(job.noLaugh),
-                imagePrompt: imgPrompt,
-                videoPrompt: vidPrompt,
-                presenterImageRef: presenterImg,
-                productImageRef: productImg,
-                isCancelled: () => this.cancelledJobs.has(job.id),
-                onProgress: (curStep, progress, stageMessage, genImgPath) => {
-                  updateJob({
-                    currentStep: curStep,
-                    progress,
-                    stageMessage,
-                    ...(genImgPath ? { generatedImagePath: genImgPath } : {}),
-                  });
-                },
+              // Stages 2 & 3: Browser Automation (Meta.ai / Google Flow) guarded by a hard outer watchdog
+              // so a hung renderer, closed window, or cancel can NEVER deadlock `browserGenChain`!
+              const hardWatchdogMs = (Math.max(2, Math.min(20, timeoutMinutes)) + 4) * 60_000;
+              const result = await new Promise<Awaited<ReturnType<typeof runAiBrowserGeneration>>>((resolve, reject) => {
+                let settled = false;
+                const finishJob = (fn: () => void) => {
+                  if (settled) return;
+                  settled = true;
+                  clearTimeout(hardTimer);
+                  clearInterval(cancelPoller);
+                  fn();
+                };
+                const hardTimer = setTimeout(() => {
+                  abortAiBrowserJob(job.id);
+                  finishJob(() =>
+                    reject(new Error(`งานสร้างวิดีโอค้างเกินกำหนด (${timeoutMinutes + 4} นาที) — ระบบรีเซ็ตคิวให้อัตโนมัติแล้ว`)),
+                  );
+                }, hardWatchdogMs);
+                const cancelPoller = setInterval(() => {
+                  if (this.cancelledJobs.has(job.id)) {
+                    abortAiBrowserJob(job.id);
+                    finishJob(() => reject(new Error('ยกเลิกการสร้างวิดีโอ')));
+                  }
+                }, 1500);
+
+                runAiBrowserGeneration(this.store, {
+                  jobId: job.id,
+                  imageEngine,
+                  videoEngine: browserEngine,
+                  imageAccountId,
+                  videoAccountId,
+                  aspectRatio: job.aspectRatio,
+                  durationSec: job.durationSec,
+                  timeoutMinutes,
+                  noLaugh: Boolean(job.noLaugh),
+                  imagePrompt: imgPrompt,
+                  videoPrompt: vidPrompt,
+                  presenterImageRef: presenterImg,
+                  productImageRef: productImg,
+                  isCancelled: () => this.cancelledJobs.has(job.id),
+                  onProgress: (curStep, progress, stageMessage, genImgPath) => {
+                    updateJob({
+                      currentStep: curStep,
+                      progress,
+                      stageMessage,
+                      ...(genImgPath ? { generatedImagePath: genImgPath } : {}),
+                    });
+                  },
+                }).then(
+                  (res) => finishJob(() => resolve(res)),
+                  (err) => finishJob(() => reject(err)),
+                );
               });
 
               if (this.cancelledJobs.has(job.id)) {
@@ -1677,6 +1722,7 @@ export class StudioRpcRouter {
       case 'generations.cancel': {
         const id = String(p.id);
         this.cancelledJobs.add(id);
+        abortAiBrowserJob(id);
         this.store.update((d) => {
           const g = d.generations.find((x) => x.id === id);
           if (g && (g.status === 'queued' || g.status === 'running')) {
@@ -2795,6 +2841,23 @@ export class StudioRpcRouter {
     );
 
     try {
+      // Clear any stale orphan queued jobs older than 12 minutes so old backlogs never stall Automation
+      const staleCutoff = Date.now() - 12 * 60_000;
+      for (const g of this.store.getState().generations) {
+        if (g.status === 'queued' && new Date(g.createdAt).getTime() < staleCutoff) {
+          this.cancelledJobs.add(g.id);
+          abortAiBrowserJob(g.id);
+          this.store.update((d) => {
+            const target = d.generations.find((x) => x.id === g.id);
+            if (target && target.status === 'queued') {
+              target.status = 'cancelled';
+              target.stageMessage = 'ล้างคิวค้างเก่าก่อนเริ่ม Automation';
+              target.updatedAt = new Date().toISOString();
+            }
+          });
+        }
+      }
+
       const db = this.store.getState();
 
       // Stage 1: Smart Random Product Selection
@@ -2821,9 +2884,20 @@ export class StudioRpcRouter {
         pool = [...db.products];
       }
 
-      // Prefer products that have a valid Affiliate link!
-      const withAff = pool.filter((pr) => Boolean(pr.affiliateUrl?.trim()));
-      if (withAff.length > 0) pool = withAff;
+      // Strongly prefer products with a verified short Affiliate link (s.shopee.co.th / vt.tiktok.com)
+      // over raw non-shortened links so Shopee Video always attaches & keeps the orange basket!
+      const withShortAff = pool.filter(
+        (pr) =>
+          Boolean(pr.affiliateUrl?.trim()) &&
+          /s\.shopee\.co\.th|shp\.ee|vt\.tiktok\.com|shop\.tiktok\.com/i.test(pr.affiliateUrl),
+      );
+      const withAff = pool.filter(
+        (pr) =>
+          Boolean(pr.affiliateUrl?.trim()) &&
+          !/affiliate\.shopee\.co\.th\/offer\/product_offer/i.test(pr.affiliateUrl),
+      );
+      if (withShortAff.length >= Math.min(cfg.clipsPerRun, 3)) pool = withShortAff;
+      else if (withAff.length > 0) pool = withAff;
 
       if (pool.length === 0) {
         throw new Error('ไม่มีสินค้าในคลังสำหรับสุ่ม — กรุณาดึงสินค้าเข้าคลังสินค้าของฉันก่อนครับ');
@@ -2958,6 +3032,11 @@ export class StudioRpcRouter {
             this.activeAutomationJobId = null;
 
             if (this.automationState.stopRequested) break;
+            // If loop exited because of deadline while job is still queued/running, cancel & evict it immediately!
+            if (finishedJob && (finishedJob.status === 'queued' || finishedJob.status === 'running')) {
+              await this.dispatch('generations.cancel', { id: genJob.id }).catch(() => {});
+              throw new Error(`หมดเวลารอคิวสร้างวิดีโอ (${cfg.timeoutMinutes + 3} นาที) — ระบบล้างคิวและลองใหม่ให้`);
+            }
             if (!finishedJob || finishedJob.status !== 'completed' || !finishedJob.outputVideoIds?.length) {
               throw new Error(finishedJob?.errorMessage || 'สร้างวิดีโอไม่สำเร็จในรอบนี้');
             }

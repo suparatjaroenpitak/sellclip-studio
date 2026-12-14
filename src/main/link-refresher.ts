@@ -114,8 +114,8 @@ async function runSilentShopeeAffiliateRefresh(
       return { loggedIn: false, refreshedByProductId };
     }
 
-    // Batch up to 10 priority products (2 batches x 5 links — Shopee Custom Link allows 5 links per submit)
-    const batchTargets = targetProducts.slice(0, 10);
+    // Batch up to 20 priority products (4 batches x 5 links — Shopee Custom Link allows 5 links per submit)
+    const batchTargets = targetProducts.slice(0, 20);
     for (let i = 0; i < batchTargets.length; i += 5) {
       if (win.isDestroyed()) break;
       const chunk = batchTargets.slice(i, i + 5);
@@ -303,12 +303,25 @@ export async function refreshAffiliateLinks(
     if (vid.productId) priorityProductIds.add(vid.productId);
   }
 
+  const normalizeShopeeUrl = (raw: string, extId?: string): string => {
+    const m = (raw || '').match(/affiliate\.shopee\.co\.th\/offer\/product_offer\/(\d{7,19})/i);
+    if (m) return `https://shopee.co.th/product/0/${m[1]}`;
+    if (raw && /^https?:\/\//i.test(raw)) return raw;
+    if (extId && /^\d{7,19}$/.test(extId)) return `https://shopee.co.th/product/0/${extId}`;
+    return raw || '';
+  };
+
   const allWithLinks = [...state.products]
     .filter((p) => Boolean(p.affiliateUrl || p.externalProductId))
     .sort((a, b) => {
+      // Priority 0: Products referenced by queued posts or videos
       const pa = priorityProductIds.has(a.id) ? 0 : 1;
       const pb = priorityProductIds.has(b.id) ? 0 : 1;
       if (pa !== pb) return pa - pb;
+      // Priority 1: Shopee products still missing a real s.shopee.co.th short link (e.g. raw shopee.co.th/product/... or portal links)
+      const needsShortA = a.sourcePlatform === 'shopee' && !/s\.shopee\.co\.th/i.test(a.affiliateUrl || '') ? 0 : 1;
+      const needsShortB = b.sourcePlatform === 'shopee' && !/s\.shopee\.co\.th/i.test(b.affiliateUrl || '') ? 0 : 1;
+      if (needsShortA !== needsShortB) return needsShortA - needsShortB;
       const ta = a.linkUpdatedAt ? new Date(a.linkUpdatedAt).getTime() : 0;
       const tb = b.linkUpdatedAt ? new Date(b.linkUpdatedAt).getTime() : 0;
       return ta - tb;
@@ -354,11 +367,15 @@ export async function refreshAffiliateLinks(
   >();
 
   const shopeeTargets = toCheck
-    .filter((p) => p.sourcePlatform === 'shopee' && Boolean(p.affiliateUrl))
+    .filter((p) => p.sourcePlatform === 'shopee' && Boolean(p.affiliateUrl || p.externalProductId))
     .map((p) => ({
       product: p,
-      canonicalUrl: linkCheckResults.get(p.id)?.canonicalUrl || p.affiliateUrl,
-    }));
+      canonicalUrl: normalizeShopeeUrl(
+        linkCheckResults.get(p.id)?.canonicalUrl || p.affiliateUrl || '',
+        p.externalProductId,
+      ),
+    }))
+    .filter((t) => Boolean(t.canonicalUrl));
 
   if (shopeeAcct && shopeeTargets.length > 0) {
     const shRes = await runSilentShopeeAffiliateRefresh(shopeeAcct.id, shopeeTargets);

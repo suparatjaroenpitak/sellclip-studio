@@ -36,6 +36,105 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const activeBrowserJobClosers = new Map<string, () => void>();
+
+/**
+ * Immediately destroys the live BrowserWindow of a running or stalled AI generation job
+ * so `generations.cancel` / Automation stop / watchdog unblocks `browserGenChain` in <200ms!
+ */
+export function abortAiBrowserJob(jobId: string): void {
+  const closeFn = activeBrowserJobClosers.get(jobId);
+  if (closeFn) {
+    activeBrowserJobClosers.delete(jobId);
+    try {
+      closeFn();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function safeFocusWindow(win: import('electron').BrowserWindow | null): boolean {
+  if (!win || win.isDestroyed()) return false;
+  try {
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Deadlock-proof wrapper around `win.webContents.executeJavaScript`:
+ * races against BOTH a hard timeout AND window `'closed'` event so a hung renderer or
+ * closed window NEVER freezes `browserGenChain` or throws raw `"Object has been destroyed"`!
+ */
+async function safeEval<T>(
+  win: import('electron').BrowserWindow | null,
+  code: string,
+  timeoutMs = 12_000,
+  fallback: T,
+): Promise<T> {
+  if (!win || win.isDestroyed()) return fallback;
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const done = (val: T) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        win.removeListener('closed', onClosed);
+      } catch {
+        // ignore
+      }
+      resolve(val);
+    };
+    const onClosed = () => done(fallback);
+    win.once('closed', onClosed);
+    const timer = setTimeout(() => done(fallback), timeoutMs);
+    try {
+      win.webContents
+        .executeJavaScript(code, true)
+        .then((res) => done(res as T))
+        .catch(() => done(fallback));
+    } catch {
+      done(fallback);
+    }
+  });
+}
+
+async function safeCdp<T>(
+  dbg: import('electron').Debugger,
+  method: string,
+  params?: Record<string, unknown>,
+  timeoutMs = 8_000,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    dbg
+      .sendCommand(method, params)
+      .then((res) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(res as T);
+      })
+      .catch((err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
 async function convertToStandardJpgIfNeeded(
   store: StudioStore,
   filePath: string,
@@ -169,7 +268,8 @@ async function waitForComposerReady(
     if (isCancelled() || win.isDestroyed()) return false;
     tick++;
     try {
-      const ready = await win.webContents.executeJavaScript(
+      const ready = await safeEval<boolean>(
+        win,
         `(() => {
           const selectors = [
             '[contenteditable="true"][role="textbox"]',
@@ -196,7 +296,8 @@ async function waitForComposerReady(
           }
           return false;
         })()`,
-        true,
+        10_000,
+        false,
       );
       if (ready) return true;
       // On Meta.ai, if composer is hidden behind an image lightbox or suggestion dialog, dismiss it!
@@ -229,164 +330,107 @@ async function attachImagesToComposer(
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const electron = require('electron') as typeof import('electron');
 
-  // Helper to focus composer box cleanly
+  // Helper to focus composer box cleanly (timeout-safe so closed windows never hang!)
   const focusComposer = async () => {
-    await win.webContents
-      .executeJavaScript(
+    await safeEval<boolean>(
+      win,
+      `(() => {
+        const box =
+          document.querySelector('[contenteditable="true"][role="textbox"]') ||
+          document.querySelector('div[contenteditable="true"]') ||
+          document.querySelector('textarea');
+        if (box) {
+          box.focus();
+          box.click();
+          return true;
+        }
+        return false;
+      })()`,
+      8_000,
+      false,
+    );
+  };
+
+  // Count images inside composer before attach so we can verify attachment succeeded
+  const countComposerImgs = async (): Promise<number> => {
+    return Number(
+      await safeEval<number>(
+        win,
         `(() => {
           const box =
             document.querySelector('[contenteditable="true"][role="textbox"]') ||
             document.querySelector('div[contenteditable="true"]') ||
             document.querySelector('textarea');
-          if (box) {
-            box.focus();
-            box.click();
-            return true;
-          }
-          return false;
+          const container = box?.closest('form') || box?.parentElement?.parentElement?.parentElement || document.body;
+          return container ? container.querySelectorAll('img').length : 0;
         })()`,
-        true,
-      )
-      .catch(() => false);
-  };
-
-  // Count images inside composer before attach so we can verify attachment succeeded
-  const countComposerImgs = async (): Promise<number> => {
-    try {
-      return Number(
-        await win.webContents.executeJavaScript(
-          `(() => {
-            const box =
-              document.querySelector('[contenteditable="true"][role="textbox"]') ||
-              document.querySelector('div[contenteditable="true"]') ||
-              document.querySelector('textarea');
-            const container = box?.closest('form') || box?.parentElement?.parentElement?.parentElement || document.body;
-            return container ? container.querySelectorAll('img').length : 0;
-          })()`,
-          true,
-        ),
-      );
-    } catch {
-      return 0;
-    }
+        8_000,
+        0,
+      ),
+    );
   };
 
   const beforeImgs = await countComposerImgs();
 
-  // 1. Try native CDP DOM.setFileInputFiles (click '+' control at bottom-left of composer if <input type="file"> isn't mounted yet)
+  // 1. Try native CDP DOM.setFileInputFiles ONLY if an <input type="file"> ALREADY exists in the DOM
+  //    (NEVER click Meta.ai's '+' button because clicking '+' can spawn a blocking Windows OS file picker that freezes the renderer!)
   try {
-    let hasInput = Boolean(
-      await win.webContents.executeJavaScript(`Boolean(document.querySelector('input[type="file"]'))`, true),
+    const hasInput = Boolean(
+      await safeEval<boolean>(win, `Boolean(document.querySelector('input[type="file"]'))`, 8_000, false),
     );
-    if (!hasInput) {
-      const plusCoords = (await win.webContents
-        .executeJavaScript(
-          `(() => {
-            const box =
-              document.querySelector('[contenteditable="true"][role="textbox"]') ||
-              document.querySelector('div[contenteditable="true"]') ||
-              document.querySelector('textarea');
-            const boxRect = box ? box.getBoundingClientRect() : null;
-            const controls = Array.from(document.querySelectorAll('button, [role="button"]')).filter((b) => {
-              if (b.id === 'sellclip-hud-action' || b.closest?.('#sellclip-ai-hud')) return false;
-              const r = b.getBoundingClientRect();
-              return r.width >= 20 && r.height >= 20 && r.width <= 80 && r.height <= 80;
-            });
-            // Match explicit '+' / attach / upload aria-label
-            const labeled = controls.find((b) => {
-              const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
-              return /^\\+$|attach|upload|add image|add photo|add media|เพิ่มรูป|แนบ|อัปโหลด|สื่อ/i.test(lbl);
-            });
-            if (labeled) {
-              const r = labeled.getBoundingClientRect();
-              return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-            }
-            // Fallback: leftmost circular control directly under left edge of composer (Meta.ai '+' button)
-            if (boxRect) {
-              const nearLeft = controls.filter((b) => {
-                const r = b.getBoundingClientRect();
-                return (
-                  r.left >= boxRect.left - 35 &&
-                  r.left <= boxRect.left + 90 &&
-                  r.top >= boxRect.bottom - 15 &&
-                  r.bottom <= boxRect.bottom + 95
-                );
-              });
-              if (nearLeft.length > 0) {
-                nearLeft.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
-                const r = nearLeft[0].getBoundingClientRect();
-                return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-              }
-            }
-            return null;
-          })()`,
-          true,
-        )
-        .catch(() => null)) as { x: number; y: number } | null;
 
-      if (plusCoords) {
-        win.focus();
-        await trustedClickAt(win, plusCoords.x, plusCoords.y);
-        await sleep(750);
-        hasInput = Boolean(
-          await win.webContents.executeJavaScript(`Boolean(document.querySelector('input[type="file"]'))`, true),
-        );
-      }
-    }
-
-    if (hasInput) {
+    if (hasInput && !win.isDestroyed()) {
       const dbg = win.webContents.debugger;
       const alreadyAttached = dbg.isAttached();
       if (!alreadyAttached) dbg.attach('1.3');
       try {
-        const { root } = (await dbg.sendCommand('DOM.getDocument', { depth: -1 })) as {
-          root: { nodeId: number };
-        };
-        const { nodeIds } = (await dbg.sendCommand('DOM.querySelectorAll', {
-          nodeId: root.nodeId,
-          selector: 'input[type="file"]',
-        })) as { nodeIds: number[] };
+        const { root } = await safeCdp<{ root: { nodeId: number } }>(dbg, 'DOM.getDocument', { depth: -1 }, 8_000);
+        const { nodeIds } = await safeCdp<{ nodeIds: number[] }>(
+          dbg,
+          'DOM.querySelectorAll',
+          { nodeId: root.nodeId, selector: 'input[type="file"]' },
+          8_000,
+        );
 
         if (nodeIds && nodeIds.length > 0) {
-          await dbg.sendCommand('DOM.setFileInputFiles', {
-            nodeId: nodeIds[nodeIds.length - 1],
-            files: validFiles,
-          });
-          await sleep(2200);
-          // Dismiss any open '+' popover cleanly without touching composer
-          win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
-          win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
-          await sleep(400);
+          await safeCdp(
+            dbg,
+            'DOM.setFileInputFiles',
+            { nodeId: nodeIds[nodeIds.length - 1], files: validFiles },
+            8_000,
+          );
+          await sleep(2000);
           if ((await countComposerImgs()) > beforeImgs) {
             return true;
           }
         }
       } finally {
-        if (!alreadyAttached && dbg.isAttached()) dbg.detach();
+        try {
+          if (!alreadyAttached && !win.isDestroyed() && dbg.isAttached()) dbg.detach();
+        } catch {
+          // ignore
+        }
       }
-    } else {
-      // Close popover if opened without mounting file input
-      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
-      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
-      await sleep(300);
     }
   } catch {
-    // proceed to trusted clipboard paste
+    // proceed cleanly to trusted clipboard paste
   }
 
-  // 2. Trusted native Electron clipboard paste (guaranteed JPG/PNG so nativeImage is never empty!)
+  // 2. Trusted native Electron clipboard paste (works natively on Meta.ai Lexical with ZERO OS file dialogs!)
   try {
-    win.focus();
+    if (!safeFocusWindow(win)) return false;
     await focusComposer();
-    await sleep(400);
+    await sleep(350);
     for (const fp of validFiles) {
+      if (win.isDestroyed()) return false;
       const img = electron.nativeImage.createFromPath(fp);
       if (img.isEmpty()) continue;
       electron.clipboard.writeImage(img);
       await focusComposer();
       await sleep(300);
+      if (win.isDestroyed()) return false;
       win.webContents.paste();
-      await sleep(2000);
+      await sleep(1800);
     }
     if ((await countComposerImgs()) > beforeImgs) {
       return true;
@@ -576,9 +620,7 @@ async function ensurePromptSubmitted(win: import('electron').BrowserWindow): Pro
     if (!state?.unsent) return false;
 
     await dismissMetaPopups(win);
-    if (win.isMinimized()) win.restore();
-    win.show();
-    win.focus();
+    if (!safeFocusWindow(win)) return false;
     await sleep(200);
 
     // Locate Send button near composer
@@ -665,12 +707,11 @@ async function fillPromptAndSubmit(
 
   // Dismiss any blocking Meta.ai suggestion/onboarding popup before interacting with composer
   await dismissMetaPopups(win);
-  if (win.isMinimized()) win.restore();
-  win.show();
-  win.focus();
+  if (!safeFocusWindow(win)) return false;
 
   // Focus composer and locate its bounding box
-  const boxCoords = (await win.webContents.executeJavaScript(
+  const boxCoords = await safeEval<{ x: number; y: number; tag: string } | null>(
+    win,
     `(() => {
       const selectors = [
         '[contenteditable="true"][role="textbox"]',
@@ -689,13 +730,14 @@ async function fillPromptAndSubmit(
       }
       return null;
     })()`,
-    true,
-  )) as { x: number; y: number; tag: string } | null;
+    10_000,
+    null,
+  );
 
-  if (!boxCoords) return false;
+  if (!boxCoords || win.isDestroyed()) return false;
 
   // Click composer with trusted input & paste prompt text (works 100% natively in React/Lexical without wiping attached images!)
-  win.focus();
+  if (!safeFocusWindow(win)) return false;
   await trustedClickAt(win, boxCoords.x, boxCoords.y);
   await sleep(250);
 
@@ -992,9 +1034,7 @@ async function ensureInsideActiveMetaChat(
       .catch(() => null)) as { x: number; y: number } | null;
 
     if (expandBtn) {
-      if (win.isMinimized()) win.restore();
-      win.show();
-      win.focus();
+      if (!safeFocusWindow(win)) return false;
       await trustedClickAt(win, expandBtn.x, expandBtn.y);
       await sleep(750);
     }
@@ -1189,9 +1229,7 @@ async function ensureInsideActiveMetaChat(
     )) as { click: { x: number; y: number; href: string; txt: string; reason: string } | null } | null;
 
     if (info?.click) {
-      if (win.isMinimized()) win.restore();
-      win.show();
-      win.focus();
+      if (!safeFocusWindow(win)) return false;
       await sleep(150);
 
       // Tier 1: Trusted native pointer click on the sidebar chat link
@@ -1423,21 +1461,29 @@ async function downloadBrowserAsset(
     }
   }
 
-  // Handle https:// URLs via authenticated partition session (with in-page fetch & native Chromium downloadURL fallback)
+  // Handle https:// URLs via authenticated partition session (with full browser video headers for fbcdn.net!)
   if (/^https?:\/\//i.test(assetUrl)) {
     try {
+      const pageRef = !win.isDestroyed() ? win.webContents.getURL() || 'https://www.meta.ai/' : 'https://www.meta.ai/';
       const resp = await sess.fetch(assetUrl, {
         headers: {
-          Referer: win.webContents.getURL() || 'https://www.meta.ai/',
+          Accept: '*/*',
+          Referer: pageRef,
+          'Sec-Fetch-Dest': 'video',
+          'Sec-Fetch-Mode': 'no-cors',
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36',
         },
         signal: AbortSignal.timeout(45_000),
       });
       if (resp.ok) {
-        const buf = Buffer.from(await resp.arrayBuffer());
-        if (buf.byteLength >= 1000) {
-          return { buf, contentType: resp.headers.get('content-type') || 'application/octet-stream' };
+        const ct = (resp.headers.get('content-type') || 'application/octet-stream').toLowerCase();
+        // Reject tiny HTML/text 200 error pages masquerading as media
+        if (!ct.includes('text/html')) {
+          const buf = Buffer.from(await resp.arrayBuffer());
+          if (buf.byteLength >= 1000) {
+            return { buf, contentType: ct };
+          }
         }
       }
     } catch {
@@ -1527,7 +1573,7 @@ async function tryOfficialDownloadButton(
                 (el.getAttribute('title') || '') + ' ' +
                 (el.innerText || '')
               ).toLowerCase();
-              return /download|ดาวน์โหลด|บันทึกวิดีโอ|save video/i.test(lbl) || el.hasAttribute('download');
+              return /download|ดาวน์โหลด|บันทึกวิดีโอ|บันทึกลง|โหลดวิดีโอ|save video|^บันทึก$/i.test(lbl) || el.hasAttribute('download');
             });
             if (controls.length === 0) return null;
             if (near) {
@@ -1579,7 +1625,10 @@ async function tryOfficialDownloadButton(
 
     void (async () => {
       try {
-        win.focus();
+        if (!safeFocusWindow(win)) {
+          finish(false);
+          return;
+        }
         const vidRect = (await win.webContents.executeJavaScript(
           `(() => {
             const vids = Array.from(document.querySelectorAll('video'));
@@ -1774,6 +1823,18 @@ export async function runAiBrowserGeneration(
     partition: '',
   };
 
+  // Register immediate abort handle so cancelling a job or Automation destroys any hung BrowserWindow in <200ms
+  activeBrowserJobClosers.set(req.jobId, () => {
+    const w = winState.win;
+    if (w && !w.isDestroyed()) {
+      try {
+        w.destroy();
+      } catch {
+        // ignore
+      }
+    }
+  });
+
   const loadUrlWithRetry = async (
     win: import('electron').BrowserWindow,
     url: string,
@@ -1785,7 +1846,25 @@ export async function runAiBrowserGeneration(
         throw new Error('ยกเลิกการสร้างวิดีโอ');
       }
       try {
-        await win.loadURL(url);
+        await new Promise<void>((resolve, reject) => {
+          let done = false;
+          const finishLoad = (err?: unknown) => {
+            if (done) return;
+            done = true;
+            clearTimeout(loadTimer);
+            try {
+              win.removeListener('closed', onWinClosed);
+            } catch {
+              // ignore
+            }
+            if (err) reject(err);
+            else resolve();
+          };
+          const onWinClosed = () => finishLoad(new Error('ยกเลิกการสร้างวิดีโอ'));
+          win.once('closed', onWinClosed);
+          const loadTimer = setTimeout(() => finishLoad(new Error(`โหลดหน้า ${url} หมดเวลา (35 วิ)`)), 35_000);
+          win.loadURL(url).then(() => finishLoad(), (e) => finishLoad(e));
+        });
         return;
       } catch (err) {
         lastErr = err;
@@ -1811,9 +1890,7 @@ export async function runAiBrowserGeneration(
     const hostRe = provider === 'meta_ai' ? /meta\.ai/i : /labs\.google|google\.com/i;
 
     if (winState.win && !winState.win.isDestroyed() && winState.partition === partition) {
-      if (winState.win.isMinimized()) winState.win.restore();
-      winState.win.show();
-      winState.win.focus();
+      safeFocusWindow(winState.win);
       return { win: winState.win, sess: electron.session.fromPartition(partition) };
     }
 
@@ -1849,10 +1926,7 @@ export async function runAiBrowserGeneration(
     const sess = electron.session.fromPartition(partition);
     ensureSilentMediaDownloadInterceptor(store, sess, provider, acctId);
     await loadUrlWithRetry(win, targetUrl, hostRe);
-    if (!win.isDestroyed()) {
-      win.show();
-      win.focus();
-    }
+    safeFocusWindow(win);
     return { win, sess };
   };
 
@@ -2063,10 +2137,13 @@ export async function runAiBrowserGeneration(
         /video\/mp4|video\/webm/i.test(ctHeader) ||
         /fbcdn\.net.*\.mp4|video.*\.fbcdn|\.mp4(\?|$)/i.test(u);
       if (isVideoResp) {
-        // Strip Facebook/Meta.ai DASH byte-range params so we obtain the clean full-file MP4 URL!
+        // Strip Facebook/Meta.ai DASH byte-range params so we obtain the clean full-file MP4 URL,
+        // AND also keep original unmodified signed URL (without tiny byteend ranges) in case CDN verifies query params!
         let cleanUrl = u;
+        let hadByteRange = false;
         try {
           const parsed = new URL(u);
+          hadByteRange = parsed.searchParams.has('bytestart') || parsed.searchParams.has('byteend');
           parsed.searchParams.delete('bytestart');
           parsed.searchParams.delete('byteend');
           cleanUrl = parsed.toString();
@@ -2075,6 +2152,9 @@ export async function runAiBrowserGeneration(
         }
         if (!capturedMp4Urls.includes(cleanUrl)) {
           capturedMp4Urls.push(cleanUrl);
+        }
+        if (!hadByteRange && u !== cleanUrl && !capturedMp4Urls.includes(u)) {
+          capturedMp4Urls.push(u);
         }
       }
     };
@@ -2499,6 +2579,7 @@ export async function runAiBrowserGeneration(
       generatedImagePath,
     };
   } finally {
+    activeBrowserJobClosers.delete(req.jobId);
     // Always detach scoped network listener (even on error/cancel) so consecutive Automation clips never leak hooks!
     if (activeWebRequestSession) {
       try {

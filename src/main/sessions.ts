@@ -471,11 +471,21 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
       const comMatch = text.match(/(?:Comm\\s*Rate|ค่าคอม|คอม)\\s*[:\\s]*([\\d.]+)\\s*%/i) || text.match(/([\\d.]+)\\s*%/);
       const soldMatch = text.match(/([\\d.,]+\\s*(?:พัน|หมื่น|k)?\\+?\\s*sold|ขายแล้ว\\s*[\\d.,]+\\s*(?:พัน|หมื่น|k)?\\+?)/i);
       const href = el.querySelector('a[href]')?.href || '';
+      const offerIdMatch = href.match(/affiliate\\.shopee\\.co\\.th\\/offer\\/product_offer\\/(\\d{7,19})/i)?.[1] || '';
       const idMatch =
         el.getAttribute('data-item-id') ||
+        offerIdMatch ||
         href.match(/-i\\.\\d+\\.(\\d+)/)?.[1] ||
         href.match(/\\/(?:product|item)\\/(?:\\d+\\/)?(\\d{7,19})/)?.[1] ||
         '';
+      // Never save internal affiliate.shopee.co.th/offer/product_offer/...?trace=... dashboard URLs as Affiliate links!
+      const cleanHref = offerIdMatch
+        ? 'https://shopee.co.th/product/0/' + offerIdMatch
+        : href && /^https?:\\/\\//i.test(href) && !/affiliate\\.shopee\\.co\\.th\\/offer\\//i.test(href)
+          ? href
+          : idMatch
+            ? 'https://shopee.co.th/product/0/' + idMatch
+            : '';
 
       upsertEntry({
         itemId: idMatch,
@@ -484,7 +494,7 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
         price: priceMatch ? Number(priceMatch[1].replace(/,/g, '')) : 0,
         commissionRate: comMatch ? Number(comMatch[1]) : 8,
         soldLabel: soldMatch ? soldMatch[1] : '',
-        affiliateUrl: href && /^https?:\\/\\//i.test(href) ? href : '',
+        affiliateUrl: cleanHref,
       });
     }
     updateBarCount();
@@ -785,13 +795,18 @@ export function createElectronSessionLauncher(
       const done = await Promise.all(
         chunk.map(async (c, idx) => {
           const cachedImg = await cacheImageLocally(sess, c.imageUrl, referer);
-          const itemId = c.itemId || String(Date.now() + i + idx).slice(-10);
+          const offerMatch = (c.affiliateUrl || '').match(/affiliate\.shopee\.co\.th\/offer\/product_offer\/(\d{7,19})/i);
+          const itemId = offerMatch?.[1] || c.itemId || String(Date.now() + i + idx).slice(-10);
           const fallbackUrl =
-            ctx.platform === 'shopee' && c.itemId
-              ? `https://shopee.co.th/product/0/${c.itemId}`
+            ctx.platform === 'shopee' && itemId
+              ? `https://shopee.co.th/product/0/${itemId}`
               : ctx.platform === 'tiktok' && c.itemId
                 ? `https://shop.tiktok.com/view/product/${c.itemId}?region=TH`
                 : c.affiliateUrl || referer;
+          const safeAffUrl =
+            c.affiliateUrl && !/affiliate\.shopee\.co\.th\/offer\//i.test(c.affiliateUrl)
+              ? c.affiliateUrl
+              : fallbackUrl;
           return {
             externalProductId: itemId,
             name: c.name,
@@ -799,7 +814,7 @@ export function createElectronSessionLauncher(
             commissionRate: c.commissionRate || 8,
             monthlySales: c.monthlySales || 0,
             soldLabel: c.soldLabel || '',
-            affiliateUrl: c.affiliateUrl || fallbackUrl,
+            affiliateUrl: safeAffUrl,
             image: cachedImg,
           };
         }),
