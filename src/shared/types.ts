@@ -279,6 +279,68 @@ export interface LlmConfig {
   >;
 }
 
+export type AutomationScheduleMode = 'fixed_times' | 'interval';
+
+export interface AutomationConfig {
+  scheduleEnabled: boolean;
+  scheduleMode: AutomationScheduleMode;
+  dailyTimes: string[];
+  intervalMinutes: number;
+  platforms: PostPlatform[];
+  clipsPerRun: number;
+  productSource: 'match_platform' | 'all' | 'shopee' | 'tiktok' | 'lazada';
+  categoryFilter: string;
+  avoidRecentlyPosted: boolean;
+  imageEngine: ImageGenerationEngine;
+  videoEngine: GenerationEngine;
+  imageAccountId: string | null;
+  videoAccountId: string | null;
+  presenterMode: 'random' | 'pick' | 'none';
+  presenterId: string | null;
+  styleMode: 'random' | 'pick';
+  styleId: string | null;
+  watermarkId: string | null;
+  aspectRatio: '9:16' | '16:9' | '1:1';
+  durationSec: number;
+  noLaugh: boolean;
+  timeoutMinutes: number;
+  delayBetweenPostsSec: number;
+  aiLabel: boolean;
+  disableWhatsappShare: boolean;
+  autoSubmit: boolean;
+  adbDeviceSerial: string | null;
+  platformAccountIds: Partial<Record<PostPlatform, string>>;
+}
+
+export interface AutomationRunSummary {
+  id: string;
+  trigger: 'manual' | 'scheduled';
+  startedAt: string;
+  finishedAt: string;
+  platforms: PostPlatform[];
+  clipsAttempted: number;
+  clipsPosted: number;
+  clipsFailed: number;
+  summary: string;
+}
+
+export interface AutomationState {
+  running: boolean;
+  stopRequested: boolean;
+  trigger: 'manual' | 'scheduled' | null;
+  phase: 'idle' | 'picking' | 'generating' | 'queuing' | 'posting' | 'cooldown';
+  currentClipIndex: number;
+  totalClips: number;
+  currentProductName: string | null;
+  currentPlatform: PostPlatform | null;
+  statusMessage: string;
+  logs: string[];
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  lastTriggeredSlotKey: string | null;
+  recentRuns: AutomationRunSummary[];
+}
+
 export interface StudioSettings {
   language: 'th' | 'en';
   theme: 'light' | 'dark';
@@ -293,6 +355,7 @@ export interface StudioSettings {
   disableShopeeWhatsappShare?: boolean;
   autoRefreshLinksEnabled?: boolean;
   autoRefreshLinksIntervalMin?: number;
+  automation?: AutomationConfig;
   llm: LlmConfig;
 }
 
@@ -371,6 +434,13 @@ export interface LinkRefreshState {
 }
 
 export interface StudioEvent {
-  type: 'db-changed' | 'job-progress' | 'mcp-changed' | 'queue-changed' | 'links-refreshed' | 'toast';
+  type:
+    | 'db-changed'
+    | 'job-progress'
+    | 'mcp-changed'
+    | 'queue-changed'
+    | 'links-refreshed'
+    | 'automation-changed'
+    | 'toast';
   payload: unknown;
 }

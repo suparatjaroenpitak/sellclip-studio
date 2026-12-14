@@ -11,6 +11,7 @@ import { PresentersPage } from '@renderer/pages/PresentersPage';
 import { StylesPage } from '@renderer/pages/StylesPage';
 import { WatermarksPage } from '@renderer/pages/WatermarksPage';
 import { CreatePage } from '@renderer/pages/CreatePage';
+import { AutomationPage } from '@renderer/pages/AutomationPage';
 import { LibraryPage } from '@renderer/pages/LibraryPage';
 import { EditingPage } from '@renderer/pages/EditingPage';
 import { PostPlatformPage } from '@renderer/pages/PostPlatformPage';
@@ -64,6 +65,7 @@ const AppRoutes: React.FC = () => {
         <Route path="/styles" element={<StylesPage />} />
         <Route path="/watermarks" element={<WatermarksPage />} />
         <Route path="/create" element={<CreatePage />} />
+        <Route path="/automation" element={<AutomationPage />} />
         <Route path="/library" element={<LibraryPage />} />
         <Route path="/editing" element={<EditingPage />} />
         <Route path="/post/tiktok" element={<PostPlatformPage platform="tiktok" />} />

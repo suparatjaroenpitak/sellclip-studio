@@ -1764,6 +1764,70 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
       };
     }
 
+    case 'automation.getState': {
+      const cfg = db.settings.automation || {
+        scheduleEnabled: false,
+        scheduleMode: 'fixed_times' as const,
+        dailyTimes: ['09:00', '13:00', '19:00'],
+        intervalMinutes: 120,
+        platforms: ['shopee'] as PostPlatform[],
+        clipsPerRun: 1,
+        productSource: 'match_platform' as const,
+        categoryFilter: 'ALL',
+        avoidRecentlyPosted: true,
+        imageEngine: 'meta_ai' as const,
+        videoEngine: 'meta_ai' as const,
+        imageAccountId: null,
+        videoAccountId: null,
+        presenterMode: 'random' as const,
+        presenterId: null,
+        styleMode: 'random' as const,
+        styleId: null,
+        watermarkId: null,
+        aspectRatio: '9:16' as const,
+        durationSec: 10,
+        noLaugh: true,
+        timeoutMinutes: 8,
+        delayBetweenPostsSec: 40,
+        aiLabel: true,
+        disableWhatsappShare: true,
+        autoSubmit: true,
+        adbDeviceSerial: null,
+        platformAccountIds: {},
+      };
+      return {
+        config: cfg,
+        state: {
+          running: false,
+          stopRequested: false,
+          trigger: null,
+          phase: 'idle',
+          currentClipIndex: 0,
+          totalClips: 0,
+          currentProductName: null,
+          currentPlatform: null,
+          statusMessage: 'โหมด Automation ครบวงจรทำงานเต็มรูปแบบในแอป Desktop (Electron)',
+          logs: [],
+          lastRunAt: null,
+          nextRunAt: null,
+          lastTriggeredSlotKey: null,
+          recentRuns: [],
+        },
+      };
+    }
+
+    case 'automation.saveConfig': {
+      const incoming = (p.config || p) as Record<string, unknown>;
+      const prev = db.settings.automation || ({} as Record<string, unknown>);
+      db.settings.automation = { ...prev, ...incoming } as StudioSettings['automation'];
+      saveDb(db);
+      return dispatchWebRpc('automation.getState');
+    }
+
+    case 'automation.runNow':
+    case 'automation.stop':
+      return dispatchWebRpc('automation.getState');
+
     case 'phone.devices':
       return {
         available: false,

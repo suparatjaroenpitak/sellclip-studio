@@ -6,6 +6,9 @@ import {
   parseImportedCatalogText,
 } from '@shared/product-pull';
 import type {
+  AutomationConfig,
+  AutomationRunSummary,
+  AutomationState,
   EditSpec,
   GenerationEngine,
   GenerationJob,
@@ -113,6 +116,174 @@ export class StudioRpcRouter {
   };
   private linkRefreshBootTimer: ReturnType<typeof setTimeout> | null = null;
   private linkRefreshIntervalTimer: ReturnType<typeof setInterval> | null = null;
+  private automationTicker: ReturnType<typeof setInterval> | null = null;
+  private activeAutomationJobId: string | null = null;
+  private automationState: AutomationState = {
+    running: false,
+    stopRequested: false,
+    trigger: null,
+    phase: 'idle',
+    currentClipIndex: 0,
+    totalClips: 0,
+    currentProductName: null,
+    currentPlatform: null,
+    statusMessage: 'พร้อมเริ่มโหมด Automation อัตโนมัติครบวงจร',
+    logs: [],
+    lastRunAt: null,
+    nextRunAt: null,
+    lastTriggeredSlotKey: null,
+    recentRuns: [],
+  };
+
+  private getAutomationConfig(): AutomationConfig {
+    const saved = this.store.getState().settings.automation;
+    const defaults: AutomationConfig = {
+      scheduleEnabled: false,
+      scheduleMode: 'fixed_times',
+      dailyTimes: ['09:00', '13:00', '19:00'],
+      intervalMinutes: 120,
+      platforms: ['shopee'],
+      clipsPerRun: 1,
+      productSource: 'match_platform',
+      categoryFilter: 'ALL',
+      avoidRecentlyPosted: true,
+      imageEngine: 'meta_ai',
+      videoEngine: 'meta_ai',
+      imageAccountId: null,
+      videoAccountId: null,
+      presenterMode: 'random',
+      presenterId: null,
+      styleMode: 'random',
+      styleId: null,
+      watermarkId: null,
+      aspectRatio: '9:16',
+      durationSec: 10,
+      noLaugh: true,
+      timeoutMinutes: 8,
+      delayBetweenPostsSec: 40,
+      aiLabel: true,
+      disableWhatsappShare: true,
+      autoSubmit: true,
+      adbDeviceSerial: null,
+      platformAccountIds: {},
+    };
+    const merged: AutomationConfig = {
+      ...defaults,
+      ...(saved || {}),
+      dailyTimes:
+        Array.isArray(saved?.dailyTimes) && saved.dailyTimes.length > 0
+          ? saved.dailyTimes.filter((t) => /^\d{2}:\d{2}$/.test(t)).sort()
+          : defaults.dailyTimes,
+      platforms:
+        Array.isArray(saved?.platforms) && saved.platforms.length > 0
+          ? saved.platforms
+          : defaults.platforms,
+      platformAccountIds: { ...(saved?.platformAccountIds || {}) },
+    };
+    return merged;
+  }
+
+  private computeNextAutomationRun(cfg: AutomationConfig): string | null {
+    if (!cfg.scheduleEnabled) return null;
+    const now = new Date();
+    if (cfg.scheduleMode === 'interval') {
+      const intervalMs = Math.max(15, Math.min(1440, cfg.intervalMinutes || 120)) * 60_000;
+      const baseMs = this.automationState.lastRunAt
+        ? new Date(this.automationState.lastRunAt).getTime()
+        : now.getTime();
+      const target = baseMs + intervalMs;
+      return new Date(target > now.getTime() ? target : now.getTime() + intervalMs).toISOString();
+    }
+
+    const slots = [...cfg.dailyTimes].filter((t) => /^\d{2}:\d{2}$/.test(t)).sort();
+    if (slots.length === 0) return null;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const todayPrefix = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+
+    for (const slot of slots) {
+      const [hh, mm] = slot.split(':').map(Number);
+      const candidate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, 0, 0);
+      const slotKey = `${todayPrefix} ${slot}`;
+      if (candidate.getTime() > now.getTime() && slotKey !== this.automationState.lastTriggeredSlotKey) {
+        return candidate.toISOString();
+      }
+    }
+    // Next day's first slot
+    const [hh, mm] = slots[0].split(':').map(Number);
+    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, hh, mm, 0, 0);
+    return tomorrow.toISOString();
+  }
+
+  private emitAutomation(): void {
+    const config = this.getAutomationConfig();
+    this.emit({
+      type: 'automation-changed',
+      payload: {
+        config,
+        state: {
+          ...this.automationState,
+          logs: [...this.automationState.logs],
+          recentRuns: [...this.automationState.recentRuns],
+        },
+      },
+    });
+  }
+
+  private pushAutomationLog(msg: string): void {
+    const t = new Date().toLocaleTimeString('th-TH', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    this.automationState.statusMessage = msg;
+    this.automationState.logs = [`[${t}] ${msg}`, ...this.automationState.logs].slice(0, 60);
+    this.emitAutomation();
+  }
+
+  private startAutomationScheduler(): void {
+    if (this.automationTicker) {
+      clearInterval(this.automationTicker);
+      this.automationTicker = null;
+    }
+    const cfg = this.getAutomationConfig();
+    this.automationState.nextRunAt = this.computeNextAutomationRun(cfg);
+
+    // Check every 20 seconds for scheduled daily times or interval triggers while SellClip Studio is open
+    this.automationTicker = setInterval(() => {
+      const curCfg = this.getAutomationConfig();
+      if (!curCfg.scheduleEnabled) {
+        if (this.automationState.nextRunAt !== null) {
+          this.automationState.nextRunAt = null;
+          this.emitAutomation();
+        }
+        return;
+      }
+      if (this.automationState.running || this.postQueue.running) return;
+
+      const now = new Date();
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const hhmm = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+      const slotKey = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${hhmm}`;
+
+      if (curCfg.scheduleMode === 'fixed_times') {
+        if (curCfg.dailyTimes.includes(hhmm) && this.automationState.lastTriggeredSlotKey !== slotKey) {
+          this.automationState.lastTriggeredSlotKey = slotKey;
+          void this.runAutomationCycle('scheduled');
+        } else if (!this.automationState.nextRunAt || new Date(this.automationState.nextRunAt).getTime() < now.getTime()) {
+          this.automationState.nextRunAt = this.computeNextAutomationRun(curCfg);
+          this.emitAutomation();
+        }
+      } else {
+        if (!this.automationState.nextRunAt) {
+          this.automationState.nextRunAt = this.computeNextAutomationRun(curCfg);
+          this.emitAutomation();
+        } else if (now.getTime() >= new Date(this.automationState.nextRunAt).getTime()) {
+          void this.runAutomationCycle('scheduled');
+        }
+      }
+    }, 20_000);
+    this.automationTicker.unref?.();
+  }
 
   private emitLinkRefresh(): void {
     this.emit({
@@ -213,6 +384,7 @@ export class StudioRpcRouter {
       this.emit({ type: 'db-changed', payload: { at: Date.now() } });
     });
     this.scheduleLinkAutoRefresh();
+    this.startAutomationScheduler();
   }
 
   private emit(event: StudioEvent): void {
@@ -1997,6 +2169,103 @@ export class StudioRpcRouter {
         return { ...this.linkRefreshState };
       }
 
+      // ---------- FULL END-TO-END AUTOMATION MODE ----------
+      case 'automation.getState': {
+        const config = this.getAutomationConfig();
+        if (config.scheduleEnabled && !this.automationState.nextRunAt) {
+          this.automationState.nextRunAt = this.computeNextAutomationRun(config);
+        }
+        return {
+          config,
+          state: {
+            ...this.automationState,
+            logs: [...this.automationState.logs],
+            recentRuns: [...this.automationState.recentRuns],
+          },
+        };
+      }
+
+      case 'automation.saveConfig': {
+        const incoming = (p.config || p) as Partial<AutomationConfig>;
+        const prev = this.getAutomationConfig();
+        const nextDaily = Array.isArray(incoming.dailyTimes)
+          ? Array.from(new Set(incoming.dailyTimes.map(String).filter((t) => /^\d{2}:\d{2}$/.test(t)))).sort()
+          : prev.dailyTimes;
+        const nextPlatforms = Array.isArray(incoming.platforms)
+          ? (incoming.platforms.filter((pl) => pl === 'shopee' || pl === 'tiktok' || pl === 'facebook') as PostPlatform[])
+          : prev.platforms;
+
+        const merged: AutomationConfig = {
+          ...prev,
+          ...incoming,
+          dailyTimes: nextDaily.length > 0 ? nextDaily : ['09:00', '13:00', '19:00'],
+          platforms: nextPlatforms.length > 0 ? nextPlatforms : ['shopee'],
+          clipsPerRun: Math.max(1, Math.min(10, Number(incoming.clipsPerRun ?? prev.clipsPerRun ?? 1))),
+          intervalMinutes: Math.max(15, Math.min(1440, Number(incoming.intervalMinutes ?? prev.intervalMinutes ?? 120))),
+          delayBetweenPostsSec: Math.max(10, Math.min(600, Number(incoming.delayBetweenPostsSec ?? prev.delayBetweenPostsSec ?? 40))),
+          timeoutMinutes: Math.max(2, Math.min(20, Number(incoming.timeoutMinutes ?? prev.timeoutMinutes ?? 8))),
+          platformAccountIds: {
+            ...(prev.platformAccountIds || {}),
+            ...(incoming.platformAccountIds || {}),
+          },
+        };
+
+        this.store.update((d) => {
+          d.settings.automation = merged;
+        });
+        this.automationState.nextRunAt = this.computeNextAutomationRun(merged);
+        if (!this.automationState.running) {
+          this.automationState.statusMessage = merged.scheduleEnabled
+            ? `เปิดตาราง Automation อัตโนมัติแล้ว (${merged.scheduleMode === 'fixed_times' ? `เวลา ${merged.dailyTimes.join(', ')}` : `ทุก ${merged.intervalMinutes} นาที`})`
+            : 'บันทึกการตั้งค่าโหมด Automation แล้ว';
+        }
+        this.emitAutomation();
+        return {
+          config: merged,
+          state: {
+            ...this.automationState,
+            logs: [...this.automationState.logs],
+            recentRuns: [...this.automationState.recentRuns],
+          },
+        };
+      }
+
+      case 'automation.runNow': {
+        if (this.automationState.running) {
+          throw new Error('โหมด Automation กำลังทำงานอยู่แล้ว กรุณารอให้จบรอบหรือกด "หยุด" ก่อน');
+        }
+        if (this.postQueue.running) {
+          throw new Error('กำลังรันคิวทยอยโพสต์อยู่ กรุณารอให้คิวเสร็จก่อนเริ่ม Automation');
+        }
+        void this.runAutomationCycle('manual');
+        return {
+          config: this.getAutomationConfig(),
+          state: {
+            ...this.automationState,
+            logs: [...this.automationState.logs],
+            recentRuns: [...this.automationState.recentRuns],
+          },
+        };
+      }
+
+      case 'automation.stop': {
+        if (this.automationState.running) {
+          this.automationState.stopRequested = true;
+          if (this.activeAutomationJobId) {
+            this.cancelledJobs.add(this.activeAutomationJobId);
+          }
+          this.pushAutomationLog('⏹ ได้รับคำสั่งหยุด Automation — กำลังหยุดการทำงานอย่างปลอดภัย...');
+        }
+        return {
+          config: this.getAutomationConfig(),
+          state: {
+            ...this.automationState,
+            logs: [...this.automationState.logs],
+            recentRuns: [...this.automationState.recentRuns],
+          },
+        };
+      }
+
       case 'posts.delete': {
         const id = String(p.id);
         this.store.update((d) => {
@@ -2478,6 +2747,325 @@ export class StudioRpcRouter {
       this.emitQueue();
       this.emit({ type: 'toast', payload: { message: summary, tone: this.postQueue.failed > 0 ? 'info' : 'ok' } });
       this.store.logHistory('post', 'Auto-Post Queue finished', summary, this.postQueue.failed > 0 ? 'error' : 'ok');
+    }
+  }
+
+  /**
+   * Full End-to-End Automation Pipeline:
+   * 1. Randomly picks fresh products (avoiding recently posted items)
+   * 2. Randomly picks presenter + style and generates real AI video (Meta.ai / Google Flow / Local FFmpeg)
+   * 3. Creates 1:1 matched post with product-specific Thai caption, hashtags & freshest Affiliate link
+   * 4. Uploads/publishes strictly sequentially to selected platform(s) (Shopee ADB / TikTok / Facebook)
+   * 5. Waits cooldown between clips and schedules the next automatic run!
+   */
+  private async runAutomationCycle(trigger: 'manual' | 'scheduled'): Promise<void> {
+    if (this.automationState.running) return;
+    const cfg = this.getAutomationConfig();
+    const startedAt = new Date().toISOString();
+    let clipsAttempted = 0;
+    let clipsPosted = 0;
+    let clipsFailed = 0;
+
+    this.automationState.running = true;
+    this.automationState.stopRequested = false;
+    this.automationState.trigger = trigger;
+    this.automationState.phase = 'picking';
+    this.automationState.currentClipIndex = 0;
+    this.automationState.totalClips = cfg.clipsPerRun;
+    this.automationState.currentProductName = null;
+    this.automationState.currentPlatform = null;
+    this.automationState.logs = [];
+    this.pushAutomationLog(
+      `⚡ เริ่มโหมด Automation (${trigger === 'scheduled' ? 'รันอัตโนมัติตามเวลา' : 'สั่งรันทันที'}) — เป้าหมาย ${cfg.platforms.map((x) => x.toUpperCase()).join(' + ')} (${cfg.clipsPerRun} คลิป)`,
+    );
+
+    try {
+      const db = this.store.getState();
+
+      // Stage 1: Smart Random Product Selection
+      let pool = db.products.filter((pr) => {
+        if (!pr) return false;
+        if (cfg.categoryFilter && cfg.categoryFilter !== 'ALL' && pr.category !== cfg.categoryFilter) {
+          return false;
+        }
+        if (cfg.productSource === 'match_platform') {
+          const wantPlatforms = new Set<string>(cfg.platforms);
+          if (wantPlatforms.has('shopee') && pr.sourcePlatform === 'shopee') return true;
+          if (wantPlatforms.has('tiktok') && pr.sourcePlatform === 'tiktok') return true;
+          if (wantPlatforms.has('facebook')) return true;
+          return false;
+        }
+        if (cfg.productSource !== 'all' && pr.sourcePlatform !== cfg.productSource) {
+          return false;
+        }
+        return true;
+      });
+
+      // Fallback to all products if strict filter had zero matches
+      if (pool.length === 0) {
+        pool = [...db.products];
+      }
+
+      // Prefer products that have a valid Affiliate link!
+      const withAff = pool.filter((pr) => Boolean(pr.affiliateUrl?.trim()));
+      if (withAff.length > 0) pool = withAff;
+
+      if (pool.length === 0) {
+        throw new Error('ไม่มีสินค้าในคลังสำหรับสุ่ม — กรุณาดึงสินค้าเข้าคลังสินค้าของฉันก่อนครับ');
+      }
+
+      // Avoid recently posted products first
+      const recentlyPostedProductIds = new Set(
+        db.posts
+          .filter((po) => po.status === 'published' && po.productId)
+          .slice(0, 12)
+          .map((po) => po.productId!),
+      );
+
+      const shuffle = <T,>(arr: T[]): T[] => {
+        const copy = [...arr];
+        for (let i = copy.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [copy[i], copy[j]] = [copy[j], copy[i]];
+        }
+        return copy;
+      };
+
+      const freshPool = cfg.avoidRecentlyPosted
+        ? shuffle(pool.filter((pr) => !recentlyPostedProductIds.has(pr.id)))
+        : shuffle(pool);
+      const fallbackPool = shuffle(pool.filter((pr) => recentlyPostedProductIds.has(pr.id)));
+      const pickedProducts = [...freshPool, ...fallbackPool].slice(0, cfg.clipsPerRun);
+
+      this.automationState.totalClips = pickedProducts.length;
+      this.pushAutomationLog(
+        `🎲 สุ่มเลือกสินค้าได้ ${pickedProducts.length} รายการ: ${pickedProducts.map((x) => x.shortName || x.name.slice(0, 24)).join(', ')}`,
+      );
+
+      // Process strictly 1 product -> generate clip -> publish -> cooldown -> next product!
+      for (let i = 0; i < pickedProducts.length; i++) {
+        if (this.automationState.stopRequested) break;
+        const prod = pickedProducts[i];
+        clipsAttempted++;
+        this.automationState.currentClipIndex = i + 1;
+        this.automationState.currentProductName = prod.name;
+        this.automationState.phase = 'generating';
+
+        const latestDb = this.store.getState();
+        const chosenPresenter =
+          cfg.presenterMode === 'none'
+            ? null
+            : cfg.presenterMode === 'pick' && cfg.presenterId
+              ? latestDb.presenters.find((pr) => pr.id === cfg.presenterId) || null
+              : latestDb.presenters.length > 0
+                ? latestDb.presenters[Math.floor(Math.random() * latestDb.presenters.length)]
+                : null;
+
+        const chosenStyle =
+          cfg.styleMode === 'pick' && cfg.styleId
+            ? latestDb.styles.find((st) => st.id === cfg.styleId) || latestDb.styles[0] || null
+            : latestDb.styles.length > 0
+              ? latestDb.styles[Math.floor(Math.random() * latestDb.styles.length)]
+              : null;
+
+        const aiVideoAcct =
+          cfg.videoAccountId ||
+          latestDb.accounts.find((a) => a.platform === cfg.videoEngine)?.id ||
+          null;
+        const aiImageAcct =
+          cfg.imageAccountId ||
+          latestDb.accounts.find((a) => a.platform === cfg.imageEngine)?.id ||
+          aiVideoAcct;
+
+        this.pushAutomationLog(
+          `🎬 [${i + 1}/${pickedProducts.length}] เริ่มสร้างวิดีโอสำหรับ "${prod.shortName || prod.name.slice(0, 32)}" (${cfg.videoEngine} • ${chosenPresenter ? chosenPresenter.name : 'ไม่ใช้พรีเซนเตอร์'} • ${chosenStyle?.nameTh || 'สไตล์อัตโนมัติ'})`,
+        );
+
+        let createdVideoId: string | null = null;
+        try {
+          const genJob = (await this.dispatch('generations.create', {
+            productId: prod.id,
+            presenterId: chosenPresenter?.id || null,
+            styleId: chosenStyle?.id || null,
+            watermarkId: cfg.watermarkId || null,
+            accountId: aiVideoAcct,
+            imageEngine: cfg.videoEngine === 'local_motion' ? 'none' : cfg.imageEngine,
+            imageAccountId: aiImageAcct,
+            videoAccountId: aiVideoAcct,
+            engine: cfg.videoEngine,
+            aspectRatio: cfg.aspectRatio,
+            durationSec: cfg.durationSec,
+            timeoutMinutes: cfg.timeoutMinutes,
+            noLaugh: cfg.noLaugh,
+            autoEdit: false,
+            count: 1,
+          })) as GenerationJob | undefined;
+
+          if (!genJob?.id) {
+            throw new Error('ไม่สามารถสร้างงานวิดีโอได้');
+          }
+          this.activeAutomationJobId = genJob.id;
+
+          // Wait until generation completes (handles async Meta.ai / Google Flow cleanly!)
+          const deadline = Date.now() + (cfg.timeoutMinutes + 3) * 60_000;
+          let lastStage = '';
+          let finishedJob: GenerationJob | undefined = genJob;
+
+          while (Date.now() < deadline) {
+            finishedJob = this.store.getState().generations.find((g) => g.id === genJob.id);
+            if (!finishedJob) break;
+            if (finishedJob.stageMessage && finishedJob.stageMessage !== lastStage) {
+              lastStage = finishedJob.stageMessage;
+              this.automationState.statusMessage = `🎬 [${i + 1}/${pickedProducts.length}] ${finishedJob.stageMessage}`;
+              this.emitAutomation();
+            }
+            if (
+              finishedJob.status === 'completed' ||
+              finishedJob.status === 'failed' ||
+              finishedJob.status === 'cancelled'
+            ) {
+              break;
+            }
+            if (this.automationState.stopRequested) {
+              await this.dispatch('generations.cancel', { id: genJob.id }).catch(() => {});
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 2500));
+          }
+          this.activeAutomationJobId = null;
+
+          if (this.automationState.stopRequested) break;
+          if (!finishedJob || finishedJob.status !== 'completed' || !finishedJob.outputVideoIds?.length) {
+            throw new Error(finishedJob?.errorMessage || 'สร้างวิดีโอไม่สำเร็จในรอบนี้');
+          }
+          createdVideoId = finishedJob.outputVideoIds[0];
+          this.pushAutomationLog(`✓ [${i + 1}/${pickedProducts.length}] สร้างวิดีโอเสร็จแล้ว (${createdVideoId})`);
+        } catch (err) {
+          this.activeAutomationJobId = null;
+          clipsFailed++;
+          this.pushAutomationLog(
+            `⚠️ [${i + 1}/${pickedProducts.length}] สร้างวิดีโอล้มเหลว: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          continue;
+        }
+
+        if (this.automationState.stopRequested || !createdVideoId) break;
+
+        // Stage 3 & 4: Create 1:1 Post & Publish to each selected target platform sequentially!
+        let postedAnyPlatform = false;
+        for (const plat of cfg.platforms) {
+          if (this.automationState.stopRequested) break;
+          this.automationState.phase = 'queuing';
+          this.automationState.currentPlatform = plat;
+
+          const curDb = this.store.getState();
+          const freshProd = curDb.products.find((pr) => pr.id === prod.id) || prod;
+          const platAcct =
+            (cfg.platformAccountIds?.[plat]
+              ? curDb.accounts.find((a) => a.id === cfg.platformAccountIds[plat])
+              : null) ||
+            curDb.accounts.find((a) => a.platform === plat) ||
+            null;
+
+          this.pushAutomationLog(
+            `📝 [${i + 1}/${pickedProducts.length}] เขียนแคปชั่น+แฮชแท็ก+ลิงก์ Affiliate สำหรับ ${plat.toUpperCase()}...`,
+          );
+
+          const post = (await this.dispatch('posts.create', {
+            platform: plat,
+            accountId: platAcct?.id || null,
+            videoId: createdVideoId,
+            productId: freshProd.id,
+            title: freshProd.name,
+            affiliateLink: freshProd.affiliateUrl || '',
+            aiLabel: cfg.aiLabel,
+            pinBasket: true,
+            autoSound: true,
+            linkPlacement: 'comment',
+            adbDeviceSerial: cfg.adbDeviceSerial || platAcct?.adbDeviceSerial || null,
+          })) as PostItem;
+
+          this.automationState.phase = 'posting';
+          this.pushAutomationLog(
+            `🚀 [${i + 1}/${pickedProducts.length}] กำลังโพสต์ขึ้น ${plat.toUpperCase()} (${freshProd.shortName || freshProd.name.slice(0, 28)})...`,
+          );
+
+          const pubRes = await this.executeSinglePostPublish(post.id, {
+            autoSubmit: cfg.autoSubmit,
+            disableWhatsappShare: cfg.disableWhatsappShare,
+            adbDeviceSerial: cfg.adbDeviceSerial || undefined,
+            revealFile: false,
+          });
+
+          if (pubRes?.status === 'published') {
+            postedAnyPlatform = true;
+            this.pushAutomationLog(
+              `✅ [${i + 1}/${pickedProducts.length}] โพสต์ลง ${plat.toUpperCase()} สำเร็จ!`,
+            );
+          } else {
+            this.pushAutomationLog(
+              `⚠️ [${i + 1}/${pickedProducts.length}] โพสต์ลง ${plat.toUpperCase()} ไม่สำเร็จ: ${pubRes?.resultNote || 'ไม่ทราบสาเหตุ'}`,
+            );
+          }
+        }
+
+        if (postedAnyPlatform) clipsPosted++;
+        else clipsFailed++;
+
+        // Cooldown before next clip in the same run
+        if (i < pickedProducts.length - 1 && !this.automationState.stopRequested) {
+          this.automationState.phase = 'cooldown';
+          for (let sec = cfg.delayBetweenPostsSec; sec > 0 && !this.automationState.stopRequested; sec--) {
+            this.automationState.statusMessage = `⏳ พักรอ ${sec} วิ ก่อนเริ่มสร้างและโพสต์คลิปถัดไป (${i + 2}/${pickedProducts.length})...`;
+            this.emitAutomation();
+            await new Promise((r) => setTimeout(r, 1000));
+          }
+        }
+      }
+    } catch (err) {
+      clipsFailed++;
+      this.pushAutomationLog(
+        `❌ โหมด Automation ขัดข้อง: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      const finishedAt = new Date().toISOString();
+      const summary = this.automationState.stopRequested
+        ? `หยุด Automation แล้ว — โพสต์สำเร็จ ${clipsPosted}/${clipsAttempted} คลิป`
+        : `จบรอบ Automation สำเร็จ ${clipsPosted}/${clipsAttempted} คลิป${clipsFailed > 0 ? ` (ล้มเหลว ${clipsFailed})` : ''}`;
+
+      const runRec: AutomationRunSummary = {
+        id: newId('auto'),
+        trigger,
+        startedAt,
+        finishedAt,
+        platforms: [...cfg.platforms],
+        clipsAttempted,
+        clipsPosted,
+        clipsFailed,
+        summary,
+      };
+
+      this.automationState.running = false;
+      this.automationState.stopRequested = false;
+      this.automationState.trigger = null;
+      this.automationState.phase = 'idle';
+      this.automationState.currentProductName = null;
+      this.automationState.currentPlatform = null;
+      this.automationState.lastRunAt = finishedAt;
+      this.automationState.nextRunAt = this.computeNextAutomationRun(this.getAutomationConfig());
+      this.automationState.recentRuns = [runRec, ...this.automationState.recentRuns].slice(0, 20);
+      this.pushAutomationLog(`🏁 ${summary}`);
+
+      this.emit({
+        type: 'toast',
+        payload: { message: summary, tone: clipsFailed > 0 && clipsPosted === 0 ? 'error' : 'ok' },
+      });
+      this.store.logHistory(
+        'post',
+        `Automation (${trigger})`,
+        summary,
+        clipsFailed > 0 && clipsPosted === 0 ? 'error' : 'ok',
+      );
     }
   }
 }

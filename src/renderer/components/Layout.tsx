@@ -24,6 +24,7 @@ import {
   Sun,
   UserRound,
   UsersRound,
+  Zap,
 } from 'lucide-react';
 import { clsx } from 'clsx';
 import { useStudio } from '@renderer/lib/store';
@@ -45,6 +46,7 @@ const NAV_GROUPS: NavGroup[] = [
     groupTh: 'สร้าง',
     groupEn: 'Create',
     items: [
+      { to: '/automation', labelTh: 'โหมด Automation', labelEn: 'Automation', icon: <Zap className="h-4 w-4 text-emerald-500" /> },
       { to: '/create', labelTh: 'สร้างวิดีโอ', labelEn: 'Create Video', icon: <Clapperboard className="h-4 w-4" /> },
       { to: '/library', labelTh: 'คลังวิดีโอ', labelEn: 'Video Library', icon: <Film className="h-4 w-4" /> },
       { to: '/history', labelTh: 'ประวัติการสร้าง', labelEn: 'History', icon: <History className="h-4 w-4" /> },
@@ -172,6 +174,11 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                       {item.icon}
                       {!collapsed && <span className="truncate">{isTh ? item.labelTh : item.labelEn}</span>}
                     </span>
+                    {!collapsed && item.to === '/automation' && db?.settings.automation?.scheduleEnabled && (
+                      <span className="rounded-full bg-emerald-500 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                        AUTO
+                      </span>
+                    )}
                     {!collapsed && item.to === '/history' && runningGens > 0 && (
                       <span className="rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-slate-950">
                         {runningGens}
