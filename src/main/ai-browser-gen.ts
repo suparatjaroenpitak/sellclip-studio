@@ -159,8 +159,9 @@ async function waitForComposerReady(
 }
 
 /**
- * Attaches local reference images into Meta.ai or Google Flow composer using
- * CDP DOM.setFileInputFiles (primary) with DataTransfer paste fallback.
+ * Attaches local reference images into Meta.ai or Google Flow composer using:
+ * 1. CDP DOM.setFileInputFiles if an <input type="file"> exists in the DOM
+ * 2. Trusted native Electron clipboard.writeImage + webContents.paste() (works natively with Meta.ai Lexical editor!)
  */
 async function attachImagesToComposer(
   win: import('electron').BrowserWindow,
@@ -169,103 +170,136 @@ async function attachImagesToComposer(
   const validFiles = filePaths.filter((fp) => fp && fs.existsSync(fp));
   if (validFiles.length === 0 || win.isDestroyed()) return false;
 
-  // 1. Try native CDP DOM.setFileInputFiles on existing <input type="file">
-  let attachedViaCdp = false;
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const electron = require('electron') as typeof import('electron');
+
+  // Helper to focus composer box cleanly
+  const focusComposer = async () => {
+    await win.webContents
+      .executeJavaScript(
+        `(() => {
+          const box =
+            document.querySelector('[contenteditable="true"][role="textbox"]') ||
+            document.querySelector('div[contenteditable="true"]') ||
+            document.querySelector('textarea');
+          if (box) {
+            box.focus();
+            box.click();
+            return true;
+          }
+          return false;
+        })()`,
+        true,
+      )
+      .catch(() => false);
+  };
+
+  // Count images inside composer before attach so we can verify attachment succeeded
+  const countComposerImgs = async (): Promise<number> => {
+    try {
+      return Number(
+        await win.webContents.executeJavaScript(
+          `(() => {
+            const box =
+              document.querySelector('[contenteditable="true"][role="textbox"]') ||
+              document.querySelector('div[contenteditable="true"]') ||
+              document.querySelector('textarea');
+            const container = box?.closest('form') || box?.parentElement?.parentElement?.parentElement || document.body;
+            return container ? container.querySelectorAll('img').length : 0;
+          })()`,
+          true,
+        ),
+      );
+    } catch {
+      return 0;
+    }
+  };
+
+  const beforeImgs = await countComposerImgs();
+
+  // 1. Try native CDP DOM.setFileInputFiles if <input type="file"> is present
   try {
-    // First gently check if a file input exists; if not, click an attach/upload "+" button if present
     const hasInput = await win.webContents.executeJavaScript(
       `Boolean(document.querySelector('input[type="file"]'))`,
       true,
     );
-    if (!hasInput) {
-      await win.webContents.executeJavaScript(
-        `(() => {
-          const btns = Array.from(document.querySelectorAll('button[aria-label], button'));
-          const plus = btns.find((b) => {
-            const label = (b.getAttribute('aria-label') || b.innerText || '').trim();
-            return /^\\+$|attach|upload|add image|add photo|เพิ่มรูป|แนบไฟล์|อัปโหลด/i.test(label);
+    if (hasInput) {
+      const dbg = win.webContents.debugger;
+      const alreadyAttached = dbg.isAttached();
+      if (!alreadyAttached) dbg.attach('1.3');
+      try {
+        const { root } = (await dbg.sendCommand('DOM.getDocument', { depth: -1 })) as {
+          root: { nodeId: number };
+        };
+        const { nodeIds } = (await dbg.sendCommand('DOM.querySelectorAll', {
+          nodeId: root.nodeId,
+          selector: 'input[type="file"]',
+        })) as { nodeIds: number[] };
+
+        if (nodeIds && nodeIds.length > 0) {
+          await dbg.sendCommand('DOM.setFileInputFiles', {
+            nodeId: nodeIds[nodeIds.length - 1],
+            files: validFiles,
           });
-          if (plus) plus.click();
-        })()`,
-        true,
-      );
-      await sleep(700);
-    }
-
-    const dbg = win.webContents.debugger;
-    const alreadyAttached = dbg.isAttached();
-    if (!alreadyAttached) dbg.attach('1.3');
-    try {
-      const { root } = (await dbg.sendCommand('DOM.getDocument', { depth: -1 })) as {
-        root: { nodeId: number };
-      };
-      const { nodeIds } = (await dbg.sendCommand('DOM.querySelectorAll', {
-        nodeId: root.nodeId,
-        selector: 'input[type="file"]',
-      })) as { nodeIds: number[] };
-
-      if (nodeIds && nodeIds.length > 0) {
-        // Prefer input accepting images
-        await dbg.sendCommand('DOM.setFileInputFiles', {
-          nodeId: nodeIds[nodeIds.length - 1],
-          files: validFiles,
-        });
-        attachedViaCdp = true;
-      }
-    } finally {
-      if (!alreadyAttached && dbg.isAttached()) dbg.detach();
-    }
-  } catch {
-    // fall through to DataTransfer paste
-  }
-
-  if (attachedViaCdp) {
-    await sleep(1600);
-    return true;
-  }
-
-  // 2. Fallback: Paste real File objects directly into composer via ClipboardEvent / DragEvent
-  try {
-    const serialized = validFiles.map((fp) => {
-      const ext = path.extname(fp).toLowerCase().replace('.', '') || 'jpg';
-      const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
-      return {
-        name: path.basename(fp),
-        mime,
-        b64: fs.readFileSync(fp).toString('base64'),
-      };
-    });
-
-    await win.webContents.executeJavaScript(
-      `((filesData) => {
-        const box =
-          document.querySelector('[contenteditable="true"][role="textbox"]') ||
-          document.querySelector('div[contenteditable="true"]') ||
-          document.querySelector('textarea');
-        if (!box) return false;
-        box.focus();
-        const dt = new DataTransfer();
-        for (const f of filesData) {
-          const bin = atob(f.b64);
-          const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-          dt.items.add(new File([bytes], f.name, { type: f.mime }));
+          await sleep(1600);
+          if ((await countComposerImgs()) > beforeImgs) {
+            return true;
+          }
         }
-        const pasteEvt = new ClipboardEvent('paste', {
-          bubbles: true,
-          cancelable: true,
-          clipboardData: dt,
-        });
-        box.dispatchEvent(pasteEvt);
-        return true;
-      })(${JSON.stringify(serialized)})`,
-      true,
-    );
-    await sleep(1800);
-    return true;
+      } finally {
+        if (!alreadyAttached && dbg.isAttached()) dbg.detach();
+      }
+    }
   } catch {
-    return false;
+    // proceed to trusted clipboard paste
   }
+
+  // 2. Trusted native Electron clipboard paste (works seamlessly on Meta.ai Lexical & Google Flow!)
+  try {
+    win.focus();
+    await focusComposer();
+    await sleep(350);
+    for (const fp of validFiles) {
+      const img = electron.nativeImage.createFromPath(fp);
+      if (img.isEmpty()) continue;
+      electron.clipboard.writeImage(img);
+      await focusComposer();
+      await sleep(250);
+      win.webContents.paste();
+      await sleep(1400);
+    }
+    if ((await countComposerImgs()) > beforeImgs) {
+      return true;
+    }
+  } catch {
+    // fall through
+  }
+
+  return false;
+}
+
+async function trustedClickAt(
+  win: import('electron').BrowserWindow,
+  x: number,
+  y: number,
+): Promise<void> {
+  if (win.isDestroyed()) return;
+  const rx = Math.round(x);
+  const ry = Math.round(y);
+  win.webContents.sendInputEvent({ type: 'mouseMove', x: rx, y: ry });
+  await sleep(80);
+  win.webContents.sendInputEvent({ type: 'mouseDown', x: rx, y: ry, button: 'left', clickCount: 1 });
+  await sleep(60);
+  win.webContents.sendInputEvent({ type: 'mouseUp', x: rx, y: ry, button: 'left', clickCount: 1 });
+}
+
+async function trustedPressEnter(win: import('electron').BrowserWindow): Promise<void> {
+  if (win.isDestroyed()) return;
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
+  await sleep(40);
+  win.webContents.sendInputEvent({ type: 'char', keyCode: '\r' });
+  await sleep(40);
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
 }
 
 async function fillPromptAndSubmit(
@@ -273,72 +307,146 @@ async function fillPromptAndSubmit(
   promptText: string,
 ): Promise<boolean> {
   if (win.isDestroyed()) return false;
-  const filled = await win.webContents.executeJavaScript(
-    `((text) => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const electron = require('electron') as typeof import('electron');
+
+  // Focus composer and locate its bounding box
+  const boxCoords = (await win.webContents.executeJavaScript(
+    `(() => {
       const selectors = [
         '[contenteditable="true"][role="textbox"]',
         'div[contenteditable="true"]',
         'textarea',
       ];
-      let box = null;
       for (const sel of selectors) {
         const list = Array.from(document.querySelectorAll(sel));
         for (const el of list) {
           const r = el.getBoundingClientRect();
-          if (r.width >= 120 && r.height >= 20) {
-            box = el;
-            break;
+          if (r.width >= 120 && r.height >= 20 && r.top >= 0 && r.top < window.innerHeight) {
+            el.focus();
+            return { x: r.left + Math.min(80, r.width / 2), y: r.top + Math.min(24, r.height / 2), tag: el.tagName };
           }
         }
-        if (box) break;
       }
-      if (!box) return false;
-      box.focus();
-      if (box.tagName === 'TEXTAREA' || box.tagName === 'INPUT') {
+      return null;
+    })()`,
+    true,
+  )) as { x: number; y: number; tag: string } | null;
+
+  if (!boxCoords) return false;
+
+  // Click composer with trusted input & paste prompt text (works 100% natively in React/Lexical without wiping attached images!)
+  win.focus();
+  await trustedClickAt(win, boxCoords.x, boxCoords.y);
+  await sleep(250);
+
+  if (boxCoords.tag === 'TEXTAREA' || boxCoords.tag === 'INPUT') {
+    await win.webContents.executeJavaScript(
+      `((text) => {
+        const box = document.querySelector('textarea');
+        if (!box) return;
+        box.focus();
         const proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
         if (proto && proto.set) proto.set.call(box, text);
         else box.value = text;
         box.dispatchEvent(new Event('input', { bubbles: true }));
         box.dispatchEvent(new Event('change', { bubbles: true }));
-      } else {
-        document.execCommand('selectAll', false);
-        document.execCommand('insertText', false, text);
-        box.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
-      }
-      return true;
-    })(${JSON.stringify(promptText)})`,
-    true,
-  );
-  if (!filled) return false;
+      })(${JSON.stringify(promptText)})`,
+      true,
+    );
+  } else {
+    electron.clipboard.writeText(promptText);
+    win.webContents.paste();
+  }
 
   await sleep(900);
 
-  // Click Send / Submit / Generate button or press Enter
-  await win.webContents.executeJavaScript(
+  // Locate Send button — Meta.ai uses <div role="button"> (NOT <button>!) with a circular blue icon at bottom-right of composer
+  const sendCoords = (await win.webContents.executeJavaScript(
     `(() => {
-      const sendCandidates = Array.from(document.querySelectorAll('button')).filter((b) => {
-        if (b.disabled || b.id === 'sellclip-hud-action' || b.closest?.('#sellclip-ai-hud')) return false;
-        const r = b.getBoundingClientRect();
-        if (r.width < 16 || r.height < 16) return false;
-        const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).toLowerCase();
-        return /send|submit|generate|create|ส่ง|สร้าง|arrow|up/i.test(label);
-      });
-      if (sendCandidates.length > 0) {
-        sendCandidates[sendCandidates.length - 1].click();
-        return true;
-      }
       const box =
         document.querySelector('[contenteditable="true"][role="textbox"]') ||
         document.querySelector('div[contenteditable="true"]') ||
         document.querySelector('textarea');
-      if (box) {
-        box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
-        return true;
+      const boxRect = box ? box.getBoundingClientRect() : null;
+
+      const allControls = Array.from(document.querySelectorAll('button, [role="button"]')).filter((b) => {
+        if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+        if (b.id === 'sellclip-hud-action' || b.closest?.('#sellclip-ai-hud')) return false;
+        const r = b.getBoundingClientRect();
+        return r.width >= 20 && r.height >= 20 && r.width <= 140 && r.top >= 0 && r.bottom <= window.innerHeight;
+      });
+
+      // Priority 1: Explicit aria-label or text matching Send / ส่ง / Submit / Generate
+      const labeled = allControls.filter((b) => {
+        const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).toLowerCase();
+        return /send|submit|generate|create|ส่งข้อความ|ส่งคำถาม|^ส่ง$|สร้าง/i.test(lbl) && !/สร้างรูปภาพ|สร้างวิดีโอ|สร้างภาพ/.test(lbl);
+      });
+      if (labeled.length > 0) {
+        // Pick the one closest to the composer box
+        labeled.sort((a, b) => {
+          const ra = a.getBoundingClientRect();
+          const rb = b.getBoundingClientRect();
+          const da = boxRect ? Math.hypot(ra.right - boxRect.right, ra.bottom - boxRect.bottom) : 0;
+          const db = boxRect ? Math.hypot(rb.right - boxRect.right, rb.bottom - boxRect.bottom) : 0;
+          return da - db;
+        });
+        const r = labeled[0].getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2, matched: 'label' };
       }
-      return false;
+
+      // Priority 2: Rightmost circular button near bottom-right of the composer container (Meta.ai blue ↑ button)
+      if (boxRect) {
+        const nearComposer = allControls.filter((b) => {
+          const r = b.getBoundingClientRect();
+          return (
+            r.left >= boxRect.left + boxRect.width * 0.5 &&
+            r.right <= boxRect.right + 80 &&
+            r.top >= boxRect.top - 20 &&
+            r.bottom <= boxRect.bottom + 110
+          );
+        });
+        if (nearComposer.length > 0) {
+          nearComposer.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+          const r = nearComposer[0].getBoundingClientRect();
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2, matched: 'rightmost' };
+        }
+      }
+      return null;
     })()`,
     true,
+  )) as { x: number; y: number; matched: string } | null;
+
+  if (sendCoords) {
+    await trustedClickAt(win, sendCoords.x, sendCoords.y);
+    await sleep(1100);
+  }
+
+  // Verify whether prompt was submitted; if text is still sitting inside the composer, send trusted native Enter!
+  const stillHasText = Boolean(
+    await win.webContents
+      .executeJavaScript(
+        `(() => {
+          const box =
+            document.querySelector('[contenteditable="true"][role="textbox"]') ||
+            document.querySelector('div[contenteditable="true"]') ||
+            document.querySelector('textarea');
+          if (!box) return false;
+          const val = (box.tagName === 'TEXTAREA' ? box.value : box.innerText || '').trim();
+          return val.length > 15;
+        })()`,
+        true,
+      )
+      .catch(() => false),
   );
+
+  if (stillHasText) {
+    await trustedClickAt(win, boxCoords.x, boxCoords.y);
+    await sleep(200);
+    await trustedPressEnter(win);
+    await sleep(900);
+  }
+
   return true;
 }
 
@@ -513,6 +621,9 @@ export async function runAiBrowserGeneration(
       if (refFiles.length > 0) {
         await attachImagesToComposer(win, refFiles);
       }
+      // Snapshot attached thumbnail images too so we only pick Meta's newly GENERATED output image!
+      const afterAttach = await snapshotMediaUrls(win);
+      const ignoredImgs = Array.from(new Set([...baseline.imgs, ...afterAttach.imgs]));
 
       const ratioLabel =
         req.aspectRatio === '9:16'
@@ -562,7 +673,7 @@ export async function runAiBrowserGeneration(
               if (imgs.length === 0) return '';
               const last = imgs[imgs.length - 1];
               return last.currentSrc || last.src || '';
-            })(${JSON.stringify(baseline.imgs)})`,
+            })(${JSON.stringify(ignoredImgs)})`,
             true,
           )
           .catch(() => '')) as string;
@@ -632,26 +743,31 @@ export async function runAiBrowserGeneration(
 
     let triggeredInPlaceAnimate = false;
     if (sameAccountAndProvider && req.videoEngine === 'meta_ai') {
-      // Try clicking Meta.ai's "Animate" / "สร้างวิดีโอ" button right on the newly generated image
-      triggeredInPlaceAnimate = Boolean(
-        await vidWin.webContents
-          .executeJavaScript(
-            `(() => {
-              const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter((b) => {
-                if (b.id === 'sellclip-hud-action' || b.closest?.('#sellclip-ai-hud')) return false;
-                const txt = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase();
-                return /animate|สร้างวิดีโอ|ทำเป็นวิดีโอ|เคลื่อนไหว|video/i.test(txt);
-              });
-              if (btns.length > 0) {
-                btns[btns.length - 1].click();
-                return true;
-              }
-              return false;
-            })()`,
-            true,
-          )
-          .catch(() => false),
-      );
+      // Try clicking Meta.ai's "Animate" / "สร้างวิดีโอ" button right on the newly generated image using trusted click
+      const animCoords = (await vidWin.webContents
+        .executeJavaScript(
+          `(() => {
+            const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter((b) => {
+              if (b.id === 'sellclip-hud-action' || b.closest?.('#sellclip-ai-hud')) return false;
+              const r = b.getBoundingClientRect();
+              if (r.width < 16 || r.height < 16 || r.top < 0 || r.bottom > window.innerHeight) return false;
+              const txt = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase();
+              return /animate|สร้างวิดีโอ|ทำเป็นวิดีโอ|เคลื่อนไหว/i.test(txt);
+            });
+            if (btns.length > 0) {
+              const r = btns[btns.length - 1].getBoundingClientRect();
+              return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+            }
+            return null;
+          })()`,
+          true,
+        )
+        .catch(() => null)) as { x: number; y: number } | null;
+
+      if (animCoords) {
+        await trustedClickAt(vidWin, animCoords.x, animCoords.y);
+        triggeredInPlaceAnimate = true;
+      }
     }
 
     if (!triggeredInPlaceAnimate) {
