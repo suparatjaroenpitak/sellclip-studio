@@ -165,7 +165,7 @@ async function dumpUiNodes(adbPath: string, serial: string): Promise<UiNode[]> {
     const dumpOut = await runAdb(
       adbPath,
       serial,
-      ['shell', 'uiautomator', 'dump', '/sdcard/sellclip_ui.xml'],
+      ['shell', 'uiautomator', 'dump', '--compressed', '/sdcard/sellclip_ui.xml'],
       15_000,
     );
     if (!/dumped to/i.test(dumpOut)) return [];
@@ -173,6 +173,31 @@ async function dumpUiNodes(adbPath: string, serial: string): Promise<UiNode[]> {
     return parseUiDumpXml(xml);
   } catch {
     return [];
+  }
+}
+
+async function getCurrentActivity(adbPath: string, serial: string): Promise<string> {
+  try {
+    const out = await runAdb(adbPath, serial, ['shell', 'dumpsys', 'window'], 10_000);
+    const focusMatch = out.match(/mCurrentFocus=Window\{[^\n]*\s+([a-zA-Z0-9_.]+\/[a-zA-Z0-9_.]+)/);
+    if (focusMatch) return focusMatch[1];
+    const appMatch = out.match(/mFocusedApp=ActivityRecord\{[^\n]*\s+([a-zA-Z0-9_.]+\/[a-zA-Z0-9_.]+)/);
+    if (appMatch) return appMatch[1];
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+async function hideKeyboardSafely(adbPath: string, serial: string): Promise<void> {
+  try {
+    const imOut = await runAdb(adbPath, serial, ['shell', 'dumpsys', 'input_method'], 8_000);
+    if (/mInputShown=true/i.test(imOut)) {
+      await runAdb(adbPath, serial, ['shell', 'input', 'keyevent', 'KEYCODE_BACK']).catch(() => {});
+      await sleep(700);
+    }
+  } catch {
+    // ignore
   }
 }
 
@@ -349,7 +374,7 @@ export async function publishShopeeVideoViaAdb(
       await runAdb(adb, req.serial, ['shell', 'ime', 'set', 'com.android.adbkeyboard/.AdbIME']).catch(() => {});
     }
 
-    // 3. Bring Shopee TH to foreground
+    // 3. Bring Shopee TH to foreground & navigate cleanly to SSZMediaActivity (Gallery Picker)
     logStep('🛍️ เปิดแอป Shopee บนมือถือ...');
     await runAdb(adb, req.serial, [
       'shell',
@@ -360,36 +385,82 @@ export async function publishShopeeVideoViaAdb(
       'android.intent.category.LAUNCHER',
       '1',
     ]);
-    await sleep(3200);
+    await sleep(2800);
 
-    // 4. Smart Entry into Video Camera / Post Video screen (supports Creator Profile, Live & Video, or Home!)
     const findPostVideoBtn = (nodes: UiNode[]) =>
-      nodes.find(
-        (n) =>
-          /click to post video|โพสต์วิดีโอ|post\s*video|สร้างวิดีโอ|create\s*video/i.test(`${n.text} ${n.desc}`),
+      nodes.find((n) =>
+        /click to post video|โพสต์วิดีโอ|post\s*video|สร้างวิดีโอ|create\s*video/i.test(`${n.text} ${n.desc}`),
       );
 
-    let enteredCamera = false;
-    for (let attempt = 0; attempt < 4 && !enteredCamera; attempt++) {
+    let inGalleryPicker = false;
+    for (let attempt = 0; attempt < 6 && !inGalleryPicker; attempt++) {
+      const act = await getCurrentActivity(adb, req.serial);
+
+      // Already inside Shopee Video Gallery Picker!
+      if (/SSZMediaActivity/i.test(act)) {
+        inGalleryPicker = true;
+        break;
+      }
+
+      // Left over on Editor or previous Publish screen -> back out cleanly to Gallery Picker
+      if (/SSZMultipleEditActivity|PublishVideoActivity/i.test(act)) {
+        await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', 'KEYCODE_BACK']).catch(() => {});
+        await sleep(1400);
+        const dialogNodes = await dumpUiNodes(adb, req.serial);
+        const discardBtn = dialogNodes.find((n) =>
+          /^(ละทิ้ง|ออก|ยกเลิกการแก้ไข|ยืนยัน|discard|leave|exit|ok|ตกลง)$/i.test(n.text.trim()),
+        );
+        if (discardBtn) {
+          await safeTap(adb, req.serial, discardBtn.cx, discardBtn.cy);
+          await sleep(1400);
+        }
+        continue;
+      }
+
       const nodes = await dumpUiNodes(adb, req.serial);
 
-      // Already on Gallery / Camera screen?
-      if (nodes.some((n) => /คลังภาพ|gallery|อัปโหลด|upload/i.test(`${n.text} ${n.desc}`))) {
-        enteredCamera = true;
+      // Runtime permission dialog?
+      const allowBtn = nodes.find(
+        (n) =>
+          /permission_allow/i.test(n.resId) ||
+          /^(ขณะใช้แอป|อนุญาตขณะใช้แอป|อนุญาตทั้งหมด|อนุญาต|while using the app|allow all|allow)$/i.test(
+            n.text.trim(),
+          ),
+      );
+      if (allowBtn) {
+        logStep('🔓 กดอนุญาตสิทธิ์กล้อง/แกลเลอรีให้แอป Shopee...');
+        await safeTap(adb, req.serial, allowBtn.cx, allowBtn.cy);
+        await sleep(1500);
+        continue;
+      }
+
+      // Already inside SSZMediaActivity by resource IDs?
+      if (nodes.some((n) => /lyt_pick_title|tv_pick_title|tv_pick_top_next|tv_pick_next/i.test(n.resId))) {
+        inGalleryPicker = true;
         break;
       }
 
-      // Case A: Direct "โพสต์วิดีโอ" / "click to post video" floating button (e.g. Creator Profile bottom-right!)
+      // On Camera screen -> tap Gallery ("คลังภาพ")
+      const galleryBtn = nodes.find((n) =>
+        /คลังภาพ|แกลเลอรี|gallery|อัลบั้ม|อัปโหลด|upload/i.test(`${n.text} ${n.desc}`),
+      );
+      if (galleryBtn) {
+        logStep('🖼️ เปิดคลังภาพเพื่อเลือกคลิปจากอัลบั้ม SellClip...');
+        await safeTap(adb, req.serial, galleryBtn.cx, galleryBtn.cy);
+        await sleep(2200);
+        continue;
+      }
+
+      // Case A: Direct "โพสต์วิดีโอ" / "click to post video" button (e.g. Creator Profile bottom-right)
       const directPostBtn = findPostVideoBtn(nodes);
       if (directPostBtn) {
-        logStep(`🎬 พบปุ่ม "โพสต์วิดีโอ" — กำลังเปิดหน้าอัปโหลด...`);
+        logStep('🎬 พบปุ่ม "โพสต์วิดีโอ" — กำลังเปิดหน้าเลือกคลิป...');
         await safeTap(adb, req.serial, directPostBtn.cx, directPostBtn.cy);
-        await sleep(2600);
-        enteredCamera = true;
-        break;
+        await sleep(2500);
+        continue;
       }
 
-      // Case B: Bottom tab "Live & Video" / "วิดีโอ" on Shopee Home
+      // Case B: Bottom tab "Live & Video" on Shopee Home
       const liveVideoTab = nodes.find(
         (n) =>
           n.cy > screen.h * 0.85 &&
@@ -399,7 +470,6 @@ export async function publishShopeeVideoViaAdb(
         logStep('🎬 แตะแท็บ Live & Video...');
         await safeTap(adb, req.serial, liveVideoTab.cx, liveVideoTab.cy);
         await sleep(2800);
-        // Inside Live & Video feed, check for create/post button or top-right camera icon
         const feedNodes = await dumpUiNodes(adb, req.serial);
         const feedCreate =
           findPostVideoBtn(feedNodes) ||
@@ -410,246 +480,378 @@ export async function publishShopeeVideoViaAdb(
               (/camera|create|post|สร้าง|กล้อง|โพสต์|\+/i.test(`${n.text} ${n.desc} ${n.resId}`) || n.clickable),
           );
         if (feedCreate) {
-          logStep('🎥 เปิดกล้อง / สร้างวิดีโอ Shopee...');
+          logStep('🎥 เปิดหน้าสร้างวิดีโอ Shopee...');
           await safeTap(adb, req.serial, feedCreate.cx, feedCreate.cy);
-          await sleep(2600);
-          enteredCamera = true;
-          break;
-        }
-        // Fallback for animated Live & Video screen where uiautomator dump cannot settle: tap top-right camera icon
-        if (feedNodes.length === 0) {
+          await sleep(2500);
+        } else {
           logStep('🎥 แตะไอคอนสร้างวิดีโอมุมขวาบน (Live & Video)...');
           await safeTap(adb, req.serial, screen.w * 0.91, screen.h * 0.068);
-          await sleep(2600);
-          enteredCamera = true;
-          break;
+          await sleep(2500);
         }
+        // If that opened Camera instead of SSZMediaActivity directly, tap bottom-right Gallery thumbnail
+        const afterAct = await getCurrentActivity(adb, req.serial);
+        if (!/SSZMediaActivity/i.test(afterAct)) {
+          const camGallery = await tapMatchingNode(
+            adb,
+            req.serial,
+            (n) => /คลังภาพ|แกลเลอรี|gallery|อัลบั้ม|อัปโหลด|upload/i.test(`${n.text} ${n.desc}`),
+            2,
+            1800,
+          );
+          if (!camGallery) {
+            await safeTap(adb, req.serial, screen.w * 0.82, screen.h * 0.84);
+            await sleep(2000);
+          }
+        }
+        continue;
       }
 
-      // Case C: Handle modal/popups or nested screens
+      // Case C: Dismiss popup or press Back
       const closeBtn = nodes.find((n) => /^(ปิด|close|ข้าม|skip|ทีหลัง|later)$/i.test(n.text.trim()));
       if (closeBtn) {
         await safeTap(adb, req.serial, closeBtn.cx, closeBtn.cy);
         await sleep(1200);
-      } else if (attempt === 1) {
-        await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', 'KEYCODE_BACK']).catch(() => {});
-        await sleep(1500);
-      } else {
-        await sleep(1500);
-      }
-    }
-
-    if (!enteredCamera) {
-      throw new Error(
-        'หาปุ่ม "โพสต์วิดีโอ" หรือแท็บ "Live & Video" บนหน้าจอ Shopee ไม่พบ — ลองเปิดแอป Shopee ไปหน้าหลักหรือหน้าโปรไฟล์วิดีโอแล้วกด "โพสต์เลย" อีกครั้ง',
-      );
-    }
-
-    // 5. Handle any first-run Android camera/storage permission prompt, then open Gallery if on Camera screen
-    for (let permTry = 0; permTry < 2; permTry++) {
-      const pNodes = await dumpUiNodes(adb, req.serial);
-      const allowBtn = pNodes.find(
-        (n) =>
-          /permission_allow/i.test(n.resId) ||
-          /^(ขณะใช้แอป|อนุญาตขณะใช้แอป|อนุญาตทั้งหมด|อนุญาต|while using the app|allow all|allow)$/i.test(
-            n.text.trim(),
-          ),
-      );
-      if (!allowBtn) break;
-      logStep('🔓 กดอนุญาตสิทธิ์กล้อง/แกลเลอรีให้แอป Shopee...');
-      await safeTap(adb, req.serial, allowBtn.cx, allowBtn.cy);
-      await sleep(1400);
-    }
-
-    const postEntryNodes = await dumpUiNodes(adb, req.serial);
-    const alreadyInGallery =
-      postEntryNodes.some(
-        (n) => n.cy < screen.h * 0.25 && /^(วิดีโอ|ทั้งหมด|รูปภาพ|videos?|all|photos?)$/i.test(n.text.trim()),
-      ) ||
-      postEntryNodes.some(
-        (n) => /^\d{1,2}:\d{2}$/.test(n.text.trim()) && n.y1 > screen.h * 0.14 && n.y2 < screen.h * 0.75,
-      );
-
-    if (!alreadyInGallery) {
-      logStep('🖼️ เปิดคลังภาพเพื่อเลือกคลิปใหม่...');
-      const galleryBtn = await tapMatchingNode(
-        adb,
-        req.serial,
-        (n) => /คลังภาพ|แกลเลอรี|gallery|อัลบั้ม|อัปโหลด|upload/i.test(`${n.text} ${n.desc}`),
-        3,
-        2000,
-      );
-      if (!galleryBtn) {
-        // Fallback: bottom-right gallery thumbnail in Shopee camera screen (~x=82%, y=84%)
+      } else if (nodes.length === 0 && /Record|Camera/i.test(act)) {
         await safeTap(adb, req.serial, screen.w * 0.82, screen.h * 0.84);
         await sleep(2000);
-      }
-    } else {
-      logStep('🖼️ อยู่ในหน้าเลือกคลิปจากแกลเลอรีแล้ว...');
-    }
-
-    // 6. Select first (newest) video in Gallery
-    logStep('🎞️ เลือกคลิปวิดีโอล่าสุดจากแกลเลอรี...');
-    const galleryNodes = await dumpUiNodes(adb, req.serial);
-    // Prefer switching to "วิดีโอ / Videos" tab if present inside picker
-    const videosFilterTab = galleryNodes.find(
-      (n) => n.cy < screen.h * 0.25 && /^(วิดีโอ|videos?)$/i.test(n.text.trim()),
-    );
-    if (videosFilterTab) {
-      await safeTap(adb, req.serial, videosFilterTab.cx, videosFilterTab.cy);
-      await sleep(1400);
-    }
-
-    const mediaNodes = await dumpUiNodes(adb, req.serial);
-    // Find first video item (looks for duration label like "00:10" / "0:08" or top-left grid tile)
-    const durationNode = mediaNodes.find(
-      (n) => /^\d{1,2}:\d{2}$/.test(n.text.trim()) && n.y1 > screen.h * 0.14 && n.y2 < screen.h * 0.7,
-    );
-    const gridTile =
-      durationNode ||
-      mediaNodes.find(
-        (n) =>
-          n.clickable &&
-          n.x1 < screen.w * 0.35 &&
-          n.y1 > screen.h * 0.14 &&
-          n.y2 < screen.h * 0.55 &&
-          n.x2 - n.x1 > 140 &&
-          n.y2 - n.y1 > 140,
-      );
-
-    if (gridTile) {
-      await safeTap(adb, req.serial, gridTile.cx, gridTile.cy);
-    } else {
-      // Standard top-left cell of 3-column media grid
-      await safeTap(adb, req.serial, screen.w * 0.17, screen.h * 0.26);
-    }
-    await sleep(1600);
-
-    // Tap "ถัดไป / Next" up to twice (Gallery -> Video Editor -> Post Details screen)
-    for (let nextStep = 0; nextStep < 2; nextStep++) {
-      const nextBtn = await tapMatchingNode(
-        adb,
-        req.serial,
-        (n) => /^(ถัดไป|next|ดำเนินการต่อ|ต่อไป|ยืนยัน)(\s*\(\d+\))?$/i.test(n.text.trim()),
-        3,
-        2200,
-      );
-      if (nextBtn) {
-        logStep(`✓ กดถัดไป (${nextStep + 1}/2)`);
+      } else {
+        await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', 'KEYCODE_BACK']).catch(() => {});
+        await sleep(1500);
       }
     }
 
-    // 7. STRICTLY VERIFY WE REACHED THE SHOPEE VIDEO POST DETAILS SCREEN!
-    const postScreenNodes = await dumpUiNodes(adb, req.serial);
-    const onPostForm = postScreenNodes.some((n) =>
-      /เพิ่มคำอธิบาย|เขียนคำอธิบาย|เพิ่มสินค้า|เพิ่มป้ายกำกับ\s*ai|add\s*description|add\s*product|โพสต์ลง/i.test(
-        `${n.text} ${n.desc}`,
-      ),
+    if (!inGalleryPicker) {
+      const act = await getCurrentActivity(adb, req.serial);
+      if (!/SSZMediaActivity/i.test(act)) {
+        throw new Error(
+          `ยังไม่สามารถเปิดหน้าแกลเลอรี Shopee Video ได้ (หน้าปัจจุบัน: ${act || 'ไม่ทราบ'}) — กรุณาเปิดแอป Shopee หน้าหลักหรือหน้าโปรไฟล์วิดีโอแล้วกด "โพสต์เลย" อีกครั้ง`,
+        );
+      }
+    }
+
+    // 4. Inside SSZMediaActivity: switch album dropdown to "SellClip" so we ALWAYS pick the pushed clip!
+    logStep('📂 เลือกอัลบั้ม "SellClip" ในแกลเลอรี Shopee...');
+    let pickerNodes = await dumpUiNodes(adb, req.serial);
+    const titleNode = pickerNodes.find((n) => /tv_pick_title/i.test(n.resId));
+    const currentAlbum = titleNode?.text.trim() || '';
+
+    if (currentAlbum.toLowerCase() !== 'sellclip') {
+      const dropdownBtn =
+        pickerNodes.find((n) => /lyt_pick_title/i.test(n.resId)) ||
+        titleNode ||
+        ({ cx: Math.round(screen.w * 0.5), cy: Math.round(screen.h * 0.071) } as UiNode);
+      await safeTap(adb, req.serial, dropdownBtn.cx, dropdownBtn.cy);
+      await sleep(1300);
+
+      let pickedAlbum = false;
+      for (let scrollTry = 0; scrollTry < 5 && !pickedAlbum; scrollTry++) {
+        const albumNodes = await dumpUiNodes(adb, req.serial);
+        const sellClipRow = albumNodes.find(
+          (n) => n.text.trim().toLowerCase() === 'sellclip' && n.cy > screen.h * 0.10,
+        );
+        if (sellClipRow) {
+          await safeTap(adb, req.serial, sellClipRow.cx, sellClipRow.cy);
+          await sleep(1500);
+          pickedAlbum = true;
+          logStep('✓ เปิดอัลบั้ม SellClip แล้ว');
+          break;
+        }
+        // Scroll album dropdown down to reveal SellClip
+        await runAdb(adb, req.serial, [
+          'shell',
+          'input',
+          'swipe',
+          String(Math.round(screen.w * 0.5)),
+          String(Math.round(screen.h * 0.78)),
+          String(Math.round(screen.w * 0.5)),
+          String(Math.round(screen.h * 0.28)),
+          '350',
+        ]).catch(() => {});
+        await sleep(900);
+      }
+
+      if (!pickedAlbum) {
+        // Close dropdown if still open so we can proceed cleanly
+        await safeTap(adb, req.serial, dropdownBtn.cx, dropdownBtn.cy);
+        await sleep(800);
+      }
+    } else {
+      logStep('✓ อยู่ในอัลบั้ม SellClip แล้ว');
+    }
+
+    // 5. Clear any previously selected clips in the bottom tray (lyt_remove), then check the newest clip (ll_check)
+    for (let rm = 0; rm < 5; rm++) {
+      pickerNodes = await dumpUiNodes(adb, req.serial);
+      const rmBtn = pickerNodes.find((n) => /lyt_remove/i.test(n.resId));
+      if (!rmBtn) break;
+      await safeTap(adb, req.serial, rmBtn.cx, rmBtn.cy);
+      await sleep(600);
+    }
+
+    logStep('🎞️ เลือกคลิปวิดีโอล่าสุดจากอัลบั้ม SellClip...');
+    pickerNodes = await dumpUiNodes(adb, req.serial);
+    const checkNodes = pickerNodes
+      .filter((n) => /ll_check/i.test(n.resId) && n.y1 > screen.h * 0.09 && n.y2 < screen.h * 0.75)
+      .sort((a, b) => (Math.abs(a.y1 - b.y1) > 40 ? a.y1 - b.y1 : a.x1 - b.x1));
+
+    if (checkNodes[0]) {
+      await safeTap(adb, req.serial, checkNodes[0].cx, checkNodes[0].cy);
+    } else {
+      // Top-left checkbox in 4-column SellClip grid (verified: x=217/1080, y=300/2400)
+      await safeTap(adb, req.serial, screen.w * 0.201, screen.h * 0.125);
+    }
+    await sleep(1200);
+
+    // 6. Tap "ถัดไป (1)" (tv_pick_top_next) in SSZMediaActivity -> enters SSZMultipleEditActivity
+    const pickNextBtn = await tapMatchingNode(
+      adb,
+      req.serial,
+      (n) =>
+        /tv_pick_top_next|tv_pick_next/i.test(n.resId) ||
+        /^(ถัดไป|next)(\s*\(\d+\))?$/i.test(n.text.trim()),
+      3,
+      2800,
     );
-    if (!onPostForm) {
+    if (!pickNextBtn) {
+      await safeTap(adb, req.serial, screen.w * 0.868, screen.h * 0.819);
+      await sleep(2800);
+    } else {
+      logStep('✓ กดถัดไปเข้าหน้าตัดต่อวิดีโอ Shopee');
+    }
+
+    // 7. Inside SSZMultipleEditActivity (Video Editor) -> tap "ถัดไป" (com.shopee.th:id/tv_compress)
+    let onPublishScreen = false;
+    for (let editTry = 0; editTry < 5; editTry++) {
+      const act = await getCurrentActivity(adb, req.serial);
+      if (/PublishVideoActivity/i.test(act)) {
+        onPublishScreen = true;
+        break;
+      }
+      if (/SSZMultipleEditActivity|EditActivity/i.test(act)) {
+        const editNodes = await dumpUiNodes(adb, req.serial);
+        const compressNext =
+          editNodes.find((n) => /tv_compress/i.test(n.resId)) ||
+          editNodes.find(
+            (n) => n.cy > screen.h * 0.80 && /^(ถัดไป|next|เสร็จสิ้น|done)$/i.test(n.text.trim()),
+          );
+        if (compressNext) {
+          await safeTap(adb, req.serial, compressNext.cx, compressNext.cy);
+        } else {
+          // Verified orange "ถัดไป" button on SSZMultipleEditActivity (937/1080, 2142/2400)
+          await safeTap(adb, req.serial, screen.w * 0.868, screen.h * 0.893);
+        }
+        logStep('✓ กดถัดไปเข้าหน้าเพิ่มแคปชั่นและโพสต์');
+        await sleep(3200);
+        continue;
+      }
+      // Still on SSZMediaActivity? Retry tapping tv_pick_top_next
+      if (/SSZMediaActivity/i.test(act)) {
+        await tapMatchingNode(
+          adb,
+          req.serial,
+          (n) => /tv_pick_top_next|tv_pick_next/i.test(n.resId) || /^ถัดไป/i.test(n.text.trim()),
+          1,
+          2500,
+        );
+        continue;
+      }
+      await sleep(1500);
+    }
+
+    // Final check for PublishVideoActivity (fast dumpsys window — works even when uiautomator cannot get idle state!)
+    for (let w = 0; w < 4 && !onPublishScreen; w++) {
+      const act = await getCurrentActivity(adb, req.serial);
+      if (/PublishVideoActivity/i.test(act)) {
+        onPublishScreen = true;
+        break;
+      }
+      await sleep(1500);
+    }
+
+    if (!onPublishScreen) {
+      const act = await getCurrentActivity(adb, req.serial);
       throw new Error(
-        `ส่งวิดีโอ (${safeName}) เข้ามือถือแล้ว แต่ยังไม่ถึงหน้ากรอกรายละเอียดโพสต์ Shopee — ตรวจสอบจอมือถือ (เปิดปุ่ม "จอสด scrcpy" ในหน้าบัญชีของฉันเพื่อดูขั้นตอนได้)`,
+        `ส่งวิดีโอ (${safeName}) เข้าอัลบั้ม SellClip แล้ว แต่ยังไม่ถึงหน้าโพสต์ Shopee Video (หน้าปัจจุบัน: ${act || 'ไม่ทราบ'})`,
       );
     }
-    logStep('✓ เข้าหน้ากรอกรายละเอียดโพสต์ Shopee Video แล้ว');
+    logStep('✓ เข้าหน้าเพิ่มแคปชั่นและโพสต์ Shopee Video แล้ว');
+    await sleep(1200);
 
-    // 8. Fill Caption & Hashtags
-    const fullCaption = [req.caption, req.hashtags.join(' ')].filter(Boolean).join('\n').trim();
-    const captionBox = postScreenNodes.find((n) =>
-      /เพิ่มคำอธิบาย|เขียนคำอธิบาย|บอกเล่า|add\s*description|caption/i.test(`${n.text} ${n.desc} ${n.resId}`),
-    );
-    if (captionBox && fullCaption) {
-      logStep('✍️ กรอกแคปชันและแฮชแท็กภาษาไทย...');
-      await safeTap(adb, req.serial, captionBox.cx, captionBox.cy);
+    // 8. Fill Caption & Hashtags on PublishVideoActivity (Shopee max 150 chars; fallback coords verified on live screen)
+    const publishNodes = await dumpUiNodes(adb, req.serial);
+    const fullCaption = [req.caption, req.hashtags.join(' ')].filter(Boolean).join(' ').trim().slice(0, 150);
+    if (fullCaption) {
+      logStep('✍️ กรอกแคปชั่นและแฮชแท็กภาษาไทย...');
+      const captionBox = publishNodes.find((n) =>
+        /เพิ่มแคปชั่น|เพิ่มคำอธิบาย|เขียนคำอธิบาย|add\s*caption|add\s*description/i.test(
+          `${n.text} ${n.desc} ${n.resId}`,
+        ),
+      );
+      if (captionBox) {
+        await safeTap(adb, req.serial, captionBox.cx, captionBox.cy);
+      } else {
+        // Verified caption field on PublishVideoActivity (right of cover thumbnail: x=55%, y=16%)
+        await safeTap(adb, req.serial, screen.w * 0.55, screen.h * 0.16);
+      }
       await sleep(900);
       await inputUnicodeTextOnPhone(adb, req.serial, fullCaption, diag.adbKeyboardInstalled);
-      // Dismiss soft keyboard cleanly so bottom options are visible
-      await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', 'KEYCODE_BACK']).catch(() => {});
+      // Dismiss soft keyboard ONLY if actually shown so we never exit PublishVideoActivity
+      await hideKeyboardSafely(adb, req.serial);
+      await sleep(500);
+    }
+
+    // 9. Toggle AI-Generated Label BEFORE attaching product (fixed position before product card expands!)
+    if (req.aiLabel) {
+      logStep('🤖 เปิดป้ายกำกับ "ครีเอเตอร์เพิ่มป้ายกำกับ AI"...');
+      const aiLabelNode = publishNodes.find((n) =>
+        /ป้ายกำกับ\s*ai|สร้างโดย\s*ai|ai[\s-]*generated/i.test(`${n.text} ${n.desc}`),
+      );
+      if (aiLabelNode) {
+        // Tap the toggle switch on the right side of the AI label row
+        await safeTap(adb, req.serial, screen.w * 0.90, aiLabelNode.cy);
+      } else {
+        // Verified AI label toggle switch coordinate on PublishVideoActivity (x=90%, y=55.0%)
+        await safeTap(adb, req.serial, screen.w * 0.90, screen.h * 0.550);
+      }
       await sleep(700);
     }
 
-    // 9. Attach Product from Affiliate Link (STRICT match: "เพิ่มสินค้า" / "Add Product" — never generic "สินค้า"!)
+    // 10. Attach Affiliate Product via Link ("แตะเพื่อเพิ่มสินค้า" -> 🔗 icon -> "กรอกลิงก์สินค้า" -> "นำเข้า" -> "เลือกทั้งหมด" -> "เพิ่ม")
     if (req.affiliateLink) {
-      const addProdBtn = await tapMatchingNode(
-        adb,
-        req.serial,
-        (n) => /เพิ่มสินค้า|add\s*product/i.test(`${n.text} ${n.desc}`),
-        2,
-        2200,
+      logStep('🛒 เปิดหน้าเพิ่มสินค้า → แนบลิงก์ Affiliate...');
+      const addProdNode = publishNodes.find((n) =>
+        /แตะเพื่อเพิ่มสินค้า|เพิ่มสินค้า|add\s*product/i.test(`${n.text} ${n.desc}`),
       );
-      if (addProdBtn) {
-        logStep('🛒 เปิดหน้าเพิ่มสินค้า → แนบจากลิงก์ Affiliate...');
-        // Look for Link tab / Link icon inside Add Product screen
-        const linkTab = await tapMatchingNode(
-          adb,
-          req.serial,
-          (n) => /ลิงก์|วางลิงก์|นำเข้าลิงก์|link/i.test(`${n.text} ${n.desc}`),
-          2,
-          1400,
+      if (addProdNode) {
+        await safeTap(adb, req.serial, addProdNode.cx, addProdNode.cy);
+      } else {
+        // Verified "แตะเพื่อเพิ่มสินค้า" pill on PublishVideoActivity (x=76%, y=30.8%)
+        await safeTap(adb, req.serial, screen.w * 0.76, screen.h * 0.308);
+      }
+      await sleep(2600);
+
+      const addProdAct = await getCurrentActivity(adb, req.serial);
+      if (!/PublishVideoActivity/i.test(addProdAct)) {
+        // Tap top-right chain-link icon (🔗) on "เพิ่มสินค้า" ReactActivity (verified: x=92.8%, y=6.4%)
+        await safeTap(adb, req.serial, screen.w * 0.928, screen.h * 0.064);
+        await sleep(2000);
+
+        const linkPageNodes = await dumpUiNodes(adb, req.serial);
+        const onLinkPage = linkPageNodes.some((n) =>
+          /กรอกลิงก์สินค้า|รองรับเฉพาะลิงก์สินค้าใน\s*Shopee/i.test(`${n.text} ${n.desc}`),
         );
-        if (linkTab) {
-          const urlBox = await tapMatchingNode(
-            adb,
-            req.serial,
-            (n) => /วางลิงก์|ใส่ลิงก์|paste|url|http|link/i.test(`${n.text} ${n.desc} ${n.resId}`),
-            2,
-            900,
+        if (onLinkPage) {
+          const urlBox = linkPageNodes.find(
+            (n) =>
+              /รองรับเฉพาะลิงก์|ลิงก์สินค้า/i.test(n.text) && n.clickable && n.y2 - n.y1 > 100,
           );
           if (urlBox) {
-            await inputUnicodeTextOnPhone(adb, req.serial, req.affiliateLink, diag.adbKeyboardInstalled);
+            await safeTap(adb, req.serial, urlBox.cx, urlBox.cy);
           } else {
-            await inputUnicodeTextOnPhone(adb, req.serial, req.affiliateLink, diag.adbKeyboardInstalled);
+            await safeTap(adb, req.serial, screen.w * 0.50, screen.h * 0.22);
           }
-          await sleep(600);
-          await tapMatchingNode(
+          await sleep(700);
+
+          // Affiliate links are clean ASCII URLs -> input text works reliably even without IME
+          const safeUrl = req.affiliateLink.trim().replace(/\s+/g, '');
+          await runAdb(adb, req.serial, ['shell', 'input', 'text', safeUrl]).catch(async () => {
+            await inputUnicodeTextOnPhone(adb, req.serial, safeUrl, diag.adbKeyboardInstalled);
+          });
+          await sleep(900);
+          // Dismiss keyboard ONLY if shown so we never close "กรอกลิงก์สินค้า"
+          await hideKeyboardSafely(adb, req.serial);
+          await sleep(500);
+
+          // Tap "นำเข้า"
+          const importBtn = await tapMatchingNode(
             adb,
             req.serial,
-            (n) => /^(นำเข้า|เพิ่ม|ค้นหา|ยืนยัน|ตกลง|import|add|confirm|ok)$/i.test(n.text.trim()),
-            2,
-            1800,
+            (n) => /^(นำเข้า|import)$/i.test(n.text.trim()),
+            3,
+            3000,
           );
-          // Select & confirm the imported product back to Post form
-          await tapMatchingNode(
-            adb,
-            req.serial,
-            (n) => /^(เพิ่ม|เลือก|ยืนยัน|เสร็จสิ้น|add|done|confirm)$/i.test(n.text.trim()) && n.cy > screen.h * 0.7,
-            2,
-            1500,
+          if (importBtn) {
+            // Wait for product card to appear, then tap "เลือกทั้งหมด" and "เพิ่ม"
+            const importedNodes = await dumpUiNodes(adb, req.serial);
+            const hasProduct = !importedNodes.some((n) => /ไม่มีสินค้า/i.test(n.text));
+            if (hasProduct) {
+              const selectAll = importedNodes.find((n) => /^เลือกทั้งหมด$/i.test(n.text.trim()));
+              if (selectAll) {
+                await safeTap(adb, req.serial, selectAll.cx, selectAll.cy);
+                await sleep(800);
+              }
+              const confirmAdd = await tapMatchingNode(
+                adb,
+                req.serial,
+                (n) => n.cy > screen.h * 0.80 && /^(เพิ่ม|ยืนยัน|เสร็จสิ้น|add|confirm)(\s*\(\d+\))?$/i.test(n.text.trim()),
+                2,
+                2200,
+              );
+              if (confirmAdd) {
+                logStep('✓ แนบสินค้าจากลิงก์ Affiliate เรียบร้อยแล้ว');
+              }
+            } else {
+              logStep('⚠️ Shopee ไม่พบสินค้าจากลิงก์ Affiliate นี้ — กลับไปหน้าโพสต์ต่อ');
+            }
+          }
+        }
+
+        // Ensure we returned to PublishVideoActivity cleanly (tap extra confirm or Back if still in ReactActivity)
+        for (let b = 0; b < 3; b++) {
+          const nowAct = await getCurrentActivity(adb, req.serial);
+          if (/PublishVideoActivity/i.test(nowAct)) break;
+          const finishNodes = await dumpUiNodes(adb, req.serial);
+          const finishBtn = finishNodes.find(
+            (n) => n.cy > screen.h * 0.80 && /^(เพิ่ม|ยืนยัน|เสร็จสิ้น|done|confirm)(\s*\(\d+\))?$/i.test(n.text.trim()),
           );
-          logStep('✓ แนบสินค้าจากลิงก์ Affiliate แล้ว');
+          if (finishBtn && b === 0) {
+            await safeTap(adb, req.serial, finishBtn.cx, finishBtn.cy);
+            await sleep(1800);
+          } else {
+            await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', 'KEYCODE_BACK']).catch(() => {});
+            await sleep(1200);
+          }
         }
       }
     }
 
-    // 10. Toggle AI-Generated Label if requested
-    if (req.aiLabel) {
-      const aiRow = await tapMatchingNode(
-        adb,
-        req.serial,
-        (n) => /เพิ่มป้ายกำกับ\s*ai|ป้ายกำกับ\s*ai|สร้างโดย\s*ai|ai[\s-]*generated/i.test(`${n.text} ${n.desc}`),
-        2,
-        900,
-      );
-      if (aiRow) logStep('🤖 เปิดป้ายกำกับเนื้อหา AI แล้ว');
+    // 11. Tap Bottom Orange "โพสต์" Button on PublishVideoActivity (verified: x=57%, y=90.5%)
+    let submitted = false;
+    const finalAct = await getCurrentActivity(adb, req.serial);
+    if (!/PublishVideoActivity/i.test(finalAct)) {
+      throw new Error(`หลุดออกจากหน้าโพสต์ Shopee Video ก่อนกดโพสต์ (หน้าปัจจุบัน: ${finalAct || 'ไม่ทราบ'})`);
     }
 
-    // 11. Tap Bottom Post Button ONLY (y > 82% of screen height so it NEVER taps a top/profile tab!)
-    let submitted = false;
     if (req.autoSubmit !== false) {
-      const postBtn = await tapMatchingNode(
-        adb,
-        req.serial,
+      logStep('🚀 กำลังกดปุ่ม "โพสต์" ลง Shopee Video...');
+      const finalNodes = await dumpUiNodes(adb, req.serial);
+      const postBtn = finalNodes.find(
         (n) =>
           n.cy > screen.h * 0.82 &&
           /^(โพสต์|โพสต์เลย|เผยแพร่|post|publish)$/i.test(n.text.trim()),
-        2,
-        2500,
       );
       if (postBtn) {
-        submitted = true;
-        logStep('✅ กดปุ่ม "โพสต์" ลง Shopee Video เรียบร้อย!');
+        await safeTap(adb, req.serial, postBtn.cx, postBtn.cy);
       } else {
-        logStep('ℹ️ กรอกข้อมูลบนหน้าโพสต์ Shopee ครบแล้ว — กดปุ่ม "โพสต์" บนหน้าจอมือถือเพื่อยืนยันได้เลย');
+        // Verified wide orange "โพสต์" button on PublishVideoActivity (615/1080, 2172/2400)
+        await safeTap(adb, req.serial, screen.w * 0.57, screen.h * 0.905);
+      }
+      await sleep(3000);
+      const afterPostAct = await getCurrentActivity(adb, req.serial);
+      submitted = !/PublishVideoActivity/i.test(afterPostAct);
+      if (submitted) {
+        logStep('✅ โพสต์วิดีโอลง Shopee Video เรียบร้อยแล้ว!');
+      } else {
+        // Retry tap once in case soft UI transition absorbed first tap
+        await safeTap(adb, req.serial, screen.w * 0.57, screen.h * 0.905);
+        await sleep(2500);
+        const retryAct = await getCurrentActivity(adb, req.serial);
+        submitted = !/PublishVideoActivity/i.test(retryAct);
+        logStep(
+          submitted
+            ? '✅ โพสต์วิดีโอลง Shopee Video เรียบร้อยแล้ว!'
+            : 'ℹ️ กรอกข้อมูลบนหน้าโพสต์ Shopee ครบแล้ว — กดปุ่ม "โพสต์" สีส้มด้านล่างบนจอมือถือได้เลย',
+        );
       }
     } else {
       logStep('ℹ️ หยุดให้ตรวจสอบบนหน้าโพสต์ Shopee ตามที่ตั้งค่าไว้ — กด "โพสต์" บนจอมือถือได้เลย');

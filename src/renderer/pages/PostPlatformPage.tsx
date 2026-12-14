@@ -98,6 +98,19 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
     }
   }, [platform]);
 
+  const hasPublishing = useMemo(
+    () => Boolean(publishingId || publishingAll || (db?.posts ?? []).some((p) => p.platform === platform && p.status === 'publishing')),
+    [publishingId, publishingAll, db, platform],
+  );
+
+  useEffect(() => {
+    if (!hasPublishing) return;
+    const timer = window.setInterval(() => {
+      void refresh();
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [hasPublishing, refresh]);
+
   const platformAccounts = useMemo(
     () => (db?.accounts ?? []).filter((a) => a.platform === platform),
     [db, platform],
@@ -576,7 +589,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
             const acct = db.accounts.find((a) => a.id === post.accountId);
             const thumb = vid?.posterPath || prod?.images?.[prod.mainImageIndex] || prod?.images?.[0] || '';
             const fullCaption = [post.caption, post.hashtags.join(' ')].filter(Boolean).join('\n');
-            const isBusy = publishingId === post.id;
+            const isBusy = publishingId === post.id || publishingAll || post.status === 'publishing';
 
             return (
               <Card key={post.id} className="p-4">

@@ -71,6 +71,7 @@ export class StudioRpcRouter {
   public mcp: StudioMcpServer;
   private cancelledJobs = new Set<string>();
   private browserGenChain: Promise<void> = Promise.resolve();
+  private activeAdbSerials = new Set<string>();
 
   constructor(
     public store: StudioStore,
@@ -1636,6 +1637,13 @@ export class StudioRpcRouter {
             return this.store.getState().posts.find((x) => x.id === id);
           }
 
+          if (this.activeAdbSerials.has(targetSerial)) {
+            throw new Error(
+              `มือถือ ${targetSerial} กำลังดำเนินการโพสต์คลิปอื่นอยู่ กรุณารอให้เสร็จก่อนแล้วค่อยกดโพสต์ใหม่`,
+            );
+          }
+
+          this.activeAdbSerials.add(targetSerial);
           this.store.update((d) => {
             const target = d.posts.find((x) => x.id === id);
             if (target) {
@@ -1691,6 +1699,8 @@ export class StudioRpcRouter {
               }
             });
             this.store.logHistory('post', 'Shopee ADB post failed', msg, 'error');
+          } finally {
+            this.activeAdbSerials.delete(targetSerial);
           }
           return this.store.getState().posts.find((x) => x.id === id);
         }
