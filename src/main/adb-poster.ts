@@ -293,6 +293,7 @@ async function inspectPublishScreenPixels(
 ): Promise<{
   hasDarkCaptionOverlay: boolean;
   hasCaptionDoneBtn: boolean;
+  hasBottomOrangePostBtn: boolean;
   whatsappGreen: { cx: number; cy: number; count: number } | null;
 } | null> {
   try {
@@ -335,14 +336,15 @@ async function inspectPublishScreenPixels(
     const raw = zlib.inflateSync(Buffer.concat(idatParts));
     const stride = w * bpp;
     const yMin = Math.floor(h * 0.58);
-    const yMax = Math.min(h - 1, Math.floor(h * 0.85));
+    const waYMax = Math.min(h - 1, Math.floor(h * 0.85));
+    const yMax = Math.min(h - 1, Math.floor(h * 0.935));
     const xMin = Math.floor(w * 0.55);
     const xMax = Math.min(w - 1, Math.floor(w * 0.78));
 
     // Clean margin sample positions to detect dark caption scrim (blank white areas on lower form)
     const scrimXs = [Math.floor(w * 0.03), Math.floor(w * 0.08), Math.floor(w * 0.5), Math.floor(w * 0.94)];
     const scrimYMin = Math.floor(h * 0.79);
-    const scrimYMax = Math.min(yMax, Math.floor(h * 0.845));
+    const scrimYMax = Math.min(waYMax, Math.floor(h * 0.845));
     const lumSamples: number[] = [];
 
     // Top-right "ตกลง" orange text region on PublishVideoActivity (only shown when caption EditText has cursor focus!)
@@ -351,6 +353,14 @@ async function inspectPublishScreenPixels(
     const doneXMin = Math.floor(w * 0.84);
     const doneXMax = Math.min(w - 1, Math.floor(w * 0.97));
     let doneOrangeCount = 0;
+
+    // Bottom bright Shopee-orange "โพสต์" button region (x=34%..82%, y=88.0%..92.8%)
+    // Completely disappears whenever a white #hashtag autocomplete sheet, dark scrim, or keyboard covers the form!
+    const postYMin = Math.floor(h * 0.880);
+    const postYMax = Math.min(yMax, Math.floor(h * 0.928));
+    const postXMin = Math.floor(w * 0.34);
+    const postXMax = Math.min(w - 1, Math.floor(w * 0.82));
+    let postBtnOrangeCount = 0;
 
     let prevRow = new Uint8Array(stride);
     let curRow = new Uint8Array(stride);
@@ -396,7 +406,7 @@ async function inspectPublishScreenPixels(
         }
       }
 
-      if (y >= yMin && (y & 1) === 0) {
+      if (y >= yMin && y <= waYMax && (y & 1) === 0) {
         for (let x = xMin; x <= xMax; x += 2) {
           const off = x * bpp;
           const r = curRow[off];
@@ -418,6 +428,18 @@ async function inspectPublishScreenPixels(
         }
       }
 
+      if (y >= postYMin && y <= postYMax && (y & 3) === 0) {
+        for (let x = postXMin; x <= postXMax; x += 4) {
+          const off = x * bpp;
+          const r = curRow[off];
+          const g = curRow[off + 1];
+          const b = curRow[off + 2];
+          if (r > 205 && g < 125 && b < 75 && r - b > 125) {
+            postBtnOrangeCount++;
+          }
+        }
+      }
+
       const tmp = prevRow;
       prevRow = curRow;
       curRow = tmp;
@@ -434,6 +456,7 @@ async function inspectPublishScreenPixels(
     return {
       hasDarkCaptionOverlay,
       hasCaptionDoneBtn: doneOrangeCount >= 28,
+      hasBottomOrangePostBtn: postBtnOrangeCount >= 180,
       whatsappGreen: count >= 150 ? { cx: Math.round(sumX / count), cy: Math.round(sumY / count), count } : null,
     };
   } catch {
@@ -442,8 +465,9 @@ async function inspectPublishScreenPixels(
 }
 
 /**
- * Ensures Shopee's caption editor cursor/keyboard/dark-scrim overlay ("ตกลง" mode) is completely dismissed
- * so taps on AI Label, Add Product, WhatsApp toggle, and Post NEVER get absorbed by the overlay!
+ * Ensures Shopee's caption editor cursor/keyboard/dark-scrim overlay ("ตกลง" mode)
+ * AND full-screen white "# แฮชแท็ก" autocomplete dropdown sheet are completely dismissed
+ * (verified by the bottom orange "โพสต์" button being unobstructed!) before tapping form controls.
  */
 async function ensureCaptionOverlayDismissed(
   adbPath: string,
@@ -451,14 +475,50 @@ async function ensureCaptionOverlayDismissed(
   screen: { w: number; h: number },
 ): Promise<void> {
   await hideKeyboardSafely(adbPath, serial);
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 4; attempt++) {
     const px = await inspectPublishScreenPixels(adbPath, serial);
-    if (!px || (!px.hasDarkCaptionOverlay && !px.hasCaptionDoneBtn)) break;
-    // Tap "ตกลง" at top-right (x=91%, y=6.5%) to commit caption, blur EditText cursor, & clear dark overlay
-    await safeTap(adbPath, serial, screen.w * 0.91, screen.h * 0.065);
-    await sleep(750);
-    await hideKeyboardSafely(adbPath, serial);
-    await sleep(450);
+    if (!px || (!px.hasDarkCaptionOverlay && !px.hasCaptionDoneBtn && px.hasBottomOrangePostBtn)) {
+      break;
+    }
+
+    if (px.hasCaptionDoneBtn || px.hasDarkCaptionOverlay) {
+      // Standard "ตกลง" dark-scrim mode -> tap "ตกลง" at top-right (x=91%, y=6.5%)
+      await safeTap(adbPath, serial, screen.w * 0.91, screen.h * 0.065);
+      await sleep(750);
+      await hideKeyboardSafely(adbPath, serial);
+      await sleep(450);
+    } else if (!px.hasBottomOrangePostBtn) {
+      // White full-screen "# แฮชแท็ก" autocomplete dropdown is covering the lower Publish form!
+      if (attempt === 0) {
+        // Sending SPACE moves cursor off the trailing #hashtag token, closing the autocomplete sheet immediately
+        await runAdb(adbPath, serial, ['shell', 'input', 'keyevent', '62']).catch(() => {});
+        await sleep(550);
+        await safeTap(adbPath, serial, screen.w * 0.91, screen.h * 0.065);
+        await sleep(650);
+        await hideKeyboardSafely(adbPath, serial);
+        await sleep(450);
+      } else if (attempt === 1) {
+        // Tap the #1 hashtag suggestion row (x=26%, y=30.8%) which completes "#tag " with a space & closes the dropdown!
+        await safeTap(adbPath, serial, screen.w * 0.26, screen.h * 0.308);
+        await sleep(650);
+        await runAdb(adbPath, serial, ['shell', 'input', 'keyevent', '62']).catch(() => {});
+        await sleep(400);
+        await safeTap(adbPath, serial, screen.w * 0.91, screen.h * 0.065);
+        await sleep(650);
+        await hideKeyboardSafely(adbPath, serial);
+        await sleep(450);
+      } else {
+        // Fallback: tap blank lower sheet + SPACE + hide keyboard + "ตกลง"
+        await runAdb(adbPath, serial, ['shell', 'input', 'keyevent', '62']).catch(() => {});
+        await sleep(400);
+        await safeTap(adbPath, serial, screen.w * 0.50, screen.h * 0.72);
+        await sleep(500);
+        await safeTap(adbPath, serial, screen.w * 0.91, screen.h * 0.065);
+        await sleep(650);
+        await hideKeyboardSafely(adbPath, serial);
+        await sleep(450);
+      }
+    }
   }
 }
 
@@ -941,16 +1001,21 @@ export async function publishShopeeVideoViaAdb(
     logStep('✓ เข้าหน้าเพิ่มแคปชั่นและโพสต์ Shopee Video แล้ว');
     await sleep(1200);
 
-    // 8. Fill Caption & Hashtags on PublishVideoActivity (smart 150-char fit so hashtags are NEVER truncated!)
-    const fullCaption = formatShopeeCaptionWithHashtags(req.caption, req.hashtags, 150);
+    // 8. Fill Caption & Hashtags on PublishVideoActivity (fit <=148 chars + trailing space so Shopee's white
+    //    "# แฮชแท็ก" autocomplete dropdown NEVER stays open covering "ตกลง", "เพิ่มสินค้า", & "โพสต์"!)
+    const baseCaption = formatShopeeCaptionWithHashtags(req.caption, req.hashtags, 148);
+    const fullCaption = baseCaption ? `${baseCaption} ` : '';
     if (fullCaption) {
-      logStep(`✍️ กรอกแคปชั่น + แฮชแท็ก (${fullCaption.length}/150 ตัวอักษร)...`);
+      logStep(`✍️ กรอกแคปชั่น + แฮชแท็ก (${baseCaption.length}/150 ตัวอักษร)...`);
       // Verified caption field on PublishVideoActivity (right of cover thumbnail: x=55%, y=16%)
       await safeTap(adb, req.serial, screen.w * 0.55, screen.h * 0.16);
       await sleep(800);
       await inputUnicodeTextOnPhone(adb, req.serial, fullCaption, diag.adbKeyboardInstalled);
-      await sleep(400);
-      // Tap "ตกลง" at top-right (x=91%, y=6.5%) & verify dark caption scrim is 100% gone!
+      await sleep(350);
+      // Explicitly press SPACE (KEYCODE_SPACE=62) to close any active #hashtag autocomplete list before tapping "ตกลง"!
+      await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', '62']).catch(() => {});
+      await sleep(450);
+      // Tap "ตกลง" at top-right (x=91%, y=6.5%) & verify BOTH dark scrim AND white #hashtag sheet are 100% gone!
       await safeTap(adb, req.serial, screen.w * 0.91, screen.h * 0.065);
       await sleep(700);
       await ensureCaptionOverlayDismissed(adb, req.serial, screen);

@@ -7,6 +7,7 @@ import type { PlatformId, ProductSourcePlatform } from '@shared/types';
 import { parseImportedCatalogText } from '@shared/product-pull';
 import type { StudioStore } from './store';
 import { inspectSystemTools } from './media';
+import { ensureSilentMediaDownloadInterceptor } from './ai-browser-gen';
 
 const execFileAsync = promisify(execFile);
 
@@ -1017,6 +1018,10 @@ export function createElectronSessionLauncher(
         }
 
         const partition = `persist:sellclip-acct-${accountId}`;
+        if ((platform === 'meta_ai' || platform === 'google_flow') && options?.store) {
+          const sess = electron.session.fromPartition(partition);
+          ensureSilentMediaDownloadInterceptor(options.store, sess, platform, accountId);
+        }
         const win = new electron.BrowserWindow({
           width: 1180,
           height: 820,

@@ -2,9 +2,9 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { ImageGenerationEngine, PlatformId } from '@shared/types';
-import type { StudioStore } from './store';
-import { inspectSystemTools } from './media';
+import type { ImageGenerationEngine, PlatformId, VideoItem } from '@shared/types';
+import { newId, type StudioStore } from './store';
+import { extractPosterFrame, inspectSystemTools, probeVideo } from './media';
 import { PLATFORM_LOGIN_URLS } from './sessions';
 
 const execFileAsync = promisify(execFile);
@@ -1231,30 +1231,149 @@ async function ensureInsideActiveMetaChat(
   return false;
 }
 
+interface ActiveDownloadTarget {
+  destPath: string;
+  minBytes: number;
+  onStarted?: () => void;
+  onDone: (ok: boolean, savedPath: string) => void;
+}
+
+const hookedSilentDownloadSessions = new WeakSet<import('electron').Session>();
+const activeDownloadTargets = new WeakMap<import('electron').Session, ActiveDownloadTarget>();
+
+/**
+ * Installs a PERMANENT silent `will-download` interceptor on an Electron AI Studio session
+ * (`meta_ai` / `google_flow`) so Windows "Save As" dialogs NEVER pop up — whether triggered by
+ * Automation (`downloadURL` / Download button), delayed duplicate clicks, or manual user clicks!
+ * Unsolicited video downloads are automatically saved & imported straight into `คลังวิดีโอ`.
+ */
+export function ensureSilentMediaDownloadInterceptor(
+  store: StudioStore,
+  sess: import('electron').Session,
+  provider: 'meta_ai' | 'google_flow' = 'meta_ai',
+  accountId: string | null = null,
+): void {
+  if (hookedSilentDownloadSessions.has(sess)) return;
+  hookedSilentDownloadSessions.add(sess);
+
+  sess.on('will-download', (_evt, item) => {
+    const dlUrl = item.getURL() || '';
+    const origName = item.getFilename() || '';
+    const mime = (item.getMimeType() || '').toLowerCase();
+
+    // Never interfere with Shopee/TikTok CSV catalog pulls handled by sessions.ts
+    if (/\.csv(\?|$)/i.test(dlUrl) || /\.csv$/i.test(origName)) return;
+
+    const active = activeDownloadTargets.get(sess);
+    if (active) {
+      // Consume active target immediately so a duplicate/second download won't overwrite destPath
+      activeDownloadTargets.delete(sess);
+      item.setSavePath(active.destPath);
+      active.onStarted?.();
+      item.once('done', (_e, state) => {
+        const ok =
+          state === 'completed' &&
+          fs.existsSync(active.destPath) &&
+          fs.statSync(active.destPath).size >= active.minBytes;
+        active.onDone(ok, active.destPath);
+      });
+      return;
+    }
+
+    // No active Automation job waiting -> STILL save silently (ZERO Save As dialog!)
+    const isVideo =
+      mime.startsWith('video/') ||
+      /\.(mp4|webm|mov|mkv)(\?|$)/i.test(origName) ||
+      /\.(mp4|webm)(\?|$)/i.test(dlUrl);
+    const isImage =
+      !isVideo &&
+      (mime.startsWith('image/') || /\.(png|jpe?g|webp)(\?|$)/i.test(origName));
+
+    if (isVideo) {
+      const extMatch = /\.(mp4|webm|mov|mkv)$/i.exec(origName);
+      const ext = extMatch ? extMatch[0].toLowerCase() : mime.includes('webm') ? '.webm' : '.mp4';
+      const autoPath = path.join(store.getMediaDir('videos'), `aigen_auto_${Date.now()}${ext}`);
+      item.setSavePath(autoPath);
+      item.once('done', (_e, state) => {
+        if (state === 'completed' && fs.existsSync(autoPath) && fs.statSync(autoPath).size >= 15_000) {
+          void (async () => {
+            try {
+              const id = newId('vid');
+              const info = await probeVideo(store, autoPath);
+              const posterPath = await extractPosterFrame(store, autoPath, id);
+              const titleBase = origName ? path.basename(origName, path.extname(origName)) : `AI Clip ${new Date().toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })}`;
+              const videoItem: VideoItem = {
+                id,
+                title: titleBase.slice(0, 80),
+                productId: null,
+                generationId: null,
+                accountId,
+                provider,
+                filePath: autoPath,
+                originalFilePath: autoPath,
+                posterPath,
+                durationSec: info.durationSec,
+                width: info.width,
+                height: info.height,
+                fileSizeBytes: info.fileSizeBytes,
+                status: 'ready',
+                watermarkAppliedId: null,
+                editSpec: null,
+                createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+              };
+              store.update((d) => {
+                d.videos.unshift(videoItem);
+              });
+              store.logHistory('generation', 'Auto-saved AI video to Library', videoItem.title, 'ok');
+            } catch {
+              // file is already safely saved in media/videos
+            }
+          })();
+        }
+      });
+      return;
+    }
+
+    if (isImage) {
+      const extMatch = /\.(png|jpe?g|webp)$/i.exec(origName);
+      const ext = extMatch ? extMatch[0].toLowerCase() : '.jpg';
+      item.setSavePath(path.join(store.getMediaDir('images'), `aigen_img_${Date.now()}${ext}`));
+      return;
+    }
+
+    // Any other file triggered inside AI Studio window -> silent temp save (never pop up Save As!)
+    const safeBase = (origName || `dl_${Date.now()}.bin`).replace(/[^a-zA-Z0-9._-]/g, '_');
+    item.setSavePath(path.join(store.getMediaDir('temp'), `${Date.now()}_${safeBase}`));
+  });
+}
+
 async function downloadViaChromiumNative(
+  store: StudioStore,
   win: import('electron').BrowserWindow,
   sess: import('electron').Session,
   url: string,
   destPath: string,
 ): Promise<boolean> {
   if (!url || !/^https?:\/\//i.test(url) || win.isDestroyed()) return false;
+  ensureSilentMediaDownloadInterceptor(store, sess);
   return new Promise<boolean>((resolve) => {
     let settled = false;
     const finish = (ok: boolean) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      sess.removeListener('will-download', onDl);
+      if (activeDownloadTargets.get(sess)?.destPath === destPath) {
+        activeDownloadTargets.delete(sess);
+      }
       resolve(ok);
     };
-    const onDl = (_evt: Electron.Event, item: Electron.DownloadItem) => {
-      item.setSavePath(destPath);
-      item.once('done', (_e, state) => {
-        finish(state === 'completed' && fs.existsSync(destPath) && fs.statSync(destPath).size > 2000);
-      });
-    };
-    sess.on('will-download', onDl);
-    const timer = setTimeout(() => finish(false), 25_000);
+    activeDownloadTargets.set(sess, {
+      destPath,
+      minBytes: 2000,
+      onDone: (ok) => finish(ok),
+    });
+    const timer = setTimeout(() => finish(false), 30_000);
     try {
       win.webContents.downloadURL(url);
     } catch {
@@ -1362,34 +1481,36 @@ async function downloadBrowserAsset(
  * and intercepts Electron's will-download silently straight to outPath (ZERO Save As dialog!).
  */
 async function tryOfficialDownloadButton(
+  store: StudioStore,
   win: import('electron').BrowserWindow,
   sess: import('electron').Session,
   outPath: string,
 ): Promise<boolean> {
   if (win.isDestroyed()) return false;
+  ensureSilentMediaDownloadInterceptor(store, sess);
   return new Promise<boolean>((resolve) => {
     let settled = false;
+    let downloadStarted = false;
     const finish = (ok: boolean) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      sess.removeListener('will-download', onDownload);
+      if (activeDownloadTargets.get(sess)?.destPath === outPath) {
+        activeDownloadTargets.delete(sess);
+      }
       resolve(ok);
     };
 
-    const onDownload = (_evt: Electron.Event, item: Electron.DownloadItem) => {
-      item.setSavePath(outPath);
-      item.once('done', (_e, state) => {
-        if (state === 'completed' && fs.existsSync(outPath) && fs.statSync(outPath).size > 10_000) {
-          finish(true);
-        } else {
-          finish(false);
-        }
-      });
-    };
+    activeDownloadTargets.set(sess, {
+      destPath: outPath,
+      minBytes: 10_000,
+      onStarted: () => {
+        downloadStarted = true;
+      },
+      onDone: (ok) => finish(ok),
+    });
 
-    sess.on('will-download', onDownload);
-    const timer = setTimeout(() => finish(false), 24_000);
+    const timer = setTimeout(() => finish(false), 38_000);
 
     const findDownloadControl = async (nearRect?: { left: number; right: number; top: number; bottom: number } | null) =>
       (await win.webContents
@@ -1480,8 +1601,8 @@ async function tryOfficialDownloadButton(
         let dlCoords = await findDownloadControl(vidRect);
         if (dlCoords) {
           await trustedClickAt(win, dlCoords.x, dlCoords.y);
-          await sleep(3500);
-          if (settled) return;
+          for (let w = 0; w < 10 && !settled && !downloadStarted; w++) await sleep(500);
+          if (settled || downloadStarted) return;
         }
 
         // Pass 2: Meta.ai "..." (More / เพิ่มเติม) menu on the video card -> "ดาวน์โหลด / Download"
@@ -1492,8 +1613,8 @@ async function tryOfficialDownloadButton(
           dlCoords = await findDownloadControl(null);
           if (dlCoords) {
             await trustedClickAt(win, dlCoords.x, dlCoords.y);
-            await sleep(3500);
-            if (settled) return;
+            for (let w = 0; w < 10 && !settled && !downloadStarted; w++) await sleep(500);
+            if (settled || downloadStarted) return;
           }
         }
 
@@ -1504,8 +1625,8 @@ async function tryOfficialDownloadButton(
           dlCoords = await findDownloadControl(null);
           if (dlCoords) {
             await trustedClickAt(win, dlCoords.x, dlCoords.y);
-            await sleep(4000);
-            if (settled) return;
+            for (let w = 0; w < 10 && !settled && !downloadStarted; w++) await sleep(500);
+            if (settled || downloadStarted) return;
           }
           const lightboxMore = await findMoreMenuControl(null);
           if (lightboxMore) {
@@ -1514,13 +1635,13 @@ async function tryOfficialDownloadButton(
             dlCoords = await findDownloadControl(null);
             if (dlCoords) {
               await trustedClickAt(win, dlCoords.x, dlCoords.y);
-              await sleep(4000);
-              if (settled) return;
+              for (let w = 0; w < 10 && !settled && !downloadStarted; w++) await sleep(500);
+              if (settled || downloadStarted) return;
             }
           }
         }
 
-        if (!settled) finish(false);
+        if (!settled && !downloadStarted) finish(false);
       } catch {
         finish(false);
       }
@@ -1725,12 +1846,14 @@ export async function runAiBrowserGeneration(
 
     winState.win = win;
     winState.partition = partition;
+    const sess = electron.session.fromPartition(partition);
+    ensureSilentMediaDownloadInterceptor(store, sess, provider, acctId);
     await loadUrlWithRetry(win, targetUrl, hostRe);
     if (!win.isDestroyed()) {
       win.show();
       win.focus();
     }
-    return { win, sess: electron.session.fromPartition(partition) };
+    return { win, sess };
   };
 
   try {
@@ -1890,7 +2013,7 @@ export async function runAiBrowserGeneration(
           generatedImagePath = store.saveBufferToMedia(dl.buf, 'images', ext, 'aigen');
         } else if (/^https?:\/\//i.test(foundImgUrl)) {
           const nativeImgDest = path.join(store.getMediaDir('images'), `aigen_${Date.now()}.jpg`);
-          if (await downloadViaChromiumNative(win, sess, foundImgUrl, nativeImgDest)) {
+          if (await downloadViaChromiumNative(store, win, sess, foundImgUrl, nativeImgDest)) {
             generatedImagePath = nativeImgDest;
           }
         }
@@ -2324,7 +2447,7 @@ export async function runAiBrowserGeneration(
         break;
       }
       if (/^https?:\/\//i.test(u)) {
-        const okNative = await downloadViaChromiumNative(vidWin, vidSess, u, outPath);
+        const okNative = await downloadViaChromiumNative(store, vidWin, vidSess, u, outPath);
         if (okNative && fs.existsSync(outPath) && fs.statSync(outPath).size >= 15_000) {
           savedFinalPath = outPath;
           break;
@@ -2335,7 +2458,7 @@ export async function runAiBrowserGeneration(
     // Layer 3: Silent will-download via Meta.ai / Google Flow official Download or "..." More -> ดาวน์โหลด menu
     if (!savedFinalPath) {
       req.onProgress(4, 94, 'กำลังกดเมนูดาวน์โหลด (••• → ดาวน์โหลด) จากหน้าต่างเบราว์เซอร์...', generatedImagePath || undefined);
-      const okOfficial = await tryOfficialDownloadButton(vidWin, vidSess, outPath);
+      const okOfficial = await tryOfficialDownloadButton(store, vidWin, vidSess, outPath);
       if (okOfficial && fs.existsSync(outPath) && fs.statSync(outPath).size >= 15_000) {
         savedFinalPath = outPath;
       }
