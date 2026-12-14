@@ -25,7 +25,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import type { PostItem, PostPlatform, PostQueueState } from '@shared/types';
+import type { LinkRefreshState, PostItem, PostPlatform, PostQueueState } from '@shared/types';
 import { isElectronEnv, resolveMediaUrl, rpc, subscribeEvents } from '@renderer/lib/api';
 import { useStudio } from '@renderer/lib/store';
 import {
@@ -83,13 +83,15 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
   const [pinBasket, setPinBasket] = useState(true);
   const [autoSound, setAutoSound] = useState(true);
   const [aiLabel, setAiLabel] = useState(true);
+  const [disableWhatsappShare, setDisableWhatsappShare] = useState(true);
   const [autoSubmitAdb, setAutoSubmitAdb] = useState(true);
   const [delayBetweenSec, setDelayBetweenSec] = useState(30);
   const [linkPlacement, setLinkPlacement] = useState<'caption' | 'comment'>('comment');
   const [scheduledAt, setScheduledAt] = useState('');
 
-  // Live queue runner state from main backend
+  // Live queue runner & Affiliate link auto-refresh state from main backend
   const [queueState, setQueueState] = useState<PostQueueState | null>(null);
+  const [linkRefresh, setLinkRefresh] = useState<LinkRefreshState | null>(null);
   const [writing, setWriting] = useState(false);
   const [publishingId, setPublishingId] = useState<string | null>(null);
 
@@ -126,6 +128,9 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
     }
     const matchingAcct = db.accounts.find((a) => a.platform === platform);
     if (matchingAcct && !accountId) setAccountId(matchingAcct.id);
+    if (db.settings.disableShopeeWhatsappShare !== undefined) {
+      setDisableWhatsappShare(db.settings.disableShopeeWhatsappShare !== false);
+    }
   }, [db, platform, videoId, productId, accountId]);
 
   useEffect(() => {
@@ -136,14 +141,19 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
     }
   }, [platform]);
 
-  // Load initial queue status & listen to live queue-changed events from main backend
+  // Load initial queue & link auto-refresh status + listen to live events from main backend
   useEffect(() => {
     void rpc<PostQueueState>('posts.queueStatus')
       .then((q) => setQueueState(q))
       .catch(() => {});
+    void rpc<LinkRefreshState>('links.refreshStatus')
+      .then((ls) => setLinkRefresh(ls))
+      .catch(() => {});
     const unsub = subscribeEvents((evt) => {
       if (evt.type === 'queue-changed' && evt.payload) {
         setQueueState(evt.payload as PostQueueState);
+      } else if (evt.type === 'links-refreshed' && evt.payload) {
+        setLinkRefresh(evt.payload as LinkRefreshState);
       }
     });
     return unsub;
@@ -319,6 +329,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
           postIds: created.posts.map((p) => p.id),
           delayBetweenSec,
           autoSubmit: autoSubmitAdb,
+          disableWhatsappShare,
           adbDeviceSerial: overrideSerial || undefined,
         });
         setQueueState(q);
@@ -341,6 +352,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
         postIds: targetPostIds,
         delayBetweenSec,
         autoSubmit: autoSubmitAdb,
+        disableWhatsappShare,
         adbDeviceSerial: overrideSerial || undefined,
       });
       setQueueState(q);
@@ -380,6 +392,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
       const res = await rpc<{ status?: string; resultNote?: string }>('posts.publish', {
         id,
         autoSubmit: autoSubmitAdb,
+        disableWhatsappShare,
         adbDeviceSerial: overrideSerial || undefined,
       });
       await refresh();
@@ -642,15 +655,89 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
               </div>
 
               {platform === 'shopee' && (
-                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px]">
-                  <input
-                    type="checkbox"
-                    checked={autoSubmitAdb}
-                    onChange={(e) => setAutoSubmitAdb(e.target.checked)}
-                    className="accent-teal-600"
-                  />
-                  <span>กดปุ่ม "โพสต์" อัตโนมัติ (เอาออกเพื่อหยุดตรวจบนจอมือถือก่อน)</span>
-                </label>
+                <>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-semibold text-[var(--studio-ink)]">
+                    <input
+                      type="checkbox"
+                      checked={disableWhatsappShare}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setDisableWhatsappShare(next);
+                        void rpc('settings.update', { disableShopeeWhatsappShare: next }).catch(() => {});
+                      }}
+                      className="accent-teal-600"
+                    />
+                    <span>🔕 ปิดปุ่มแชร์อัตโนมัติไปยัง WhatsApp ตอนโพสต์</span>
+                  </label>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px]">
+                    <input
+                      type="checkbox"
+                      checked={autoSubmitAdb}
+                      onChange={(e) => setAutoSubmitAdb(e.target.checked)}
+                      className="accent-teal-600"
+                    />
+                    <span>กดปุ่ม "โพสต์" อัตโนมัติ (เอาออกเพื่อหยุดตรวจบนจอมือถือก่อน)</span>
+                  </label>
+                </>
+              )}
+            </div>
+
+            {/* Auto-Refresh Affiliate Basket Links Live Bar */}
+            <div className="flex flex-wrap items-center gap-2.5 border-t border-[var(--studio-border)] pt-2">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-semibold text-[var(--studio-ink)]">
+                <input
+                  type="checkbox"
+                  checked={linkRefresh?.enabled !== false}
+                  onChange={async (e) => {
+                    const res = await rpc<LinkRefreshState>('links.updateConfig', {
+                      enabled: e.target.checked,
+                      intervalMin: linkRefresh?.intervalMin ?? 20,
+                    });
+                    setLinkRefresh(res);
+                    notify(res.message, 'info');
+                  }}
+                  className="accent-teal-600"
+                />
+                <span>🔄 อัปเดตลิงก์ปักตะกร้าอัตโนมัติขณะเปิดโปรแกรม</span>
+              </label>
+              <Select
+                className="w-36 py-0.5 text-[11px]"
+                value={String(linkRefresh?.intervalMin ?? 20)}
+                onChange={async (e) => {
+                  const res = await rpc<LinkRefreshState>('links.updateConfig', {
+                    enabled: linkRefresh?.enabled !== false,
+                    intervalMin: Number(e.target.value),
+                  });
+                  setLinkRefresh(res);
+                  notify(`ตั้งรอบอัปเดตลิงก์ปักตะกร้าทุก ${res.intervalMin} นาทีแล้ว`, 'info');
+                }}
+              >
+                <option value="10">ทุก 10 นาที</option>
+                <option value="15">ทุก 15 นาที</option>
+                <option value="20">ทุก 20 นาที (แนะนำ)</option>
+                <option value="30">ทุก 30 นาที</option>
+                <option value="60">ทุก 60 นาที</option>
+              </Select>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={Boolean(linkRefresh?.running)}
+                onClick={async () => {
+                  try {
+                    const res = await rpc<LinkRefreshState>('links.refreshNow');
+                    setLinkRefresh(res);
+                    await refresh();
+                    notify(res.message, res.expiredLinks > 0 ? 'error' : 'ok');
+                  } catch (err) {
+                    notify(err instanceof Error ? err.message : String(err), 'error');
+                  }
+                }}
+              >
+                <RefreshCw className={`h-3 w-3 ${linkRefresh?.running ? 'animate-spin text-teal-500' : ''}`} />
+                {linkRefresh?.running ? 'กำลังอัปเดตลิงก์...' : 'อัปเดตลิงก์ตอนนี้'}
+              </Button>
+              {linkRefresh?.message && (
+                <span className="text-[11px] text-[var(--studio-muted)]">{linkRefresh.message}</span>
               )}
             </div>
           </div>

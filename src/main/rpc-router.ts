@@ -10,6 +10,7 @@ import type {
   GenerationEngine,
   GenerationJob,
   ImageGenerationEngine,
+  LinkRefreshState,
   LlmConfig,
   LlmProviderId,
   PlatformId,
@@ -59,6 +60,7 @@ import {
   launchScrcpyMirror,
 } from './adb-tools';
 import { planAiVideoEdit } from './ai-editor';
+import { refreshAffiliateLinks } from './link-refresher';
 import { STUDIO_MCP_TOOLS, StudioMcpServer } from './mcp-server';
 import { newId, StudioStore } from './store';
 
@@ -97,6 +99,106 @@ export class StudioRpcRouter {
     });
   }
 
+  private linkRefreshState: LinkRefreshState = {
+    enabled: true,
+    intervalMin: 20,
+    running: false,
+    lastRunAt: null,
+    nextRunAt: null,
+    updatedProducts: 0,
+    syncedPosts: 0,
+    checkedLinks: 0,
+    expiredLinks: 0,
+    message: 'พร้อมอัปเดตลิงก์ปักตะกร้าอัตโนมัติขณะเปิดโปรแกรม',
+  };
+  private linkRefreshBootTimer: ReturnType<typeof setTimeout> | null = null;
+  private linkRefreshIntervalTimer: ReturnType<typeof setInterval> | null = null;
+
+  private emitLinkRefresh(): void {
+    this.emit({
+      type: 'links-refreshed',
+      payload: { ...this.linkRefreshState },
+    });
+  }
+
+  private scheduleLinkAutoRefresh(): void {
+    if (this.linkRefreshBootTimer) {
+      clearTimeout(this.linkRefreshBootTimer);
+      this.linkRefreshBootTimer = null;
+    }
+    if (this.linkRefreshIntervalTimer) {
+      clearInterval(this.linkRefreshIntervalTimer);
+      this.linkRefreshIntervalTimer = null;
+    }
+
+    const s = this.store.getState().settings;
+    const enabled = s.autoRefreshLinksEnabled !== false;
+    const intervalMin = Math.max(5, Math.min(240, Number(s.autoRefreshLinksIntervalMin || 20)));
+    this.linkRefreshState.enabled = enabled;
+    this.linkRefreshState.intervalMin = intervalMin;
+
+    if (!enabled) {
+      this.linkRefreshState.nextRunAt = null;
+      this.linkRefreshState.message = 'ปิดการอัปเดตลิงก์ปักตะกร้าอัตโนมัติอยู่';
+      this.emitLinkRefresh();
+      return;
+    }
+
+    const intervalMs = intervalMin * 60_000;
+    // Gentle initial run 35s after app launch, then strictly every `intervalMin` minutes while open
+    if (!this.linkRefreshState.lastRunAt) {
+      this.linkRefreshState.nextRunAt = new Date(Date.now() + 35_000).toISOString();
+      this.linkRefreshBootTimer = setTimeout(() => {
+        this.linkRefreshBootTimer = null;
+        void this.runLinkRefreshNow(true);
+      }, 35_000);
+      this.linkRefreshBootTimer.unref?.();
+    } else {
+      this.linkRefreshState.nextRunAt = new Date(Date.now() + intervalMs).toISOString();
+    }
+
+    this.linkRefreshIntervalTimer = setInterval(() => {
+      void this.runLinkRefreshNow(true);
+    }, intervalMs);
+    this.linkRefreshIntervalTimer.unref?.();
+    this.emitLinkRefresh();
+  }
+
+  private async runLinkRefreshNow(isScheduled: boolean): Promise<LinkRefreshState> {
+    if (this.linkRefreshState.running) {
+      return { ...this.linkRefreshState };
+    }
+    // Polite yield when scheduled run overlaps with active ADB post (retry next tick or user can trigger manually)
+    if (isScheduled && this.activeAdbSerials.size > 0) {
+      this.linkRefreshState.nextRunAt = new Date(Date.now() + 120_000).toISOString();
+      this.emitLinkRefresh();
+      return { ...this.linkRefreshState };
+    }
+
+    this.linkRefreshState.running = true;
+    this.linkRefreshState.message = '🔄 กำลังอัปเดตและตรวจสอบลิงก์ปักตะกร้าทั้งหมด...';
+    this.emitLinkRefresh();
+
+    try {
+      const res = await refreshAffiliateLinks(this.store);
+      this.linkRefreshState.lastRunAt = new Date().toISOString();
+      this.linkRefreshState.updatedProducts = res.updatedProducts;
+      this.linkRefreshState.syncedPosts = res.syncedPosts;
+      this.linkRefreshState.checkedLinks = res.checkedLinks;
+      this.linkRefreshState.expiredLinks = res.expiredLinks;
+      this.linkRefreshState.message = res.message;
+    } catch (err) {
+      this.linkRefreshState.message = `อัปเดตลิงก์ไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      this.linkRefreshState.running = false;
+      this.linkRefreshState.nextRunAt = this.linkRefreshState.enabled
+        ? new Date(Date.now() + this.linkRefreshState.intervalMin * 60_000).toISOString()
+        : null;
+      this.emitLinkRefresh();
+    }
+    return { ...this.linkRefreshState };
+  }
+
   constructor(
     public store: StudioStore,
     private sessions: SessionLauncher,
@@ -110,6 +212,7 @@ export class StudioRpcRouter {
     store.subscribe(() => {
       this.emit({ type: 'db-changed', payload: { at: Date.now() } });
     });
+    this.scheduleLinkAutoRefresh();
   }
 
   private emit(event: StudioEvent): void {
@@ -1784,6 +1887,10 @@ export class StudioRpcRouter {
         const platform = (p.platform as PostPlatform) || 'shopee';
         const delayBetweenSec = Math.max(5, Math.min(600, Number(p.delayBetweenSec ?? 30)));
         const autoSubmit = p.autoSubmit !== false;
+        const disableWhatsappShare =
+          p.disableWhatsappShare !== undefined
+            ? Boolean(p.disableWhatsappShare)
+            : state.settings.disableShopeeWhatsappShare !== false;
         const adbDeviceSerial =
           typeof p.adbDeviceSerial === 'string' && p.adbDeviceSerial ? p.adbDeviceSerial : undefined;
 
@@ -1845,7 +1952,7 @@ export class StudioRpcRouter {
         };
         this.emitQueue();
 
-        void this.runPostQueueLoop({ autoSubmit, adbDeviceSerial });
+        void this.runPostQueueLoop({ autoSubmit, disableWhatsappShare, adbDeviceSerial });
         return { ...this.postQueue, pendingPostIds: [...this.postQueue.pendingPostIds] };
       }
 
@@ -1860,10 +1967,34 @@ export class StudioRpcRouter {
         }
         return this.executeSinglePostPublish(id, {
           autoSubmit: p.autoSubmit !== false,
+          disableWhatsappShare:
+            p.disableWhatsappShare !== undefined
+              ? Boolean(p.disableWhatsappShare)
+              : state.settings.disableShopeeWhatsappShare !== false,
           adbDeviceSerial:
             typeof p.adbDeviceSerial === 'string' && p.adbDeviceSerial ? p.adbDeviceSerial : undefined,
           revealFile: p.revealFile !== false,
         });
+      }
+
+      case 'links.refreshStatus':
+        return { ...this.linkRefreshState };
+
+      case 'links.refreshNow':
+        return this.runLinkRefreshNow(false);
+
+      case 'links.updateConfig': {
+        const enabled = p.enabled !== undefined ? Boolean(p.enabled) : state.settings.autoRefreshLinksEnabled !== false;
+        const intervalMin = Math.max(
+          5,
+          Math.min(240, Number(p.intervalMin ?? state.settings.autoRefreshLinksIntervalMin ?? 20)),
+        );
+        this.store.update((d) => {
+          d.settings.autoRefreshLinksEnabled = enabled;
+          d.settings.autoRefreshLinksIntervalMin = intervalMin;
+        });
+        this.scheduleLinkAutoRefresh();
+        return { ...this.linkRefreshState };
       }
 
       case 'posts.delete': {
@@ -2055,7 +2186,12 @@ export class StudioRpcRouter {
    */
   private async executeSinglePostPublish(
     id: string,
-    opts: { autoSubmit?: boolean; adbDeviceSerial?: string; revealFile?: boolean },
+    opts: {
+      autoSubmit?: boolean;
+      disableWhatsappShare?: boolean;
+      adbDeviceSerial?: string;
+      revealFile?: boolean;
+    },
   ): Promise<PostItem | undefined> {
     const state = this.store.getState();
     const post = state.posts.find((x) => x.id === id);
@@ -2070,8 +2206,14 @@ export class StudioRpcRouter {
       ? state.products.find((pr) => pr.id === resolvedProductId) || null
       : null;
 
-    // Strictly verify & fill THIS clip's own affiliateLink, caption, and hashtags before publishing
-    let verifiedLink = post.affiliateLink.trim() || prod?.affiliateUrl || '';
+    // Strictly verify & fill THIS clip's own freshest affiliateLink, caption, and hashtags before publishing
+    const preferFreshProductLink =
+      Boolean(prod?.affiliateUrl?.trim()) &&
+      (!post.affiliateLink.trim() || Boolean(prod?.linkUpdatedAt));
+    let verifiedLink =
+      (preferFreshProductLink ? prod?.affiliateUrl?.trim() : post.affiliateLink.trim()) ||
+      prod?.affiliateUrl?.trim() ||
+      '';
     let verifiedCaption = post.caption.trim();
     let verifiedHashtags = normalizeHashtags(post.hashtags || []);
     let verifiedFirstComment = post.firstComment.trim();
@@ -2167,6 +2309,10 @@ export class StudioRpcRouter {
           hashtags: verifiedHashtags,
           affiliateLink: verifiedLink,
           aiLabel: post.aiLabel !== false,
+          disableWhatsappShare:
+            opts.disableWhatsappShare !== undefined
+              ? opts.disableWhatsappShare
+              : state.settings.disableShopeeWhatsappShare !== false,
           autoSubmit: opts.autoSubmit !== false,
           onStep: (stepMsg) => {
             this.store.update((d) => {
@@ -2271,6 +2417,7 @@ export class StudioRpcRouter {
    */
   private async runPostQueueLoop(opts: {
     autoSubmit: boolean;
+    disableWhatsappShare?: boolean;
     adbDeviceSerial?: string;
   }): Promise<void> {
     try {
@@ -2289,6 +2436,7 @@ export class StudioRpcRouter {
         try {
           const result = await this.executeSinglePostPublish(nextId, {
             autoSubmit: opts.autoSubmit,
+            disableWhatsappShare: opts.disableWhatsappShare,
             adbDeviceSerial: opts.adbDeviceSerial,
             revealFile: false,
           });

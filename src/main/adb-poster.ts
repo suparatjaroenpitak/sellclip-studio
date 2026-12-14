@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import zlib from 'node:zlib';
 import type { PostPlatform } from '@shared/types';
 import type { StudioStore } from './store';
 import { formatShopeeCaptionWithHashtags } from './llm';
@@ -276,6 +277,122 @@ async function inputUnicodeTextOnPhone(
   await sleep(500);
 }
 
+/**
+ * Captures the live screen PNG via ADB and scans the "แชร์อัตโนมัติไปยัง" WhatsApp icon zone
+ * (x = 55%..78%, y = 58%..84%) for WhatsApp's bright green circle (#25D366 / G > 140, G-R > 55, G-B > 55).
+ * Returns the exact center (cx, cy) ONLY when WhatsApp auto-share is currently ON (green);
+ * returns null when already OFF (gray) so we NEVER accidentally toggle it back ON!
+ */
+async function findActiveGreenWhatsappButton(
+  adbPath: string,
+  serial: string,
+): Promise<{ cx: number; cy: number; count: number } | null> {
+  try {
+    const { stdout } = await execFileAsync(adbPath, ['-s', serial, 'exec-out', 'screencap', '-p'], {
+      windowsHide: true,
+      encoding: 'buffer' as unknown as BufferEncoding,
+      maxBuffer: 25 * 1024 * 1024,
+      timeout: 15_000,
+    });
+    const data = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout, 'binary');
+    // Validate PNG signature
+    if (data.length < 32 || data[0] !== 0x89 || data[1] !== 0x50 || data[2] !== 0x4e || data[3] !== 0x47) {
+      return null;
+    }
+
+    let pos = 8;
+    let w = 0;
+    let h = 0;
+    let colorType = 6;
+    const idatParts: Buffer[] = [];
+    while (pos + 8 <= data.length) {
+      const ln = data.readUInt32BE(pos);
+      const typ = data.toString('ascii', pos + 4, pos + 8);
+      const chunkStart = pos + 8;
+      const chunkEnd = chunkStart + ln;
+      if (chunkEnd > data.length) break;
+      if (typ === 'IHDR' && ln >= 10) {
+        w = data.readUInt32BE(chunkStart);
+        h = data.readUInt32BE(chunkStart + 4);
+        colorType = data[chunkStart + 9];
+      } else if (typ === 'IDAT') {
+        idatParts.push(data.subarray(chunkStart, chunkEnd));
+      } else if (typ === 'IEND') {
+        break;
+      }
+      pos = chunkEnd + 4;
+    }
+
+    if (!w || !h || idatParts.length === 0) return null;
+    const bpp = colorType === 2 ? 3 : 4; // RGB or RGBA
+    const raw = zlib.inflateSync(Buffer.concat(idatParts));
+    const stride = w * bpp;
+    const yMin = Math.floor(h * 0.58);
+    const yMax = Math.min(h - 1, Math.floor(h * 0.84));
+    const xMin = Math.floor(w * 0.55);
+    const xMax = Math.min(w - 1, Math.floor(w * 0.78));
+
+    // Reconstruct PNG scanlines up to yMax only (fast!)
+    let prevRow = new Uint8Array(stride);
+    let curRow = new Uint8Array(stride);
+    let sumX = 0;
+    let sumY = 0;
+    let count = 0;
+
+    for (let y = 0; y <= yMax; y++) {
+      const rowStart = y * (stride + 1);
+      const ft = raw[rowStart];
+      for (let i = 0; i < stride; i++) {
+        const a = i >= bpp ? curRow[i - bpp] : 0;
+        const b = y > 0 ? prevRow[i] : 0;
+        const c = y > 0 && i >= bpp ? prevRow[i - bpp] : 0;
+        const xVal = raw[rowStart + 1 + i];
+        let val = xVal;
+        if (ft === 1) {
+          val = (xVal + a) & 255;
+        } else if (ft === 2) {
+          val = (xVal + b) & 255;
+        } else if (ft === 3) {
+          val = (xVal + ((a + b) >> 1)) & 255;
+        } else if (ft === 4) {
+          const p = a + b - c;
+          const pa = Math.abs(p - a);
+          const pb = Math.abs(p - b);
+          const pc = Math.abs(p - c);
+          const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+          val = (xVal + pr) & 255;
+        }
+        curRow[i] = val;
+      }
+
+      if (y >= yMin && (y & 1) === 0) {
+        for (let x = xMin; x <= xMax; x += 2) {
+          const off = x * bpp;
+          const r = curRow[off];
+          const g = curRow[off + 1];
+          const b = curRow[off + 2];
+          if (g > 140 && g - r > 55 && g - b > 55) {
+            sumX += x;
+            sumY += y;
+            count++;
+          }
+        }
+      }
+
+      const tmp = prevRow;
+      prevRow = curRow;
+      curRow = tmp;
+    }
+
+    if (count >= 150) {
+      return { cx: Math.round(sumX / count), cy: Math.round(sumY / count), count };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export interface AdbShopeePostRequest {
   serial: string;
   videoFilePath: string;
@@ -283,6 +400,7 @@ export interface AdbShopeePostRequest {
   hashtags: string[];
   affiliateLink: string;
   aiLabel: boolean;
+  disableWhatsappShare?: boolean;
   autoSubmit?: boolean;
   onStep?: (stepMsg: string) => void;
 }
@@ -900,12 +1018,25 @@ export async function publishShopeeVideoViaAdb(
       }
     }
 
-    // 11. Tap Bottom Orange "โพสต์" Button on PublishVideoActivity (verified: x=57%, y=90.5%)
-    let submitted = false;
+    // 10.5. Disable "แชร์อัตโนมัติไปยัง WhatsApp" ONLY if the WhatsApp circle is currently bright GREEN (ON)
     const finalAct = await getCurrentActivity(adb, req.serial);
     if (!/PublishVideoActivity/i.test(finalAct)) {
       throw new Error(`หลุดออกจากหน้าโพสต์ Shopee Video ก่อนกดโพสต์ (หน้าปัจจุบัน: ${finalAct || 'ไม่ทราบ'})`);
     }
+
+    if (req.disableWhatsappShare !== false) {
+      const waBtn = await findActiveGreenWhatsappButton(adb, req.serial);
+      if (waBtn) {
+        await safeTap(adb, req.serial, waBtn.cx, waBtn.cy);
+        await sleep(600);
+        logStep('🔕 ปิดปุ่มแชร์อัตโนมัติไปยัง WhatsApp แล้ว');
+      } else {
+        logStep('✓ ปุ่มแชร์อัตโนมัติไปยัง WhatsApp ปิดอยู่แล้ว');
+      }
+    }
+
+    // 11. Tap Bottom Orange "โพสต์" Button on PublishVideoActivity (verified: x=57%, y=90.5%)
+    let submitted = false;
 
     if (req.autoSubmit !== false) {
       logStep('🚀 กำลังกดปุ่ม "โพสต์" ลง Shopee Video...');

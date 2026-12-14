@@ -464,6 +464,27 @@ export const ProductsPage: React.FC = () => {
         <Button
           size="sm"
           variant="secondary"
+          disabled={batchBusy === 'links'}
+          onClick={async () => {
+            setBatchBusy('links');
+            try {
+              const res = await rpc<{ message: string; expiredLinks?: number }>('links.refreshNow');
+              await refresh();
+              notify(res.message || 'อัปเดตลิงก์ปักตะกร้าเรียบร้อย!', res.expiredLinks ? 'error' : 'ok');
+            } catch (err) {
+              notify(err instanceof Error ? err.message : String(err), 'error');
+            } finally {
+              setBatchBusy(null);
+            }
+          }}
+        >
+          <RefreshCw className={`h-3.5 w-3.5 text-emerald-500 ${batchBusy === 'links' ? 'animate-spin' : ''}`} />
+          {isTh ? 'อัปเดตลิงก์ปักตะกร้า' : 'Refresh Basket Links'}
+        </Button>
+
+        <Button
+          size="sm"
+          variant="secondary"
           onClick={() => {
             setBulkPlatform(tab === 'all' ? 'shopee' : tab);
             setShowImportModal(true);

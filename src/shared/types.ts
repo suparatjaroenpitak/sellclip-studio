@@ -49,6 +49,8 @@ export interface ProductItem {
   monthlySales?: number;
   soldLabel?: string;
   affiliateUrl: string;
+  linkUpdatedAt?: string | null;
+  linkStatus?: 'ok' | 'expired' | 'unknown';
   sourcePlatform: ProductSourcePlatform;
   accountId?: string | null;
   description: string;
@@ -288,6 +290,9 @@ export interface StudioSettings {
   mcpEnabled: boolean;
   mcpPort: number;
   mcpToken: string;
+  disableShopeeWhatsappShare?: boolean;
+  autoRefreshLinksEnabled?: boolean;
+  autoRefreshLinksIntervalMin?: number;
   llm: LlmConfig;
 }
 
@@ -352,7 +357,20 @@ export interface PostQueueState {
   statusMessage: string;
 }
 
+export interface LinkRefreshState {
+  enabled: boolean;
+  intervalMin: number;
+  running: boolean;
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  updatedProducts: number;
+  syncedPosts: number;
+  checkedLinks: number;
+  expiredLinks: number;
+  message: string;
+}
+
 export interface StudioEvent {
-  type: 'db-changed' | 'job-progress' | 'mcp-changed' | 'queue-changed' | 'toast';
+  type: 'db-changed' | 'job-progress' | 'mcp-changed' | 'queue-changed' | 'links-refreshed' | 'toast';
   payload: unknown;
 }

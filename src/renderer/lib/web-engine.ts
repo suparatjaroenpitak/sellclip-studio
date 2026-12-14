@@ -1701,6 +1701,69 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
       return { ok: true, deleted: ids.size };
     }
 
+    case 'links.refreshStatus':
+      return {
+        enabled: db.settings.autoRefreshLinksEnabled !== false,
+        intervalMin: Number(db.settings.autoRefreshLinksIntervalMin || 20),
+        running: false,
+        lastRunAt: null,
+        nextRunAt: null,
+        updatedProducts: 0,
+        syncedPosts: 0,
+        checkedLinks: db.products.filter((x) => Boolean(x.affiliateUrl)).length,
+        expiredLinks: 0,
+        message: 'ซิงก์ลิงก์ปักตะกร้าพร้อมใช้งาน (อัปเดตลิงก์อัตโนมัติแบบเบื้องหลังทำงานเต็มรูปแบบในแอป Desktop)',
+      };
+
+    case 'links.updateConfig': {
+      const enabled = p.enabled !== undefined ? Boolean(p.enabled) : db.settings.autoRefreshLinksEnabled !== false;
+      const intervalMin = Math.max(5, Math.min(240, Number(p.intervalMin ?? db.settings.autoRefreshLinksIntervalMin ?? 20)));
+      db.settings.autoRefreshLinksEnabled = enabled;
+      db.settings.autoRefreshLinksIntervalMin = intervalMin;
+      saveDb(db);
+      return {
+        enabled,
+        intervalMin,
+        running: false,
+        lastRunAt: null,
+        nextRunAt: null,
+        updatedProducts: 0,
+        syncedPosts: 0,
+        checkedLinks: db.products.filter((x) => Boolean(x.affiliateUrl)).length,
+        expiredLinks: 0,
+        message: enabled ? `เปิดอัปเดตลิงก์อัตโนมัติทุก ${intervalMin} นาทีแล้ว` : 'ปิดการอัปเดตลิงก์อัตโนมัติแล้ว',
+      };
+    }
+
+    case 'links.refreshNow': {
+      const now = new Date().toISOString();
+      let syncedPosts = 0;
+      for (const post of db.posts) {
+        if (post.status === 'published') continue;
+        const vid = db.videos.find((v) => v.id === post.videoId);
+        const pid = post.productId || vid?.productId;
+        const prod = pid ? db.products.find((pr) => pr.id === pid) : null;
+        if (prod?.affiliateUrl && post.affiliateLink !== prod.affiliateUrl) {
+          post.affiliateLink = prod.affiliateUrl;
+          post.updatedAt = now;
+          syncedPosts++;
+        }
+      }
+      saveDb(db);
+      return {
+        enabled: db.settings.autoRefreshLinksEnabled !== false,
+        intervalMin: Number(db.settings.autoRefreshLinksIntervalMin || 20),
+        running: false,
+        lastRunAt: now,
+        nextRunAt: null,
+        updatedProducts: 0,
+        syncedPosts,
+        checkedLinks: db.products.filter((x) => Boolean(x.affiliateUrl)).length,
+        expiredLinks: 0,
+        message: `ซิงก์ลิงก์ปักตะกร้าล่าสุดเข้าคิวโพสต์แล้ว (${syncedPosts} รายการ)`,
+      };
+    }
+
     case 'phone.devices':
       return {
         available: false,
