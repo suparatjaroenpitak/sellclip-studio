@@ -4,6 +4,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { PostPlatform } from '@shared/types';
 import type { StudioStore } from './store';
+import { formatShopeeCaptionWithHashtags } from './llm';
 import { inspectSystemTools } from './media';
 import { PLATFORM_LOGIN_URLS } from './sessions';
 
@@ -331,18 +332,20 @@ export async function publishShopeeVideoViaAdb(
   let previousIme = '';
 
   try {
-    // 1. Wake screen & push video into /sdcard/Movies/SellClip (indexed immediately by Android 11-15 MediaStore)
+    // 1. Wake screen & isolate ONLY the current video in /sdcard/Movies/SellClip
+    // Cleaning old clips guarantees the "SellClip" album ALWAYS has exactly 1 clip -> ZERO video mix-up across batch queues!
     logStep(`📱 เชื่อมต่อมือถือ ${req.serial} (${screen.w}x${screen.h} • Android ${diag.androidVersion})`);
     await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', 'KEYCODE_WAKEUP']).catch(() => {});
     await runAdb(adb, req.serial, ['shell', 'mkdir', '-p', '/sdcard/Movies/SellClip']).catch(() => {});
+    await runAdb(adb, req.serial, ['shell', 'rm', '-f', '/sdcard/Movies/SellClip/*']).catch(() => {});
 
     const safeName = `sellclip_${Date.now()}${path.extname(req.videoFilePath) || '.mp4'}`;
     const remotePath = `/sdcard/Movies/SellClip/${safeName}`;
-    logStep(`📤 กำลังส่งวิดีโอเข้ามือถือ (${safeName})...`);
+    logStep(`📤 กำลังส่งวิดีโอเข้าอัลบั้ม SellClip (${safeName})...`);
     await runAdb(adb, req.serial, ['push', req.videoFilePath, remotePath], 60_000);
 
     // 2. Refresh Android MediaStore (both legacy broadcast & Android 11-15 content scan_volume)
-    logStep('🔄 สแกนแกลเลอรีมือถือให้เห็นคลิปใหม่...');
+    logStep('🔄 สแกนแกลเลอรีมือถือให้เห็นเฉพาะคลิปนี้...');
     await runAdb(adb, req.serial, [
       'shell',
       'am',
@@ -363,7 +366,7 @@ export async function publishShopeeVideoViaAdb(
       '--arg',
       'external_primary',
     ]).catch(() => {});
-    await sleep(1600);
+    await sleep(1800);
 
     // Save current keyboard & switch to ADBKeyboard temporarily if installed (so Thai types natively)
     if (diag.adbKeyboardInstalled) {
@@ -677,11 +680,11 @@ export async function publishShopeeVideoViaAdb(
     logStep('✓ เข้าหน้าเพิ่มแคปชั่นและโพสต์ Shopee Video แล้ว');
     await sleep(1200);
 
-    // 8. Fill Caption & Hashtags on PublishVideoActivity (Shopee max 150 chars; fallback coords verified on live screen)
+    // 8. Fill Caption & Hashtags on PublishVideoActivity (smart 150-char fit so hashtags are NEVER truncated!)
     const publishNodes = await dumpUiNodes(adb, req.serial);
-    const fullCaption = [req.caption, req.hashtags.join(' ')].filter(Boolean).join(' ').trim().slice(0, 150);
+    const fullCaption = formatShopeeCaptionWithHashtags(req.caption, req.hashtags, 150);
     if (fullCaption) {
-      logStep('✍️ กรอกแคปชั่นและแฮชแท็กภาษาไทย...');
+      logStep(`✍️ กรอกแคปชั่น + แฮชแท็ก (${fullCaption.length}/150 ตัวอักษร)...`);
       const captionBox = publishNodes.find((n) =>
         /เพิ่มแคปชั่น|เพิ่มคำอธิบาย|เขียนคำอธิบาย|add\s*caption|add\s*description/i.test(
           `${n.text} ${n.desc} ${n.resId}`,
@@ -741,6 +744,13 @@ export async function publishShopeeVideoViaAdb(
           /กรอกลิงก์สินค้า|รองรับเฉพาะลิงก์สินค้าใน\s*Shopee/i.test(`${n.text} ${n.desc}`),
         );
         if (onLinkPage) {
+          // Clear any leftover link from a previous queued post first!
+          const clearAllBtn = linkPageNodes.find((n) => /^ลบทั้งหมด$/i.test(n.text.trim()));
+          if (clearAllBtn) {
+            await safeTap(adb, req.serial, clearAllBtn.cx, clearAllBtn.cy);
+            await sleep(500);
+          }
+
           const urlBox = linkPageNodes.find(
             (n) =>
               /รองรับเฉพาะลิงก์|ลิงก์สินค้า/i.test(n.text) && n.clickable && n.y2 - n.y1 > 100,
@@ -752,15 +762,35 @@ export async function publishShopeeVideoViaAdb(
           }
           await sleep(700);
 
-          // Affiliate links are clean ASCII URLs -> input text works reliably even without IME
           const safeUrl = req.affiliateLink.trim().replace(/\s+/g, '');
-          await runAdb(adb, req.serial, ['shell', 'input', 'text', safeUrl]).catch(async () => {
-            await inputUnicodeTextOnPhone(adb, req.serial, safeUrl, diag.adbKeyboardInstalled);
-          });
-          await sleep(900);
+          // Prefer ADBKeyboard base64 (safe for URLs containing & ? % etc.)
+          if (diag.adbKeyboardInstalled) {
+            await inputUnicodeTextOnPhone(adb, req.serial, safeUrl, true);
+          } else {
+            const quotedUrl = `'${safeUrl.replace(/'/g, "'\\''")}'`;
+            await runAdb(adb, req.serial, ['shell', `input text ${quotedUrl}`]).catch(() => {});
+          }
+          await sleep(800);
           // Dismiss keyboard ONLY if shown so we never close "กรอกลิงก์สินค้า"
           await hideKeyboardSafely(adb, req.serial);
           await sleep(500);
+
+          // Verify "นำเข้า" button activated (if React Native ignored ADB_INPUT_B64, fallback to input text!)
+          let postInputNodes = await dumpUiNodes(adb, req.serial);
+          let hasImportBtn = postInputNodes.some((n) => /^(นำเข้า|import)$/i.test(n.text.trim()));
+          if (!hasImportBtn) {
+            if (urlBox) {
+              await safeTap(adb, req.serial, urlBox.cx, urlBox.cy);
+            } else {
+              await safeTap(adb, req.serial, screen.w * 0.50, screen.h * 0.22);
+            }
+            await sleep(500);
+            const quotedUrl = `'${safeUrl.replace(/'/g, "'\\''")}'`;
+            await runAdb(adb, req.serial, ['shell', `input text ${quotedUrl}`]).catch(() => {});
+            await sleep(800);
+            await hideKeyboardSafely(adb, req.serial);
+            await sleep(500);
+          }
 
           // Tap "นำเข้า"
           const importBtn = await tapMatchingNode(
@@ -768,7 +798,7 @@ export async function publishShopeeVideoViaAdb(
             req.serial,
             (n) => /^(นำเข้า|import)$/i.test(n.text.trim()),
             3,
-            3000,
+            3200,
           );
           if (importBtn) {
             // Wait for product card to appear, then tap "เลือกทั้งหมด" and "เพิ่ม"
@@ -788,7 +818,7 @@ export async function publishShopeeVideoViaAdb(
                 2200,
               );
               if (confirmAdd) {
-                logStep('✓ แนบสินค้าจากลิงก์ Affiliate เรียบร้อยแล้ว');
+                logStep(`✓ แนบสินค้าจากลิงก์ Affiliate เรียบร้อย (${safeUrl})`);
               }
             } else {
               logStep('⚠️ Shopee ไม่พบสินค้าจากลิงก์ Affiliate นี้ — กลับไปหน้าโพสต์ต่อ');

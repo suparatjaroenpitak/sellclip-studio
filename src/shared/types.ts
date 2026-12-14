@@ -336,7 +336,23 @@ export interface SystemToolsStatus {
   dataDir: string;
 }
 
+export interface PostQueueState {
+  running: boolean;
+  cancelRequested: boolean;
+  platform: PostPlatform | null;
+  adbDeviceSerial: string | null;
+  total: number;
+  completed: number;
+  failed: number;
+  currentPostId: string | null;
+  currentPostTitle: string | null;
+  pendingPostIds: string[];
+  delayBetweenSec: number;
+  cooldownRemainingSec: number;
+  statusMessage: string;
+}
+
 export interface StudioEvent {
-  type: 'db-changed' | 'job-progress' | 'mcp-changed' | 'toast';
+  type: 'db-changed' | 'job-progress' | 'mcp-changed' | 'queue-changed' | 'toast';
   payload: unknown;
 }

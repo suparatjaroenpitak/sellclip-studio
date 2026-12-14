@@ -15,6 +15,7 @@ import type {
   PlatformId,
   PostItem,
   PostPlatform,
+  PostQueueState,
   PostStatus,
   PresenterProfile,
   ProductItem,
@@ -31,6 +32,7 @@ import {
   generateCreativePromptAndScript,
   generatePlatformCaption,
   getSuggestedModels,
+  normalizeHashtags,
   suggestProductImprovements,
   testLlmConnection,
 } from './llm';
@@ -72,6 +74,28 @@ export class StudioRpcRouter {
   private cancelledJobs = new Set<string>();
   private browserGenChain: Promise<void> = Promise.resolve();
   private activeAdbSerials = new Set<string>();
+  private postQueue: PostQueueState = {
+    running: false,
+    cancelRequested: false,
+    platform: null,
+    adbDeviceSerial: null,
+    total: 0,
+    completed: 0,
+    failed: 0,
+    currentPostId: null,
+    currentPostTitle: null,
+    pendingPostIds: [],
+    delayBetweenSec: 30,
+    cooldownRemainingSec: 0,
+    statusMessage: '',
+  };
+
+  private emitQueue(): void {
+    this.emit({
+      type: 'queue-changed',
+      payload: { ...this.postQueue, pendingPostIds: [...this.postQueue.pendingPostIds] },
+    });
+  }
 
   constructor(
     public store: StudioStore,
@@ -1555,17 +1579,41 @@ export class StudioRpcRouter {
 
       case 'posts.create': {
         const now = new Date().toISOString();
+        const platform = (p.platform as PostPlatform) || 'tiktok';
+        const videoId = typeof p.videoId === 'string' && p.videoId ? p.videoId : null;
+        const vid = videoId ? state.videos.find((v) => v.id === videoId) || null : null;
+        const resolvedProductId =
+          (typeof p.productId === 'string' && p.productId) || vid?.productId || null;
+        const prod = resolvedProductId
+          ? state.products.find((pr) => pr.id === resolvedProductId) || null
+          : null;
+
+        const rawTitle = String(p.title || prod?.name || vid?.title || 'Affiliate Post');
+        let resolvedCaption = String(p.caption || '').trim();
+        let resolvedHashtags = normalizeHashtags(Array.isArray(p.hashtags) ? p.hashtags.map(String) : []);
+        const resolvedLink =
+          String(p.affiliateLink || '').trim() || prod?.affiliateUrl || '';
+        let resolvedFirstComment = String(p.firstComment || '').trim();
+
+        // Guarantee complete caption + hashtags tied strictly to THIS video's exact product!
+        if (!resolvedCaption || resolvedHashtags.length === 0) {
+          const gen = await generatePlatformCaption(state.settings.llm, platform, prod, rawTitle);
+          if (!resolvedCaption) resolvedCaption = gen.caption;
+          if (resolvedHashtags.length === 0) resolvedHashtags = normalizeHashtags(gen.hashtags);
+          if (!resolvedFirstComment) resolvedFirstComment = gen.firstComment;
+        }
+
         const post: PostItem = {
           id: newId('post'),
-          platform: (p.platform as PostPlatform) || 'tiktok',
+          platform,
           accountId: typeof p.accountId === 'string' ? p.accountId : null,
-          videoId: typeof p.videoId === 'string' ? p.videoId : null,
-          productId: typeof p.productId === 'string' ? p.productId : null,
-          title: String(p.title || 'Affiliate Post'),
-          caption: String(p.caption || ''),
-          hashtags: Array.isArray(p.hashtags) ? p.hashtags.map(String) : [],
-          affiliateLink: String(p.affiliateLink || ''),
-          firstComment: String(p.firstComment || ''),
+          videoId,
+          productId: resolvedProductId,
+          title: rawTitle,
+          caption: resolvedCaption,
+          hashtags: resolvedHashtags,
+          affiliateLink: resolvedLink,
+          firstComment: resolvedFirstComment,
           pinBasket: p.pinBasket !== undefined ? Boolean(p.pinBasket) : undefined,
           autoSound: p.autoSound !== undefined ? Boolean(p.autoSound) : undefined,
           aiLabel: p.aiLabel !== undefined ? Boolean(p.aiLabel) : true,
@@ -1585,157 +1633,213 @@ export class StudioRpcRouter {
         return post;
       }
 
+      case 'posts.createBatch': {
+        const platform = (p.platform as PostPlatform) || 'shopee';
+        const accountId = typeof p.accountId === 'string' && p.accountId ? p.accountId : null;
+        const defaultSerial =
+          typeof p.adbDeviceSerial === 'string' && p.adbDeviceSerial ? p.adbDeviceSerial : null;
+        const autoGenerateCopy = p.autoGenerateCopy !== false;
+        const rawItems = Array.isArray(p.items) ? (p.items as Array<Record<string, unknown>>) : [];
+        const created: PostItem[] = [];
+
+        for (const raw of rawItems) {
+          const videoId = typeof raw.videoId === 'string' && raw.videoId ? raw.videoId : null;
+          if (!videoId) continue;
+          const vid = state.videos.find((v) => v.id === videoId) || null;
+          if (!vid) continue;
+
+          // Strictly match THIS clip's own product & affiliate link — never bleed across clips!
+          const resolvedProductId =
+            (typeof raw.productId === 'string' && raw.productId) || vid.productId || null;
+          const prod = resolvedProductId
+            ? state.products.find((pr) => pr.id === resolvedProductId) || null
+            : null;
+
+          const itemTitle = String(raw.title || prod?.name || vid.title || 'Affiliate Clip');
+          const resolvedLink =
+            String(raw.affiliateLink || '').trim() || prod?.affiliateUrl || '';
+          let itemCaption = String(raw.caption || '').trim();
+          let itemHashtags = normalizeHashtags(
+            Array.isArray(raw.hashtags)
+              ? raw.hashtags.map(String)
+              : typeof raw.hashtagsText === 'string'
+                ? raw.hashtagsText.split(/\s+/)
+                : [],
+          );
+          let itemFirstComment = String(raw.firstComment || '').trim();
+
+          if (autoGenerateCopy && (!itemCaption || itemHashtags.length === 0)) {
+            const gen = await generatePlatformCaption(state.settings.llm, platform, prod, itemTitle);
+            if (!itemCaption) itemCaption = gen.caption;
+            if (itemHashtags.length === 0) itemHashtags = normalizeHashtags(gen.hashtags);
+            if (!itemFirstComment) itemFirstComment = gen.firstComment;
+          }
+
+          const now = new Date().toISOString();
+          const post: PostItem = {
+            id: newId('post'),
+            platform,
+            accountId: (typeof raw.accountId === 'string' && raw.accountId) || accountId,
+            videoId: vid.id,
+            productId: resolvedProductId,
+            title: itemTitle,
+            caption: itemCaption || prod?.shortName || vid.title,
+            hashtags: itemHashtags,
+            affiliateLink: resolvedLink,
+            firstComment: itemFirstComment,
+            pinBasket: raw.pinBasket !== undefined ? Boolean(raw.pinBasket) : true,
+            autoSound: raw.autoSound !== undefined ? Boolean(raw.autoSound) : true,
+            aiLabel: raw.aiLabel !== undefined ? Boolean(raw.aiLabel) : true,
+            linkPlacement: (raw.linkPlacement as PostItem['linkPlacement']) || 'comment',
+            adbDeviceSerial:
+              (typeof raw.adbDeviceSerial === 'string' && raw.adbDeviceSerial) || defaultSerial,
+            adbSteps: [],
+            scheduledAt: null,
+            status: 'draft',
+            resultNote: null,
+            createdAt: now,
+            updatedAt: now,
+          };
+          created.push(post);
+        }
+
+        if (created.length > 0) {
+          this.store.update((d) => {
+            // Insert batch preserving exact user queue order (newest batch at top, Clip #1..#N in order)
+            d.posts = [...created, ...d.posts];
+          });
+          this.store.logHistory(
+            'post',
+            `Queued ${created.length} ${platform} clips`,
+            created.map((c) => c.title).join(', ').slice(0, 140),
+          );
+        }
+        return { ok: true, count: created.length, posts: created };
+      }
+
+      case 'posts.update': {
+        const id = String(p.id);
+        let updated: PostItem | null = null;
+        this.store.update((d) => {
+          const target = d.posts.find((x) => x.id === id);
+          if (!target) return;
+          if (p.caption !== undefined) target.caption = String(p.caption);
+          if (p.hashtags !== undefined) {
+            target.hashtags = normalizeHashtags(Array.isArray(p.hashtags) ? p.hashtags.map(String) : []);
+          }
+          if (p.affiliateLink !== undefined) target.affiliateLink = String(p.affiliateLink).trim();
+          if (p.productId !== undefined) target.productId = p.productId ? String(p.productId) : null;
+          if (p.aiLabel !== undefined) target.aiLabel = Boolean(p.aiLabel);
+          if (p.accountId !== undefined) target.accountId = p.accountId ? String(p.accountId) : null;
+          if (p.adbDeviceSerial !== undefined) {
+            target.adbDeviceSerial = p.adbDeviceSerial ? String(p.adbDeviceSerial) : null;
+          }
+          target.updatedAt = new Date().toISOString();
+          updated = target;
+        });
+        return updated;
+      }
+
+      case 'posts.queueStatus':
+        return { ...this.postQueue, pendingPostIds: [...this.postQueue.pendingPostIds] };
+
+      case 'posts.stopQueue': {
+        if (this.postQueue.running) {
+          this.postQueue.cancelRequested = true;
+          this.postQueue.pendingPostIds = [];
+          this.postQueue.statusMessage =
+            this.postQueue.cooldownRemainingSec > 0
+              ? 'หยุดคิวทยอยโพสต์เรียบร้อยแล้ว'
+              : 'กำลังหยุดคิวหลังจากจบคลิปที่กำลังโพสต์อยู่...';
+          this.emitQueue();
+        }
+        return { ...this.postQueue, pendingPostIds: [...this.postQueue.pendingPostIds] };
+      }
+
+      case 'posts.startQueue': {
+        const platform = (p.platform as PostPlatform) || 'shopee';
+        const delayBetweenSec = Math.max(5, Math.min(600, Number(p.delayBetweenSec ?? 30)));
+        const autoSubmit = p.autoSubmit !== false;
+        const adbDeviceSerial =
+          typeof p.adbDeviceSerial === 'string' && p.adbDeviceSerial ? p.adbDeviceSerial : undefined;
+
+        const requestedIds = Array.isArray(p.postIds) && p.postIds.length > 0
+          ? p.postIds.map(String)
+          : state.posts
+              .filter(
+                (x) =>
+                  x.platform === platform &&
+                  (x.status === 'draft' || x.status === 'scheduled' || x.status === 'failed'),
+              )
+              .map((x) => x.id);
+
+        const validIds = requestedIds.filter((pid) => {
+          const item = state.posts.find((x) => x.id === pid);
+          return item && item.platform === platform && item.status !== 'published';
+        });
+
+        if (validIds.length === 0) {
+          throw new Error('ไม่มีคลิปรอโพสต์ในคิวสำหรับแพลตฟอร์มนี้');
+        }
+
+        // If queue is ALREADY running -> NEVER race! Append new clips strictly to the tail of the queue!
+        if (this.postQueue.running) {
+          if (this.postQueue.platform !== platform) {
+            throw new Error(
+              `กำลังรันคิวโพสต์ ${this.postQueue.platform?.toUpperCase()} อยู่ กรุณารอคิวจบหรือกดหยุดคิวก่อน`,
+            );
+          }
+          const existing = new Set([
+            ...this.postQueue.pendingPostIds,
+            ...(this.postQueue.currentPostId ? [this.postQueue.currentPostId] : []),
+          ]);
+          const appended = validIds.filter((vid) => !existing.has(vid));
+          if (appended.length > 0) {
+            this.postQueue.pendingPostIds.push(...appended);
+            this.postQueue.total += appended.length;
+            this.postQueue.cancelRequested = false;
+            this.postQueue.statusMessage = `เพิ่ม ${appended.length} คลิปต่อท้ายคิวแล้ว (รอคิวอีก ${this.postQueue.pendingPostIds.length} คลิป)`;
+            this.emitQueue();
+          }
+          return { ...this.postQueue, pendingPostIds: [...this.postQueue.pendingPostIds] };
+        }
+
+        this.postQueue = {
+          running: true,
+          cancelRequested: false,
+          platform,
+          adbDeviceSerial: adbDeviceSerial || null,
+          total: validIds.length,
+          completed: 0,
+          failed: 0,
+          currentPostId: null,
+          currentPostTitle: null,
+          pendingPostIds: [...validIds],
+          delayBetweenSec,
+          cooldownRemainingSec: 0,
+          statusMessage: `เริ่มคิวทยอยโพสต์ ${validIds.length} คลิป (ทีละคลิป เว้นช่วง ${delayBetweenSec} วิ)...`,
+        };
+        this.emitQueue();
+
+        void this.runPostQueueLoop({ autoSubmit, adbDeviceSerial });
+        return { ...this.postQueue, pendingPostIds: [...this.postQueue.pendingPostIds] };
+      }
+
       case 'posts.publish': {
         const id = String(p.id);
         const post = state.posts.find((x) => x.id === id);
         if (!post) throw new Error('Post not found');
-
-        const acct =
-          state.accounts.find((a) => a.id === post.accountId) ||
-          state.accounts.find((a) => a.platform === post.platform);
-        const vid = state.videos.find((v) => v.id === post.videoId);
-        const fullCaption = [post.caption, post.hashtags.join(' ')].filter(Boolean).join('\n');
-
-        // 1. Real Android ADB Posting for Shopee Video!
-        if (post.platform === 'shopee') {
-          let targetSerial =
-            (typeof p.adbDeviceSerial === 'string' && p.adbDeviceSerial) ||
-            post.adbDeviceSerial ||
-            acct?.adbDeviceSerial ||
-            '';
-
-          if (!targetSerial) {
-            const scan = await listAdbDevices(this.store);
-            const firstOnline = scan.devices.find((d) => d.state === 'device');
-            if (firstOnline) targetSerial = firstOnline.serial;
-          }
-
-          if (!targetSerial) {
-            const errNote =
-              'ไม่พบมือถือ Android ที่เชื่อมต่อ USB — กรุณาเสียบสาย USB และผูกมือถือที่หน้า บัญชีของฉัน → แท็บมือถือ ก่อนกดโพสต์เลย';
-            this.store.update((d) => {
-              const target = d.posts.find((x) => x.id === id);
-              if (target) {
-                target.status = 'failed';
-                target.resultNote = errNote;
-                target.updatedAt = new Date().toISOString();
-              }
-            });
-            return this.store.getState().posts.find((x) => x.id === id);
-          }
-
-          if (!vid || !fs.existsSync(vid.filePath)) {
-            const errNote = 'ไม่พบไฟล์วิดีโอในเครื่องสำหรับส่งเข้ามือถือ';
-            this.store.update((d) => {
-              const target = d.posts.find((x) => x.id === id);
-              if (target) {
-                target.status = 'failed';
-                target.resultNote = errNote;
-                target.updatedAt = new Date().toISOString();
-              }
-            });
-            return this.store.getState().posts.find((x) => x.id === id);
-          }
-
-          if (this.activeAdbSerials.has(targetSerial)) {
-            throw new Error(
-              `มือถือ ${targetSerial} กำลังดำเนินการโพสต์คลิปอื่นอยู่ กรุณารอให้เสร็จก่อนแล้วค่อยกดโพสต์ใหม่`,
-            );
-          }
-
-          this.activeAdbSerials.add(targetSerial);
-          this.store.update((d) => {
-            const target = d.posts.find((x) => x.id === id);
-            if (target) {
-              target.status = 'publishing';
-              target.adbDeviceSerial = targetSerial;
-              target.adbSteps = [];
-              target.resultNote = `กำลังส่งวิดีโอเข้ามือถือ ${targetSerial}...`;
-              target.updatedAt = new Date().toISOString();
-            }
-          });
-
-          try {
-            const res = await publishShopeeVideoViaAdb(this.store, {
-              serial: targetSerial,
-              videoFilePath: vid.filePath,
-              caption: post.caption,
-              hashtags: post.hashtags,
-              affiliateLink: post.affiliateLink,
-              aiLabel: post.aiLabel !== false,
-              autoSubmit: p.autoSubmit !== false,
-              onStep: (stepMsg) => {
-                this.store.update((d) => {
-                  const target = d.posts.find((x) => x.id === id);
-                  if (target) {
-                    target.adbSteps = [...(target.adbSteps || []), stepMsg];
-                    target.resultNote = stepMsg;
-                    target.updatedAt = new Date().toISOString();
-                  }
-                });
-              },
-            });
-
-            this.store.update((d) => {
-              const target = d.posts.find((x) => x.id === id);
-              if (target) {
-                target.status = 'published';
-                target.adbSteps = res.steps;
-                target.resultNote = res.summary;
-                target.updatedAt = new Date().toISOString();
-              }
-              const vTarget = d.videos.find((v) => v.id === vid.id);
-              if (vTarget) vTarget.status = 'posted';
-            });
-            this.store.logHistory('post', `Shopee Video ADB (${targetSerial})`, res.summary, 'ok');
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            this.store.update((d) => {
-              const target = d.posts.find((x) => x.id === id);
-              if (target) {
-                target.status = 'failed';
-                target.resultNote = msg;
-                target.updatedAt = new Date().toISOString();
-              }
-            });
-            this.store.logHistory('post', 'Shopee ADB post failed', msg, 'error');
-          } finally {
-            this.activeAdbSerials.delete(targetSerial);
-          }
-          return this.store.getState().posts.find((x) => x.id === id);
+        if (this.postQueue.running && this.postQueue.platform === post.platform) {
+          throw new Error(
+            'กำลังรันคิวทยอยโพสต์อัตโนมัติอยู่ — ระบบป้องกันไม่ให้โพสต์แย่งกัน กรุณารอคิวจบหรือกด "หยุดคิว" ก่อน',
+          );
         }
-
-        // 2. TikTok / Facebook Automated Browser Upload Composer
-        let resultNote = `Marked published at ${new Date().toLocaleTimeString()}.`;
-        if (acct) {
-          const res = await publishVideoViaBrowserSession({
-            accountId: acct.id,
-            platform: post.platform,
-            videoFilePath: vid?.filePath || null,
-            captionText: fullCaption,
-            affiliateLink: post.affiliateLink,
-          });
-          if (res.opened) {
-            resultNote = `เปิดหน้า ${post.platform.toUpperCase()} Studio แล้ว${res.attachedFile ? ' • แนบไฟล์วิดีโออัตโนมัติ' : ''}${res.filledCaption ? ' • กรอกแคปชันแล้ว' : ''}`;
-          }
-        } else if (vid && this.hooks.revealPath && p.revealFile !== false) {
-          await this.hooks.revealPath(vid.filePath);
-        }
-
-        this.store.update((d) => {
-          const target = d.posts.find((x) => x.id === id);
-          if (target) {
-            target.status = 'published';
-            target.resultNote = resultNote;
-            target.updatedAt = new Date().toISOString();
-          }
-          if (vid) {
-            const vTarget = d.videos.find((v) => v.id === vid.id);
-            if (vTarget) vTarget.status = 'posted';
-          }
+        return this.executeSinglePostPublish(id, {
+          autoSubmit: p.autoSubmit !== false,
+          adbDeviceSerial:
+            typeof p.adbDeviceSerial === 'string' && p.adbDeviceSerial ? p.adbDeviceSerial : undefined,
+          revealFile: p.revealFile !== false,
         });
-        this.store.logHistory('post', `Published to ${post.platform}`, post.title);
-        return this.store.getState().posts.find((x) => x.id === id);
       }
 
       case 'posts.delete': {
@@ -1917,6 +2021,291 @@ export class StudioRpcRouter {
         return db.history.slice(0, Number(args.limit || 25));
       default:
         throw new Error(`Unknown MCP tool: ${name}`);
+    }
+  }
+
+  /**
+   * Executes a single post publish cleanly with strict per-clip metadata verification
+   * (auto-repairs missing affiliate link / caption / hashtags strictly from THAT clip's paired product)
+   * and per-device ADB mutex so posts NEVER collide.
+   */
+  private async executeSinglePostPublish(
+    id: string,
+    opts: { autoSubmit?: boolean; adbDeviceSerial?: string; revealFile?: boolean },
+  ): Promise<PostItem | undefined> {
+    const state = this.store.getState();
+    const post = state.posts.find((x) => x.id === id);
+    if (!post) throw new Error('Post not found');
+
+    const acct =
+      state.accounts.find((a) => a.id === post.accountId) ||
+      state.accounts.find((a) => a.platform === post.platform);
+    const vid = state.videos.find((v) => v.id === post.videoId) || null;
+    const resolvedProductId = post.productId || vid?.productId || null;
+    const prod = resolvedProductId
+      ? state.products.find((pr) => pr.id === resolvedProductId) || null
+      : null;
+
+    // Strictly verify & fill THIS clip's own affiliateLink, caption, and hashtags before publishing
+    let verifiedLink = post.affiliateLink.trim() || prod?.affiliateUrl || '';
+    let verifiedCaption = post.caption.trim();
+    let verifiedHashtags = normalizeHashtags(post.hashtags || []);
+    let verifiedFirstComment = post.firstComment.trim();
+
+    if (!verifiedCaption || verifiedHashtags.length === 0) {
+      const gen = await generatePlatformCaption(
+        state.settings.llm,
+        post.platform,
+        prod,
+        post.title || vid?.title || 'Affiliate Clip',
+      );
+      if (!verifiedCaption) verifiedCaption = gen.caption;
+      if (verifiedHashtags.length === 0) verifiedHashtags = normalizeHashtags(gen.hashtags);
+      if (!verifiedFirstComment) verifiedFirstComment = gen.firstComment;
+    }
+
+    // Persist verified per-clip metadata onto the post record so UI matches what gets posted
+    this.store.update((d) => {
+      const target = d.posts.find((x) => x.id === id);
+      if (target) {
+        target.productId = resolvedProductId;
+        target.affiliateLink = verifiedLink;
+        target.caption = verifiedCaption;
+        target.hashtags = verifiedHashtags;
+        target.firstComment = verifiedFirstComment;
+        target.updatedAt = new Date().toISOString();
+      }
+    });
+
+    const fullCaption = [verifiedCaption, verifiedHashtags.join(' ')].filter(Boolean).join('\n');
+
+    // 1. Real Android ADB Posting for Shopee Video
+    if (post.platform === 'shopee') {
+      let targetSerial =
+        opts.adbDeviceSerial || post.adbDeviceSerial || acct?.adbDeviceSerial || '';
+
+      if (!targetSerial) {
+        const scan = await listAdbDevices(this.store);
+        const firstOnline = scan.devices.find((d) => d.state === 'device');
+        if (firstOnline) targetSerial = firstOnline.serial;
+      }
+
+      if (!targetSerial) {
+        const errNote =
+          'ไม่พบมือถือ Android ที่เชื่อมต่อ USB — กรุณาเสียบสาย USB และผูกมือถือที่หน้า บัญชีของฉัน → แท็บมือถือ ก่อนกดโพสต์เลย';
+        this.store.update((d) => {
+          const target = d.posts.find((x) => x.id === id);
+          if (target) {
+            target.status = 'failed';
+            target.resultNote = errNote;
+            target.updatedAt = new Date().toISOString();
+          }
+        });
+        return this.store.getState().posts.find((x) => x.id === id);
+      }
+
+      if (!vid || !fs.existsSync(vid.filePath)) {
+        const errNote = 'ไม่พบไฟล์วิดีโอในเครื่องสำหรับส่งเข้ามือถือ';
+        this.store.update((d) => {
+          const target = d.posts.find((x) => x.id === id);
+          if (target) {
+            target.status = 'failed';
+            target.resultNote = errNote;
+            target.updatedAt = new Date().toISOString();
+          }
+        });
+        return this.store.getState().posts.find((x) => x.id === id);
+      }
+
+      if (this.activeAdbSerials.has(targetSerial)) {
+        throw new Error(
+          `มือถือ ${targetSerial} กำลังดำเนินการโพสต์คลิปอื่นอยู่ กรุณารอให้เสร็จก่อนแล้วค่อยกดโพสต์ใหม่`,
+        );
+      }
+
+      this.activeAdbSerials.add(targetSerial);
+      this.store.update((d) => {
+        const target = d.posts.find((x) => x.id === id);
+        if (target) {
+          target.status = 'publishing';
+          target.adbDeviceSerial = targetSerial;
+          target.adbSteps = [];
+          target.resultNote = `กำลังส่งวิดีโอเข้ามือถือ ${targetSerial}...`;
+          target.updatedAt = new Date().toISOString();
+        }
+      });
+
+      try {
+        const res = await publishShopeeVideoViaAdb(this.store, {
+          serial: targetSerial,
+          videoFilePath: vid.filePath,
+          caption: verifiedCaption,
+          hashtags: verifiedHashtags,
+          affiliateLink: verifiedLink,
+          aiLabel: post.aiLabel !== false,
+          autoSubmit: opts.autoSubmit !== false,
+          onStep: (stepMsg) => {
+            this.store.update((d) => {
+              const target = d.posts.find((x) => x.id === id);
+              if (target) {
+                target.adbSteps = [...(target.adbSteps || []), stepMsg];
+                target.resultNote = stepMsg;
+                target.updatedAt = new Date().toISOString();
+              }
+            });
+          },
+        });
+
+        this.store.update((d) => {
+          const target = d.posts.find((x) => x.id === id);
+          if (target) {
+            target.status = 'published';
+            target.adbSteps = res.steps;
+            target.resultNote = res.summary;
+            target.updatedAt = new Date().toISOString();
+          }
+          const vTarget = d.videos.find((v) => v.id === vid.id);
+          if (vTarget) vTarget.status = 'posted';
+        });
+        this.store.logHistory('post', `Shopee Video ADB (${targetSerial})`, res.summary, 'ok');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.store.update((d) => {
+          const target = d.posts.find((x) => x.id === id);
+          if (target) {
+            target.status = 'failed';
+            target.resultNote = msg;
+            target.updatedAt = new Date().toISOString();
+          }
+        });
+        this.store.logHistory('post', 'Shopee ADB post failed', msg, 'error');
+      } finally {
+        this.activeAdbSerials.delete(targetSerial);
+      }
+      return this.store.getState().posts.find((x) => x.id === id);
+    }
+
+    // 2. TikTok / Facebook Automated Browser Upload Composer
+    this.store.update((d) => {
+      const target = d.posts.find((x) => x.id === id);
+      if (target) {
+        target.status = 'publishing';
+        target.resultNote = `กำลังเปิดหน้าอัปโหลด ${post.platform.toUpperCase()}...`;
+        target.updatedAt = new Date().toISOString();
+      }
+    });
+
+    let resultNote = `Marked published at ${new Date().toLocaleTimeString()}.`;
+    try {
+      if (acct) {
+        const res = await publishVideoViaBrowserSession({
+          accountId: acct.id,
+          platform: post.platform,
+          videoFilePath: vid?.filePath || null,
+          captionText: fullCaption,
+          affiliateLink: verifiedLink,
+        });
+        if (res.opened) {
+          resultNote = `เปิดหน้า ${post.platform.toUpperCase()} Studio แล้ว${res.attachedFile ? ' • แนบไฟล์วิดีโออัตโนมัติ' : ''}${res.filledCaption ? ' • กรอกแคปชัน+แฮชแท็กแล้ว' : ''}`;
+        }
+      } else if (vid && this.hooks.revealPath && opts.revealFile !== false) {
+        await this.hooks.revealPath(vid.filePath);
+      }
+
+      this.store.update((d) => {
+        const target = d.posts.find((x) => x.id === id);
+        if (target) {
+          target.status = 'published';
+          target.resultNote = resultNote;
+          target.updatedAt = new Date().toISOString();
+        }
+        if (vid) {
+          const vTarget = d.videos.find((v) => v.id === vid.id);
+          if (vTarget) vTarget.status = 'posted';
+        }
+      });
+      this.store.logHistory('post', `Published to ${post.platform}`, post.title);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.store.update((d) => {
+        const target = d.posts.find((x) => x.id === id);
+        if (target) {
+          target.status = 'failed';
+          target.resultNote = msg;
+          target.updatedAt = new Date().toISOString();
+        }
+      });
+      this.store.logHistory('post', `Post to ${post.platform} failed`, msg, 'error');
+    }
+    return this.store.getState().posts.find((x) => x.id === id);
+  }
+
+  /**
+   * Strictly sequential background queue runner:
+   * posts ONE clip at a time, waits cooldown between clips so the previous upload finishes cleanly,
+   * never races across devices, and keeps running even if the user navigates between pages!
+   */
+  private async runPostQueueLoop(opts: {
+    autoSubmit: boolean;
+    adbDeviceSerial?: string;
+  }): Promise<void> {
+    try {
+      while (this.postQueue.pendingPostIds.length > 0 && !this.postQueue.cancelRequested) {
+        const nextId = this.postQueue.pendingPostIds.shift()!;
+        const post = this.store.getState().posts.find((x) => x.id === nextId);
+        if (!post || post.status === 'published') continue;
+
+        const stepNum = this.postQueue.completed + this.postQueue.failed + 1;
+        this.postQueue.currentPostId = nextId;
+        this.postQueue.currentPostTitle = post.title;
+        this.postQueue.cooldownRemainingSec = 0;
+        this.postQueue.statusMessage = `🚀 กำลังทยอยโพสต์คิว ${stepNum}/${this.postQueue.total}: ${post.title}`;
+        this.emitQueue();
+
+        try {
+          const result = await this.executeSinglePostPublish(nextId, {
+            autoSubmit: opts.autoSubmit,
+            adbDeviceSerial: opts.adbDeviceSerial,
+            revealFile: false,
+          });
+          if (result?.status === 'published') {
+            this.postQueue.completed += 1;
+          } else {
+            this.postQueue.failed += 1;
+          }
+        } catch {
+          this.postQueue.failed += 1;
+        }
+
+        this.postQueue.currentPostId = null;
+        this.postQueue.currentPostTitle = null;
+        this.emitQueue();
+
+        // Cooldown wait between clips so Shopee finishes uploading Clip #N cleanly before Clip #N+1 starts!
+        if (this.postQueue.pendingPostIds.length > 0 && !this.postQueue.cancelRequested) {
+          const waitSec = this.postQueue.delayBetweenSec;
+          for (let sec = waitSec; sec > 0 && !this.postQueue.cancelRequested; sec--) {
+            this.postQueue.cooldownRemainingSec = sec;
+            this.postQueue.statusMessage = `⏳ พักรอคลิปก่อนหน้าอัปโหลดเสร็จ — เริ่มคิวถัดไปใน ${sec} วินาที (เหลือ ${this.postQueue.pendingPostIds.length} คลิป)`;
+            this.emitQueue();
+            await new Promise((r) => setTimeout(r, 1000));
+          }
+          this.postQueue.cooldownRemainingSec = 0;
+        }
+      }
+    } finally {
+      const summary = this.postQueue.cancelRequested
+        ? `หยุดคิวแล้ว — สำเร็จ ${this.postQueue.completed} / ล้มเหลว ${this.postQueue.failed}`
+        : `จบคิวทยอยโพสต์แล้ว — สำเร็จ ${this.postQueue.completed}/${this.postQueue.total}${this.postQueue.failed > 0 ? ` (ล้มเหลว ${this.postQueue.failed})` : ''}`;
+      this.postQueue.running = false;
+      this.postQueue.cancelRequested = false;
+      this.postQueue.currentPostId = null;
+      this.postQueue.currentPostTitle = null;
+      this.postQueue.cooldownRemainingSec = 0;
+      this.postQueue.statusMessage = summary;
+      this.emitQueue();
+      this.emit({ type: 'toast', payload: { message: summary, tone: this.postQueue.failed > 0 ? 'info' : 'ok' } });
+      this.store.logHistory('post', 'Auto-Post Queue finished', summary, this.postQueue.failed > 0 ? 'error' : 'ok');
     }
   }
 }

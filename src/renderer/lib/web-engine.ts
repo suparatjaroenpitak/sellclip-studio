@@ -1557,6 +1557,123 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
       return post;
     }
 
+    case 'posts.createBatch': {
+      const platform = (p.platform as PostPlatform) || 'shopee';
+      const accountId = typeof p.accountId === 'string' && p.accountId ? p.accountId : null;
+      const rawItems = Array.isArray(p.items) ? (p.items as Array<Record<string, unknown>>) : [];
+      const created: PostItem[] = [];
+      const tagMap: Record<PostPlatform, string[]> = {
+        tiktok: ['#ป้ายยาTikTok', '#รีวิวของดี', '#ของมันต้องมี', '#ปักตะกร้า'],
+        facebook: ['#รีวิวใช้จริง', '#ป้ายยาของดี', '#ReelsTH', '#ช้อปคุ้ม'],
+        shopee: ['#ShopeeVideo', '#ป้ายยาShopee', '#ของดีบอกต่อ', '#ส่งฟรี'],
+      };
+      for (const raw of rawItems) {
+        const videoId = typeof raw.videoId === 'string' && raw.videoId ? raw.videoId : null;
+        const vid = videoId ? db.videos.find((v) => v.id === videoId) || null : null;
+        if (!vid) continue;
+        const resolvedProductId =
+          (typeof raw.productId === 'string' && raw.productId) || vid.productId || null;
+        const prod = resolvedProductId
+          ? db.products.find((pr) => pr.id === resolvedProductId) || null
+          : null;
+        const name = prod?.shortName || prod?.name || vid.title;
+        const priceText = prod?.price ? `${prod.price}฿` : 'ราคาคุ้มมาก';
+        const caption =
+          String(raw.caption || '').trim() ||
+          `ใช้จริงชอบมาก! ${name.slice(0, 34)} แค่ ${priceText} 🔥 กดตะกร้าด้านล่างเก็บโค้ดส่งฟรีได้เลย!`;
+        const hashtags =
+          Array.isArray(raw.hashtags) && raw.hashtags.length
+            ? raw.hashtags.map((h) => (String(h).startsWith('#') ? String(h) : `#${String(h)}`))
+            : tagMap[platform];
+        const link = String(raw.affiliateLink || '').trim() || prod?.affiliateUrl || '';
+        const now = new Date().toISOString();
+        created.push({
+          id: randomId('post'),
+          platform,
+          accountId: (typeof raw.accountId === 'string' && raw.accountId) || accountId,
+          videoId: vid.id,
+          productId: resolvedProductId,
+          title: String(raw.title || prod?.name || vid.title),
+          caption,
+          hashtags,
+          affiliateLink: link,
+          firstComment: link ? `พิกัดสินค้า 👉 ${link}` : '',
+          aiLabel: raw.aiLabel !== undefined ? Boolean(raw.aiLabel) : true,
+          status: 'draft',
+          scheduledAt: null,
+          resultNote: null,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      if (created.length) {
+        db.posts = [...created, ...db.posts];
+        saveDb(db);
+      }
+      return { ok: true, count: created.length, posts: created };
+    }
+
+    case 'posts.update': {
+      const target = db.posts.find((x) => x.id === p.id);
+      if (!target) return null;
+      if (p.caption !== undefined) target.caption = String(p.caption);
+      if (p.hashtags !== undefined && Array.isArray(p.hashtags)) {
+        target.hashtags = p.hashtags.map((h) => (String(h).startsWith('#') ? String(h) : `#${String(h)}`));
+      }
+      if (p.affiliateLink !== undefined) target.affiliateLink = String(p.affiliateLink).trim();
+      if (p.aiLabel !== undefined) target.aiLabel = Boolean(p.aiLabel);
+      target.updatedAt = new Date().toISOString();
+      saveDb(db);
+      return target;
+    }
+
+    case 'posts.queueStatus':
+    case 'posts.stopQueue':
+      return {
+        running: false,
+        cancelRequested: false,
+        platform: null,
+        adbDeviceSerial: null,
+        total: 0,
+        completed: 0,
+        failed: 0,
+        currentPostId: null,
+        currentPostTitle: null,
+        pendingPostIds: [],
+        delayBetweenSec: 30,
+        cooldownRemainingSec: 0,
+        statusMessage: '',
+      };
+
+    case 'posts.startQueue': {
+      const platform = (p.platform as PostPlatform) || 'shopee';
+      const ids = Array.isArray(p.postIds) ? p.postIds.map(String) : [];
+      const targets = db.posts.filter(
+        (x) => x.platform === platform && (ids.length ? ids.includes(x.id) : x.status !== 'published'),
+      );
+      for (const item of targets) {
+        item.status = 'published';
+        item.resultNote = 'Queued in Web Demo (ใช้แอป Desktop Electron เพื่อโพสต์ผ่าน ADB อัตโนมัติ)';
+        item.updatedAt = new Date().toISOString();
+      }
+      saveDb(db);
+      return {
+        running: false,
+        cancelRequested: false,
+        platform,
+        adbDeviceSerial: null,
+        total: targets.length,
+        completed: targets.length,
+        failed: 0,
+        currentPostId: null,
+        currentPostTitle: null,
+        pendingPostIds: [],
+        delayBetweenSec: Number(p.delayBetweenSec ?? 30),
+        cooldownRemainingSec: 0,
+        statusMessage: `ดำเนินการครบ ${targets.length} คลิป (Web Demo)`,
+      };
+    }
+
     case 'posts.publish': {
       const post = db.posts.find((x) => x.id === p.id);
       if (!post) throw new Error('Post not found');

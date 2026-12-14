@@ -249,39 +249,112 @@ export async function generateCreativePromptAndScript(
   };
 }
 
+export function normalizeHashtags(raw: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const cleaned = item.trim().replace(/^#+/, '').replace(/\s+/g, '');
+    if (!cleaned) continue;
+    const tag = `#${cleaned}`;
+    const key = tag.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(tag);
+    }
+  }
+  return out;
+}
+
+export function formatShopeeCaptionWithHashtags(
+  caption: string,
+  hashtags: string[],
+  maxLen = 150,
+): string {
+  const cleanCaption = caption.replace(/\s+/g, ' ').trim();
+  const normalizedTags = normalizeHashtags(hashtags);
+
+  // Also avoid duplicating hashtags that are already inside caption
+  const captionLower = cleanCaption.toLowerCase();
+  const extraTags = normalizedTags.filter((t) => !captionLower.includes(t.toLowerCase()));
+
+  if (!extraTags.length) {
+    return cleanCaption.slice(0, maxLen).trim();
+  }
+
+  // Reserve room for hashtags FIRST so hashtags are NEVER chopped off!
+  const keptTags: string[] = [];
+  let tagLen = 0;
+  const maxTagBudget = Math.min(72, Math.floor(maxLen * 0.52));
+  for (const tag of extraTags) {
+    const added = (keptTags.length ? 1 : 0) + tag.length;
+    if (tagLen + added <= maxTagBudget || keptTags.length < 2) {
+      keptTags.push(tag);
+      tagLen += added;
+    }
+  }
+  const tagLine = keptTags.join(' ');
+  const captionBudget = Math.max(20, maxLen - tagLine.length - 1);
+
+  if (!cleanCaption) return tagLine.slice(0, maxLen);
+
+  let fittedCaption = cleanCaption;
+  if (fittedCaption.length > captionBudget) {
+    const sliced = fittedCaption.slice(0, Math.max(10, captionBudget - 1)).trim();
+    const lastSpace = sliced.lastIndexOf(' ');
+    fittedCaption = (lastSpace > captionBudget * 0.6 ? sliced.slice(0, lastSpace) : sliced).trim();
+  }
+  return `${fittedCaption} ${tagLine}`.trim().slice(0, maxLen);
+}
+
+function inferCategoryHashtag(product: ProductItem | null, title: string): string {
+  const hay = `${product?.category || ''} ${product?.name || ''} ${title}`.toLowerCase();
+  if (/ความงาม|บิวตี้|beauty|สเปรย์|เมคอัพ|เซรั่ม|ครีม|ลิป|กันแดด|เครื่องสำอาง/.test(hay)) return '#ป้ายยาบิวตี้';
+  if (/แฟชั่น|เสื้อ|กางเกง|รองเท้า|กระเป๋า|fashion/.test(hay)) return '#แฟชั่นบอกต่อ';
+  if (/อาหาร|ขนม|เครื่องดื่ม|กาแฟ|food/.test(hay)) return '#อร่อยบอกต่อ';
+  if (/แกดเจ็ต|gadget|ไอที|มือถือ|พาวเวอร์|ไวไฟ|หูฟัง|โน๊ตบุ๊ค|แบต|โซลาร์/.test(hay)) return '#แกดเจ็ตน่าใช้';
+  if (/แคมป์|เก้าอี้|บ้าน|ครัว|เครื่องใช้|home|living/.test(hay)) return '#ของใช้ในบ้าน';
+  return '#ของมันต้องมี';
+}
+
 export async function generatePlatformCaption(
   config: LlmConfig,
   platform: PostPlatform,
   product: ProductItem | null,
   videoTitle: string,
 ): Promise<{ caption: string; hashtags: string[]; firstComment: string; usedLlm: boolean }> {
-  const name = product?.shortName || product?.name || videoTitle;
-  const priceText = product?.price ? `${product.price} บาท` : 'ราคาคุ้มมาก';
-  const point1 = product?.sellingPoints?.[0] || 'ใช้ดีจริงจนต้องบอกต่อ';
-  const point2 = product?.sellingPoints?.[1] || 'คุ้มเกินราคา';
+  const rawName = (product?.shortName || product?.name || videoTitle).replace(/\s+/g, ' ').trim();
+  const shortShopeeName = rawName.length > 34 ? `${rawName.slice(0, 33).trim()}…` : rawName;
+  const priceText = product?.price ? `${product.price}฿` : 'ราคาคุ้มมาก';
+  const point1 = (product?.sellingPoints?.[0] || 'ใช้ดีจริงจนต้องบอกต่อ').trim();
+  const point2 = (product?.sellingPoints?.[1] || 'คุ้มเกินราคา').trim();
+  const catTag = inferCategoryHashtag(product, videoTitle);
 
   const platformTagMap: Record<PostPlatform, string[]> = {
-    tiktok: ['#ป้ายยาTikTok', '#รีวิวของดี', '#ของมันต้องมี', '#ปักตะกร้า', '#TikTokShopTH'],
-    facebook: ['#รีวิวใช้จริง', '#ป้ายยาของดี', '#โปรเด็ด', '#ReelsTH', '#ช้อปคุ้ม'],
-    shopee: ['#ShopeeVideo', '#ป้ายยาShopee', '#ของดีบอกต่อ', '#รีวิวช้อปปี้', '#ส่งฟรี'],
+    tiktok: ['#ป้ายยาTikTok', catTag, '#รีวิวของดี', '#ปักตะกร้า', '#TikTokShopTH'],
+    facebook: ['#รีวิวใช้จริง', catTag, '#ป้ายยาของดี', '#ReelsTH', '#ช้อปคุ้ม'],
+    shopee: ['#ShopeeVideo', '#ป้ายยาShopee', catTag, '#ของดีบอกต่อ'],
   };
 
   const fallbackCaption =
     platform === 'tiktok'
-      ? `ป้ายยาแรงมาก! ${name} แค่ ${priceText} ✨ ${point1} + ${point2} กดตะกร้าเหลืองซ้ายล่างได้เลยก่อนของหมด!`
+      ? `ป้ายยาแรงมาก! ${rawName} แค่ ${priceText} ✨ ${point1} + ${point2} กดตะกร้าเหลืองซ้ายล่างได้เลยก่อนของหมด!`
       : platform === 'shopee'
-        ? `ใช้จริงแล้วชอบมาก ${name} (${priceText}) 🔥 ${point1} คุ้มสุดๆ กดส้มด้านล่างเก็บโค้ดส่งฟรีได้เลย!`
-        : `รีวิวตรงไปตรงมา ${name} ราคา ${priceText} 💡 ${point1} และ ${point2} ใครกำลังหาอยู่แปะพิกัดไว้ในคอมเมนต์แรกนะครับ`;
+        ? `ใช้จริงชอบมาก! ${shortShopeeName} แค่ ${priceText} 🔥 กดตะกร้าส้มด้านล่างเก็บโค้ดส่งฟรีได้เลย!`
+        : `รีวิวตรงไปตรงมา ${rawName} ราคา ${priceText} 💡 ${point1} และ ${point2} ใครกำลังหาอยู่แปะพิกัดไว้ในคอมเมนต์แรกนะครับ`;
 
   const fallbackComment = product?.affiliateUrl
     ? `พิกัดสินค้าอยู่ตรงนี้ครับ 👉 ${product.affiliateUrl}`
     : `สนใจดูพิกัดและโปรล่าสุดได้ที่ลิงก์หน้าโปรไฟล์ครับ`;
 
   try {
+    const shopeeRule =
+      platform === 'shopee'
+        ? ' CRITICAL for shopee: keep "caption" concise (<= 85 Thai characters) and "hashtags" to 4 tags so caption + hashtags ALWAYS fit inside Shopee Video 150-character limit without cutting off.'
+        : '';
     const raw = await callLlmText(
       config,
-      `You are a Thai affiliate copywriter for ${platform}. Return strictly JSON with keys: "caption" (punchy Thai caption), "hashtags" (array of 5 Thai/English hashtags starting with #), "firstComment" (engaging pinned comment with CTA).`,
-      `Platform: ${platform}\nProduct: ${name}\nPrice: ${priceText}\nPoints: ${point1}; ${point2}\nAffiliate URL: ${product?.affiliateUrl || 'N/A'}`,
+      `You are a Thai affiliate copywriter for ${platform}. Return strictly JSON with keys: "caption" (punchy Thai caption specifically for this exact product), "hashtags" (array of 4-5 relevant Thai/English hashtags starting with #), "firstComment" (engaging pinned comment with CTA).${shopeeRule}`,
+      `Platform: ${platform}\nProduct: ${rawName}\nCategory: ${product?.category || 'General'}\nPrice: ${priceText}\nPoints: ${point1}; ${point2}\nAffiliate URL: ${product?.affiliateUrl || 'N/A'}`,
     );
     if (raw) {
       const jsonMatch = raw.match(/\{[\s\S]*\}/);
@@ -292,10 +365,15 @@ export async function generatePlatformCaption(
           firstComment?: string;
         };
         if (parsed.caption) {
+          const tags = normalizeHashtags(
+            Array.isArray(parsed.hashtags) && parsed.hashtags.length
+              ? parsed.hashtags
+              : platformTagMap[platform],
+          );
           return {
-            caption: parsed.caption,
-            hashtags: Array.isArray(parsed.hashtags) && parsed.hashtags.length ? parsed.hashtags : platformTagMap[platform],
-            firstComment: parsed.firstComment || fallbackComment,
+            caption: parsed.caption.trim(),
+            hashtags: tags.length ? tags : platformTagMap[platform],
+            firstComment: parsed.firstComment?.trim() || fallbackComment,
             usedLlm: true,
           };
         }
@@ -307,7 +385,7 @@ export async function generatePlatformCaption(
 
   return {
     caption: fallbackCaption,
-    hashtags: platformTagMap[platform],
+    hashtags: normalizeHashtags(platformTagMap[platform]),
     firstComment: fallbackComment,
     usedLlm: false,
   };
