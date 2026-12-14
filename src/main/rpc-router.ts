@@ -339,8 +339,8 @@ export class StudioRpcRouter {
     if (this.linkRefreshState.running) {
       return { ...this.linkRefreshState };
     }
-    // Polite yield when scheduled run overlaps with active ADB post (retry next tick or user can trigger manually)
-    if (isScheduled && this.activeAdbSerials.size > 0) {
+    // Polite yield when scheduled run overlaps with active Automation or ADB post (retry in 2m)
+    if (isScheduled && (this.activeAdbSerials.size > 0 || this.automationState.running)) {
       this.linkRefreshState.nextRunAt = new Date(Date.now() + 120_000).toISOString();
       this.emitLinkRefresh();
       return { ...this.linkRefreshState };
@@ -382,6 +382,21 @@ export class StudioRpcRouter {
     );
     store.subscribe(() => {
       this.emit({ type: 'db-changed', payload: { at: Date.now() } });
+    });
+    // Recover any stale in-flight posts/generations left over from an earlier abrupt app exit
+    store.update((d) => {
+      for (const po of d.posts) {
+        if (po.status === 'publishing') {
+          po.status = 'failed';
+          po.resultNote = 'หยุดค้างจากการปิดโปรแกรมรอบก่อน — สามารถกดโพสต์ใหม่ได้';
+        }
+      }
+      for (const g of d.generations) {
+        if (g.status === 'running' || g.status === 'queued') {
+          g.status = 'failed';
+          g.errorMessage = 'หยุดค้างจากการปิดโปรแกรมรอบก่อน';
+        }
+      }
     });
     this.scheduleLinkAutoRefresh();
     this.startAutomationScheduler();
@@ -2882,76 +2897,109 @@ export class StudioRpcRouter {
         );
 
         let createdVideoId: string | null = null;
-        try {
-          const genJob = (await this.dispatch('generations.create', {
-            productId: prod.id,
-            presenterId: chosenPresenter?.id || null,
-            styleId: chosenStyle?.id || null,
-            watermarkId: cfg.watermarkId || null,
-            accountId: aiVideoAcct,
-            imageEngine: cfg.videoEngine === 'local_motion' ? 'none' : cfg.imageEngine,
-            imageAccountId: aiImageAcct,
-            videoAccountId: aiVideoAcct,
-            engine: cfg.videoEngine,
-            aspectRatio: cfg.aspectRatio,
-            durationSec: cfg.durationSec,
-            timeoutMinutes: cfg.timeoutMinutes,
-            noLaugh: cfg.noLaugh,
-            autoEdit: false,
-            count: 1,
-          })) as GenerationJob | undefined;
-
-          if (!genJob?.id) {
-            throw new Error('ไม่สามารถสร้างงานวิดีโอได้');
-          }
-          this.activeAutomationJobId = genJob.id;
-
-          // Wait until generation completes (handles async Meta.ai / Google Flow cleanly!)
-          const deadline = Date.now() + (cfg.timeoutMinutes + 3) * 60_000;
-          let lastStage = '';
-          let finishedJob: GenerationJob | undefined = genJob;
-
-          while (Date.now() < deadline) {
-            finishedJob = this.store.getState().generations.find((g) => g.id === genJob.id);
-            if (!finishedJob) break;
-            if (finishedJob.stageMessage && finishedJob.stageMessage !== lastStage) {
-              lastStage = finishedJob.stageMessage;
-              this.automationState.statusMessage = `🎬 [${i + 1}/${pickedProducts.length}] ${finishedJob.stageMessage}`;
-              this.emitAutomation();
-            }
-            if (
-              finishedJob.status === 'completed' ||
-              finishedJob.status === 'failed' ||
-              finishedJob.status === 'cancelled'
-            ) {
-              break;
-            }
-            if (this.automationState.stopRequested) {
-              await this.dispatch('generations.cancel', { id: genJob.id }).catch(() => {});
-              break;
-            }
-            await new Promise((r) => setTimeout(r, 2500));
-          }
-          this.activeAutomationJobId = null;
-
+        const maxGenAttempts = 2;
+        for (let genTry = 1; genTry <= maxGenAttempts; genTry++) {
           if (this.automationState.stopRequested) break;
-          if (!finishedJob || finishedJob.status !== 'completed' || !finishedJob.outputVideoIds?.length) {
-            throw new Error(finishedJob?.errorMessage || 'สร้างวิดีโอไม่สำเร็จในรอบนี้');
+          try {
+            if (genTry > 1) {
+              this.pushAutomationLog(
+                `🔄 [${i + 1}/${pickedProducts.length}] ลองสร้างวิดีโอใหม่ให้อัตโนมัติ (ครั้งที่ ${genTry}/${maxGenAttempts})...`,
+              );
+            }
+            const genJob = (await this.dispatch('generations.create', {
+              productId: prod.id,
+              presenterId: chosenPresenter?.id || null,
+              styleId: chosenStyle?.id || null,
+              watermarkId: cfg.watermarkId || null,
+              accountId: aiVideoAcct,
+              imageEngine: cfg.videoEngine === 'local_motion' ? 'none' : cfg.imageEngine,
+              imageAccountId: aiImageAcct,
+              videoAccountId: aiVideoAcct,
+              engine: cfg.videoEngine,
+              aspectRatio: cfg.aspectRatio,
+              durationSec: cfg.durationSec,
+              timeoutMinutes: cfg.timeoutMinutes,
+              noLaugh: cfg.noLaugh,
+              autoEdit: false,
+              count: 1,
+            })) as GenerationJob | undefined;
+
+            if (!genJob?.id) {
+              throw new Error('ไม่สามารถสร้างงานวิดีโอได้');
+            }
+            this.activeAutomationJobId = genJob.id;
+
+            // Wait until generation completes (handles async Meta.ai / Google Flow cleanly!)
+            const deadline = Date.now() + (cfg.timeoutMinutes + 3) * 60_000;
+            let lastStage = '';
+            let finishedJob: GenerationJob | undefined = genJob;
+
+            while (Date.now() < deadline) {
+              finishedJob = this.store.getState().generations.find((g) => g.id === genJob.id);
+              if (!finishedJob) break;
+              if (finishedJob.stageMessage && finishedJob.stageMessage !== lastStage) {
+                lastStage = finishedJob.stageMessage;
+                this.automationState.statusMessage = `🎬 [${i + 1}/${pickedProducts.length}] ${finishedJob.stageMessage}`;
+                this.emitAutomation();
+              }
+              if (
+                finishedJob.status === 'completed' ||
+                finishedJob.status === 'failed' ||
+                finishedJob.status === 'cancelled'
+              ) {
+                break;
+              }
+              if (this.automationState.stopRequested) {
+                await this.dispatch('generations.cancel', { id: genJob.id }).catch(() => {});
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 2500));
+            }
+            this.activeAutomationJobId = null;
+
+            if (this.automationState.stopRequested) break;
+            if (!finishedJob || finishedJob.status !== 'completed' || !finishedJob.outputVideoIds?.length) {
+              throw new Error(finishedJob?.errorMessage || 'สร้างวิดีโอไม่สำเร็จในรอบนี้');
+            }
+            createdVideoId = finishedJob.outputVideoIds[0];
+            this.pushAutomationLog(`✓ [${i + 1}/${pickedProducts.length}] สร้างวิดีโอเสร็จแล้ว (${createdVideoId})`);
+            break;
+          } catch (err) {
+            this.activeAutomationJobId = null;
+            const errMsg = err instanceof Error ? err.message : String(err);
+            if (genTry < maxGenAttempts && !this.automationState.stopRequested) {
+              this.pushAutomationLog(
+                `⚠️ [${i + 1}/${pickedProducts.length}] สร้างวิดีโอครั้งที่ ${genTry} ล้มเหลว (${errMsg}) — พัก 8 วิ แล้วลองใหม่อัตโนมัติ...`,
+              );
+              for (let s = 8; s > 0 && !this.automationState.stopRequested; s--) {
+                this.automationState.statusMessage = `⏳ พัก ${s} วิ ก่อนลองสร้างคลิป #${i + 1} ใหม่...`;
+                this.emitAutomation();
+                await new Promise((r) => setTimeout(r, 1000));
+              }
+            } else {
+              this.pushAutomationLog(
+                `⚠️ [${i + 1}/${pickedProducts.length}] สร้างวิดีโอล้มเหลวหลังลอง ${genTry} ครั้ง: ${errMsg}`,
+              );
+            }
           }
-          createdVideoId = finishedJob.outputVideoIds[0];
-          this.pushAutomationLog(`✓ [${i + 1}/${pickedProducts.length}] สร้างวิดีโอเสร็จแล้ว (${createdVideoId})`);
-        } catch (err) {
-          this.activeAutomationJobId = null;
+        }
+
+        if (this.automationState.stopRequested) break;
+        if (!createdVideoId) {
           clipsFailed++;
-          this.pushAutomationLog(
-            `⚠️ [${i + 1}/${pickedProducts.length}] สร้างวิดีโอล้มเหลว: ${err instanceof Error ? err.message : String(err)}`,
-          );
+          // Always breathe 10s between consecutive clips even after failure so Meta.ai session resets cleanly!
+          if (i < pickedProducts.length - 1 && !this.automationState.stopRequested) {
+            this.automationState.phase = 'cooldown';
+            for (let sec = 10; sec > 0 && !this.automationState.stopRequested; sec--) {
+              this.automationState.statusMessage = `⏳ พัก ${sec} วิ ก่อนเริ่มคลิปถัดไป (${i + 2}/${pickedProducts.length})...`;
+              this.emitAutomation();
+              await new Promise((r) => setTimeout(r, 1000));
+            }
+          }
           continue;
         }
 
-        if (this.automationState.stopRequested || !createdVideoId) break;
-
-        // Stage 3 & 4: Create 1:1 Post & Publish to each selected target platform sequentially!
+        // Stage 3 & 4: Create 1:1 Post & Publish to each selected target platform sequentially (with 1x auto-retry)!
         let postedAnyPlatform = false;
         for (const plat of cfg.platforms) {
           if (this.automationState.stopRequested) break;
@@ -2986,25 +3034,53 @@ export class StudioRpcRouter {
           })) as PostItem;
 
           this.automationState.phase = 'posting';
-          this.pushAutomationLog(
-            `🚀 [${i + 1}/${pickedProducts.length}] กำลังโพสต์ขึ้น ${plat.toUpperCase()} (${freshProd.shortName || freshProd.name.slice(0, 28)})...`,
-          );
+          let postPublished = false;
+          let lastPostNote = '';
+          const maxPostAttempts = 2;
 
-          const pubRes = await this.executeSinglePostPublish(post.id, {
-            autoSubmit: cfg.autoSubmit,
-            disableWhatsappShare: cfg.disableWhatsappShare,
-            adbDeviceSerial: cfg.adbDeviceSerial || undefined,
-            revealFile: false,
-          });
+          for (let postTry = 1; postTry <= maxPostAttempts; postTry++) {
+            if (this.automationState.stopRequested) break;
+            if (postTry === 1) {
+              this.pushAutomationLog(
+                `🚀 [${i + 1}/${pickedProducts.length}] กำลังโพสต์ขึ้น ${plat.toUpperCase()} (${freshProd.shortName || freshProd.name.slice(0, 28)})...`,
+              );
+            } else {
+              this.pushAutomationLog(
+                `🔄 [${i + 1}/${pickedProducts.length}] ลองโพสต์ขึ้น ${plat.toUpperCase()} ใหม่อัตโนมัติ (ครั้งที่ ${postTry}/${maxPostAttempts})...`,
+              );
+            }
 
-          if (pubRes?.status === 'published') {
-            postedAnyPlatform = true;
+            const pubRes = await this.executeSinglePostPublish(post.id, {
+              autoSubmit: cfg.autoSubmit,
+              disableWhatsappShare: cfg.disableWhatsappShare,
+              adbDeviceSerial: cfg.adbDeviceSerial || undefined,
+              revealFile: false,
+            });
+
+            if (pubRes?.status === 'published') {
+              postPublished = true;
+              postedAnyPlatform = true;
+              this.pushAutomationLog(
+                `✅ [${i + 1}/${pickedProducts.length}] โพสต์ลง ${plat.toUpperCase()} สำเร็จ!`,
+              );
+              break;
+            }
+            lastPostNote = pubRes?.resultNote || 'ไม่ทราบสาเหตุ';
+            if (postTry < maxPostAttempts && !this.automationState.stopRequested) {
+              this.pushAutomationLog(
+                `⚠️ [${i + 1}/${pickedProducts.length}] โพสต์ครั้งที่ ${postTry} ไม่สำเร็จ (${lastPostNote}) — พัก 6 วิ แล้วลองใหม่...`,
+              );
+              for (let s = 6; s > 0 && !this.automationState.stopRequested; s--) {
+                this.automationState.statusMessage = `⏳ พัก ${s} วิ ก่อนลองโพสต์คลิป #${i + 1} ใหม่...`;
+                this.emitAutomation();
+                await new Promise((r) => setTimeout(r, 1000));
+              }
+            }
+          }
+
+          if (!postPublished && !this.automationState.stopRequested) {
             this.pushAutomationLog(
-              `✅ [${i + 1}/${pickedProducts.length}] โพสต์ลง ${plat.toUpperCase()} สำเร็จ!`,
-            );
-          } else {
-            this.pushAutomationLog(
-              `⚠️ [${i + 1}/${pickedProducts.length}] โพสต์ลง ${plat.toUpperCase()} ไม่สำเร็จ: ${pubRes?.resultNote || 'ไม่ทราบสาเหตุ'}`,
+              `⚠️ [${i + 1}/${pickedProducts.length}] โพสต์ลง ${plat.toUpperCase()} ไม่สำเร็จ: ${lastPostNote}`,
             );
           }
         }
@@ -3012,10 +3088,11 @@ export class StudioRpcRouter {
         if (postedAnyPlatform) clipsPosted++;
         else clipsFailed++;
 
-        // Cooldown before next clip in the same run
+        // Cooldown before next clip in the same run (minimum 12s so phone upload + Meta.ai settle cleanly!)
+        const nextDelaySec = Math.max(12, cfg.delayBetweenPostsSec || 12);
         if (i < pickedProducts.length - 1 && !this.automationState.stopRequested) {
           this.automationState.phase = 'cooldown';
-          for (let sec = cfg.delayBetweenPostsSec; sec > 0 && !this.automationState.stopRequested; sec--) {
+          for (let sec = nextDelaySec; sec > 0 && !this.automationState.stopRequested; sec--) {
             this.automationState.statusMessage = `⏳ พักรอ ${sec} วิ ก่อนเริ่มสร้างและโพสต์คลิปถัดไป (${i + 2}/${pickedProducts.length})...`;
             this.emitAutomation();
             await new Promise((r) => setTimeout(r, 1000));

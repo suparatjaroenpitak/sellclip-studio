@@ -164,8 +164,10 @@ async function waitForComposerReady(
   maxWaitMs = 180_000,
 ): Promise<boolean> {
   const started = Date.now();
+  let tick = 0;
   while (Date.now() - started < maxWaitMs) {
     if (isCancelled() || win.isDestroyed()) return false;
+    tick++;
     try {
       const ready = await win.webContents.executeJavaScript(
         `(() => {
@@ -197,6 +199,13 @@ async function waitForComposerReady(
         true,
       );
       if (ready) return true;
+      // On Meta.ai, if composer is hidden behind an image lightbox or suggestion dialog, dismiss it!
+      if (provider === 'meta_ai' && tick >= 3 && tick % 3 === 0) {
+        await dismissMetaPopups(win);
+        if (tick % 6 === 0) {
+          await trustedPressEscape(win);
+        }
+      }
     } catch {
       // page navigating
     }
@@ -1622,15 +1631,48 @@ export async function runAiBrowserGeneration(
 
   let manualAction: 'USE_LATEST_IMAGE' | 'USE_LATEST_VIDEO' | null = null;
   let generatedImagePath: string | null = null;
+  let activeWebRequestSession: import('electron').Session | null = null;
+  let generationSucceeded = false;
   const winState: { win: import('electron').BrowserWindow | null; partition: string } = {
     win: null,
     partition: '',
+  };
+
+  const loadUrlWithRetry = async (
+    win: import('electron').BrowserWindow,
+    url: string,
+    providerHostRe: RegExp,
+  ) => {
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (req.isCancelled() || win.isDestroyed()) {
+        throw new Error('ยกเลิกการสร้างวิดีโอ');
+      }
+      try {
+        await win.loadURL(url);
+        return;
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        // Harmless redirect abort when page already landed on target site (e.g. meta.ai redirect)
+        const currentUrl = !win.isDestroyed() ? win.webContents.getURL() : '';
+        if (/ERR_ABORTED/i.test(msg) && providerHostRe.test(currentUrl)) {
+          await sleep(1200);
+          return;
+        }
+        if (attempt < 2) {
+          await sleep(1800 + attempt * 1200);
+        }
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || `โหลดหน้า ${url} ไม่สำเร็จ`));
   };
 
   const openOrSwitchWindow = async (provider: 'meta_ai' | 'google_flow', acctId: string | null) => {
     const plat: PlatformId = provider;
     const partition = `persist:sellclip-acct-${acctId || provider}`;
     const targetUrl = PLATFORM_LOGIN_URLS[plat].studio;
+    const hostRe = provider === 'meta_ai' ? /meta\.ai/i : /labs\.google|google\.com/i;
 
     if (winState.win && !winState.win.isDestroyed() && winState.partition === partition) {
       if (winState.win.isMinimized()) winState.win.restore();
@@ -1641,6 +1683,7 @@ export async function runAiBrowserGeneration(
 
     if (winState.win && !winState.win.isDestroyed()) {
       winState.win.close();
+      await sleep(300);
     }
 
     const win = new electron.BrowserWindow({
@@ -1667,9 +1710,11 @@ export async function runAiBrowserGeneration(
 
     winState.win = win;
     winState.partition = partition;
-    await win.loadURL(targetUrl);
-    win.show();
-    win.focus();
+    await loadUrlWithRetry(win, targetUrl, hostRe);
+    if (!win.isDestroyed()) {
+      win.show();
+      win.focus();
+    }
     return { win, sess: electron.session.fromPartition(partition) };
   };
 
@@ -1895,6 +1940,7 @@ export async function runAiBrowserGeneration(
         }
       }
     };
+    activeWebRequestSession = vidSess;
     vidSess.webRequest.onResponseStarted(
       { urls: ['https://*/*'] },
       onWebResp,
@@ -2003,7 +2049,33 @@ export async function runAiBrowserGeneration(
 
       if (animCoords) {
         await trustedClickAt(vidWin, animCoords.x, animCoords.y);
-        triggeredInPlaceAnimate = true;
+        await sleep(3600);
+        // Verify that clicking Animate ACTUALLY started video generation (Stop/Generating/Video appeared)!
+        // If not (e.g. button only opened a sub-panel or was ignored), fall back to submitting fullVideoPrompt!
+        const animateActuallyStarted = Boolean(
+          await vidWin.webContents
+            .executeJavaScript(
+              `((baseVids) => {
+                const base = new Set(baseVids);
+                const hasNewVid = Array.from(document.querySelectorAll('video')).some((v) => {
+                  const s = v.currentSrc || v.src || v.querySelector('source')?.src || '';
+                  return s && !base.has(s);
+                });
+                if (hasNewVid) return true;
+                const stopBtn = Array.from(document.querySelectorAll('button, [role="button"]')).some((b) => {
+                  if (b.closest?.('#sellclip-ai-hud')) return false;
+                  const r = b.getBoundingClientRect();
+                  return r.width >= 12 && r.height >= 12 && /stop|หยุด/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || ''));
+                });
+                if (stopBtn) return true;
+                const txt = document.body?.innerText || '';
+                return /กำลังสร้างวิดีโอ|generating video|animating/i.test(txt.slice(-1600));
+              })(${JSON.stringify(vidBaseline.videos)})`,
+              true,
+            )
+            .catch(() => false),
+        );
+        triggeredInPlaceAnimate = animateActuallyStarted;
       }
     }
 
@@ -2045,6 +2117,8 @@ export async function runAiBrowserGeneration(
     manualAction = null;
     let foundVideoUrl = '';
     let vidPollTick = 0;
+    let stage3Retried = false;
+    let stage3RetryAt = 0;
 
     while (Date.now() - videoStart < maxVideoMs) {
       if (req.isCancelled() || vidWin.isDestroyed()) {
@@ -2061,6 +2135,19 @@ export async function runAiBrowserGeneration(
         if (vidPollTick === 1 || vidPollTick === 3 || vidPollTick % 5 === 0) {
           await ensureInsideActiveMetaChat(vidWin, beforeVidSidebar, fullVideoPrompt);
         }
+        // Keep main chat container scrolled to the bottom every tick so lazy <video> mounts & plays
+        await vidWin.webContents
+          .executeJavaScript(
+            `(() => {
+              const scrollers = Array.from(document.querySelectorAll('main, [role="main"], div')).filter((el) => {
+                const r = el.getBoundingClientRect();
+                return r.left > 240 && r.width > 400 && r.height > 300 && el.scrollHeight > el.clientHeight + 80;
+              });
+              for (const s of scrollers.slice(-3)) s.scrollTop = s.scrollHeight;
+            })()`,
+            true,
+          )
+          .catch(() => {});
       }
       const elapsedSec = Math.round((Date.now() - videoStart) / 1000);
       const pct = Math.min(88, 62 + Math.round((elapsedSec / Math.max(60, maxVideoMs / 1000)) * 25));
@@ -2126,6 +2213,63 @@ export async function runAiBrowserGeneration(
         await sleep(2500);
         foundVideoUrl = candidateVideo;
         break;
+      }
+
+      // Backup detection: if passive network sniffer captured a fresh full MP4 after 18s while <video> was lazy
+      if (!candidateVideo && elapsedSec >= 18) {
+        const freshCaptured = capturedMp4Urls.find((u) => !vidBaseline.videos.includes(u) && /\.mp4/i.test(u));
+        if (freshCaptured) {
+          await sleep(3500);
+          foundVideoUrl = freshCaptured;
+          break;
+        }
+      }
+
+      // Stage 3 self-healing on Meta.ai: detect "คำขอถูกหยุด" / failure OR 50s idle stall (no spinner, no video)!
+      if (req.videoEngine === 'meta_ai' && elapsedSec >= 14) {
+        const stage3Health = (await vidWin.webContents
+          .executeJavaScript(
+            `(() => {
+              const stopBtn = Array.from(document.querySelectorAll('button, [role="button"]')).some((b) => {
+                if (b.closest?.('#sellclip-ai-hud')) return false;
+                const r = b.getBoundingClientRect();
+                return r.width >= 12 && r.height >= 12 && /stop|หยุด/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || ''));
+              });
+              const tail = (document.body?.innerText || '').slice(-1400);
+              const isGenerating = stopBtn || /กำลังสร้างวิดีโอ|กำลังสร้าง|generating|animating/i.test(tail);
+              const isStopped = /คำขอถูกหยุด|request was stopped|something went wrong|ไม่สามารถสร้างวิดีโอ|couldn't generate|unable to generate/i.test(tail);
+              return { isGenerating, isStopped };
+            })()`,
+            true,
+          )
+          .catch(() => ({ isGenerating: true, isStopped: false }))) as {
+          isGenerating: boolean;
+          isStopped: boolean;
+        };
+
+        const sinceRetrySec = stage3RetryAt ? Math.round((Date.now() - stage3RetryAt) / 1000) : 999;
+
+        if (!stage3Retried && (stage3Health.isStopped || (elapsedSec >= 50 && !stage3Health.isGenerating))) {
+          stage3Retried = true;
+          stage3RetryAt = Date.now();
+          req.onProgress(
+            3,
+            64,
+            'Meta.ai ยังไม่เริ่มสร้างวิดีโอ — กำลังส่งคำสั่งสร้างวิดีโอซ้ำให้อัตโนมัติ...',
+            generatedImagePath || undefined,
+          );
+          await dismissMetaPopups(vidWin);
+          const retryPrompt = `สร้างวิดีโอสั้นแนวตั้ง ${req.aspectRatio} ความยาว ${req.durationSec} วินาที จากภาพที่สร้างด้านบน ให้ภาพเคลื่อนไหวอย่างเป็นธรรมชาติและสมจริง${noLaughClause}`;
+          await fillPromptAndSubmit(vidWin, retryPrompt);
+          await sleep(3000);
+          await ensureInsideActiveMetaChat(vidWin, beforeVidSidebar, retryPrompt);
+          continue;
+        }
+
+        // Already retried once and Meta.ai still stopped/refused -> fail fast instead of hanging 8 minutes!
+        if (stage3Retried && sinceRetrySec >= 18 && stage3Health.isStopped) {
+          throw new Error('Meta.ai หยุดการสร้างวิดีโอ ("คำขอถูกหยุด") — ระบบจะเริ่มใหม่ให้อัตโนมัติ');
+        }
       }
 
       await sleep(3000);
@@ -2204,6 +2348,7 @@ export async function runAiBrowserGeneration(
       );
     }
 
+    generationSucceeded = true;
     await vidWin.webContents
       .executeJavaScript(
         makeHudScript('✅ สร้างวิดีโอและบันทึกลงคลัง SellClip เรียบร้อย!', path.basename(savedFinalPath), 'video'),
@@ -2216,16 +2361,27 @@ export async function runAiBrowserGeneration(
       generatedImagePath,
     };
   } finally {
-    // Close the browser window cleanly after saving or cancelling so multi-product batches never pile up stale windows
+    // Always detach scoped network listener (even on error/cancel) so consecutive Automation clips never leak hooks!
+    if (activeWebRequestSession) {
+      try {
+        activeWebRequestSession.webRequest.onResponseStarted(null);
+      } catch {
+        // ignore
+      }
+      activeWebRequestSession = null;
+    }
+    // Close the browser window synchronously BEFORE returning so Clip #2 never collides with Clip #1's window!
     if (winState.win && !winState.win.isDestroyed()) {
       const wToClose = winState.win;
-      if (req.isCancelled()) {
-        wToClose.close();
-      } else {
-        setTimeout(() => {
-          if (!wToClose.isDestroyed()) wToClose.close();
-        }, 1800);
+      if (generationSucceeded && !req.isCancelled()) {
+        await sleep(600);
       }
+      try {
+        if (!wToClose.isDestroyed()) wToClose.close();
+      } catch {
+        // ignore
+      }
+      await sleep(350);
     }
   }
 }

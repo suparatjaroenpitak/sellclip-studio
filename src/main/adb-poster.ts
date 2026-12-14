@@ -589,7 +589,39 @@ export async function publishShopeeVideoViaAdb(
       '-d',
       `file://${remotePath}`,
     ]).catch(() => {});
-    await sleep(1200);
+
+    // Verify Android MediaStore has indexed the freshly pushed clip in "SellClip" before opening Shopee Gallery!
+    for (let idxTry = 0; idxTry < 5; idxTry++) {
+      await sleep(idxTry === 0 ? 1000 : 900);
+      const qOut = await runAdb(
+        adb,
+        req.serial,
+        [
+          'shell',
+          'content',
+          'query',
+          '--uri',
+          'content://media/external/video/media',
+          '--projection',
+          '_display_name:bucket_display_name',
+          '--where',
+          `"_display_name='${safeName}'"`,
+        ],
+        8_000,
+      ).catch(() => '');
+      if (qOut.includes(safeName)) break;
+      await runAdb(adb, req.serial, [
+        'shell',
+        'content',
+        'call',
+        '--uri',
+        'content://media/external',
+        '--method',
+        'scan_file',
+        '--arg',
+        remotePath,
+      ]).catch(() => {});
+    }
 
     // Save current keyboard & switch to ADBKeyboard temporarily if installed (so Thai types natively)
     if (diag.adbKeyboardInstalled) {
@@ -707,11 +739,22 @@ export async function publishShopeeVideoViaAdb(
         continue;
       }
 
-      // Case C: Dismiss popup or press Back
+      // Case C: Dismiss popup, recover cleanly to HomeActivity if stuck after an earlier post, or press Back
       const closeBtn = nodes.find((n) => /^(ปิด|close|ข้าม|skip|ทีหลัง|later)$/i.test(n.text.trim()));
       if (closeBtn) {
         await safeTap(adb, req.serial, closeBtn.cx, closeBtn.cy);
         await sleep(1200);
+      } else if (attempt === 3 || attempt === 6) {
+        await runAdb(adb, req.serial, [
+          'shell',
+          'am',
+          'start',
+          '-f',
+          '0x04000000',
+          '-n',
+          'com.shopee.th/com.shopee.app.biz.home.ui.home.HomeActivity',
+        ]).catch(() => {});
+        await sleep(2200);
       } else {
         await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', 'KEYCODE_BACK']).catch(() => {});
         await sleep(1500);
