@@ -622,25 +622,243 @@ async function downloadBrowserAsset(
     }
   }
 
-  // Handle https:// URLs via authenticated partition session
+  // Handle https:// URLs via authenticated partition session (with in-page fetch fallback)
   if (/^https?:\/\//i.test(assetUrl)) {
     try {
       const resp = await sess.fetch(assetUrl, {
         headers: {
           Referer: win.webContents.getURL() || 'https://www.meta.ai/',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36',
         },
         signal: AbortSignal.timeout(45_000),
       });
-      if (!resp.ok) return null;
-      const buf = Buffer.from(await resp.arrayBuffer());
-      if (buf.byteLength < 1000) return null;
-      return { buf, contentType: resp.headers.get('content-type') || 'application/octet-stream' };
+      if (resp.ok) {
+        const buf = Buffer.from(await resp.arrayBuffer());
+        if (buf.byteLength >= 1000) {
+          return { buf, contentType: resp.headers.get('content-type') || 'application/octet-stream' };
+        }
+      }
     } catch {
-      return null;
+      // fall through to in-page fetch
+    }
+
+    // Fallback: in-page fetch with page cookies/origin
+    try {
+      const res = (await win.webContents.executeJavaScript(
+        `(async (url) => {
+          const r = await fetch(url, { credentials: 'include' });
+          if (!r.ok) return null;
+          const ct = r.headers.get('content-type') || 'application/octet-stream';
+          const ab = await r.arrayBuffer();
+          const bytes = new Uint8Array(ab);
+          let bin = '';
+          const chunk = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunk) {
+            bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+          }
+          return { ct, b64: btoa(bin) };
+        })(${JSON.stringify(assetUrl)})`,
+        true,
+      )) as { ct: string; b64: string } | null;
+      if (res?.b64) {
+        const buf = Buffer.from(res.b64, 'base64');
+        if (buf.byteLength >= 1000) return { buf, contentType: res.ct };
+      }
+    } catch {
+      // ignore
     }
   }
 
   return null;
+}
+
+/**
+ * Layer 3: Clicks the platform's official Download button on the generated video card
+ * and intercepts Electron's will-download silently straight to outPath (ZERO Save As dialog!).
+ */
+async function tryOfficialDownloadButton(
+  win: import('electron').BrowserWindow,
+  sess: import('electron').Session,
+  outPath: string,
+): Promise<boolean> {
+  if (win.isDestroyed()) return false;
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sess.removeListener('will-download', onDownload);
+      resolve(ok);
+    };
+
+    const onDownload = (_evt: Electron.Event, item: Electron.DownloadItem) => {
+      item.setSavePath(outPath);
+      item.once('done', (_e, state) => {
+        if (state === 'completed' && fs.existsSync(outPath) && fs.statSync(outPath).size > 10_000) {
+          finish(true);
+        } else {
+          finish(false);
+        }
+      });
+    };
+
+    sess.on('will-download', onDownload);
+    const timer = setTimeout(() => finish(false), 14_000);
+
+    void (async () => {
+      try {
+        // First hover over the latest <video> element to reveal overlay action buttons (like Meta.ai Download icon)
+        const vidRect = (await win.webContents.executeJavaScript(
+          `(() => {
+            const vids = Array.from(document.querySelectorAll('video'));
+            const v = vids[vids.length - 1];
+            if (!v) return null;
+            v.scrollIntoView({ block: 'center' });
+            const r = v.getBoundingClientRect();
+            return { x: r.left + r.width / 2, y: r.top + r.height / 2, left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+          })()`,
+          true,
+        )) as { x: number; y: number; left: number; right: number; top: number; bottom: number } | null;
+
+        if (vidRect) {
+          win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.round(vidRect.x), y: Math.round(vidRect.y) });
+          await sleep(500);
+        }
+
+        // Locate Download / ดาวน์โหลด button near the latest video
+        const dlCoords = (await win.webContents.executeJavaScript(
+          `(() => {
+            const controls = Array.from(document.querySelectorAll('button, [role="button"], a[download], a')).filter((el) => {
+              if (el.id === 'sellclip-hud-action' || el.closest?.('#sellclip-ai-hud')) return false;
+              const r = el.getBoundingClientRect();
+              if (r.width < 16 || r.height < 16 || r.top < 0 || r.bottom > window.innerHeight) return false;
+              const lbl = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || '')).toLowerCase();
+              return /download|ดาวน์โหลด|บันทึกวิดีโอ|save video/i.test(lbl) || el.hasAttribute('download');
+            });
+            if (controls.length === 0) return null;
+            const target = controls[controls.length - 1];
+            const r = target.getBoundingClientRect();
+            return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+          })()`,
+          true,
+        )) as { x: number; y: number } | null;
+
+        if (!dlCoords) {
+          finish(false);
+          return;
+        }
+        await trustedClickAt(win, dlCoords.x, dlCoords.y);
+      } catch {
+        finish(false);
+      }
+    })();
+  });
+}
+
+/**
+ * Layer 4 (Zero-Failure Fallback): Captures the live MSE/blob <video> playback stream
+ * using video.captureStream() + MediaRecorder and remuxes cleanly to H.264 MP4 via FFmpeg.
+ */
+async function capturePlayingVideoViaStream(
+  store: StudioStore,
+  win: import('electron').BrowserWindow,
+  outMp4Path: string,
+): Promise<boolean> {
+  if (win.isDestroyed()) return false;
+  try {
+    const rec = (await win.webContents.executeJavaScript(
+      `(async () => {
+        const vids = Array.from(document.querySelectorAll('video')).filter((v) => v.videoWidth > 0 || v.readyState >= 1);
+        const v = vids[vids.length - 1];
+        if (!v) return null;
+        const durSec = Number.isFinite(v.duration) && v.duration > 0.5 && v.duration <= 25 ? v.duration : 6;
+        const captureFn = v.captureStream || v.mozCaptureStream || v.webkitCaptureStream;
+        if (typeof captureFn !== 'function') return null;
+
+        const prevLoop = v.loop;
+        v.loop = false;
+        v.muted = false;
+        v.currentTime = 0;
+        try { await v.play(); } catch { v.muted = true; await v.play().catch(() => {}); }
+
+        const stream = captureFn.call(v);
+        const mimeCandidates = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+        const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
+        const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 4_000_000 });
+        const chunks = [];
+        recorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
+
+        const blob = await new Promise((resolve) => {
+          const stopNow = () => {
+            if (recorder.state !== 'inactive') recorder.stop();
+          };
+          recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
+          v.addEventListener('ended', stopNow, { once: true });
+          recorder.start(250);
+          setTimeout(stopNow, Math.round((durSec + 0.4) * 1000));
+        });
+        v.loop = prevLoop;
+
+        const ab = await blob.arrayBuffer();
+        const bytes = new Uint8Array(ab);
+        if (bytes.length < 5000) return null;
+        let bin = '';
+        const step = 0x8000;
+        for (let i = 0; i < bytes.length; i += step) {
+          bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+        }
+        return { b64: btoa(bin) };
+      })()`,
+      true,
+    )) as { b64: string } | null;
+
+    if (!rec?.b64) return false;
+    const rawBuf = Buffer.from(rec.b64, 'base64');
+    if (rawBuf.byteLength < 8000) return false;
+
+    const tempWebm = path.join(store.getMediaDir('temp'), `cap_${Date.now()}.webm`);
+    fs.writeFileSync(tempWebm, rawBuf);
+
+    const tools = await inspectSystemTools(store);
+    if (tools.ffmpegPath) {
+      try {
+        await execFileAsync(
+          tools.ffmpegPath,
+          [
+            '-y',
+            '-i',
+            tempWebm,
+            '-c:v',
+            'libx264',
+            '-preset',
+            'veryfast',
+            '-pix_fmt',
+            'yuv420p',
+            '-c:a',
+            'aac',
+            '-movflags',
+            '+faststart',
+            outMp4Path,
+          ],
+          { windowsHide: true, timeout: 60_000 },
+        );
+        try {
+          fs.unlinkSync(tempWebm);
+        } catch {
+          // ignore
+        }
+        return fs.existsSync(outMp4Path) && fs.statSync(outMp4Path).size > 8000;
+      } catch {
+        // Fallback: keep webm directly
+      }
+    }
+    fs.renameSync(tempWebm, outMp4Path.replace(/\.mp4$/i, '.webm'));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -869,6 +1087,87 @@ export async function runAiBrowserGeneration(
     }
 
     const vidBaseline = await snapshotMediaUrls(vidWin);
+
+    // Layer 1: Passive read-only network & GraphQL MP4 URL harvester for Meta.ai / Google Flow
+    const capturedMp4Urls: string[] = [];
+    const onWebResp = (details: Electron.OnResponseStartedListenerDetails) => {
+      const u = details.url || '';
+      const ctHeader = Object.entries(details.responseHeaders || {}).find(
+        ([k]) => k.toLowerCase() === 'content-type',
+      )?.[1]?.[0] || '';
+      const isVideoResp =
+        /video\/mp4|video\/webm/i.test(ctHeader) ||
+        (/\.mp4(\?|$)/i.test(u) && !/bytestart=|byteend=/i.test(u));
+      if (isVideoResp && !/bytestart=|byteend=/i.test(u) && !capturedMp4Urls.includes(u)) {
+        capturedMp4Urls.push(u);
+      }
+    };
+    vidSess.webRequest.onResponseStarted(
+      { urls: ['https://*/*'] },
+      onWebResp,
+    );
+
+    // Also install a passive read-only fetch JSON tap inside the page for Meta.ai playable_url / video_url fields
+    await vidWin.webContents
+      .executeJavaScript(
+        `(() => {
+          if (window.__sellclipVideoUrlTap) return;
+          window.__sellclipVideoUrlTap = true;
+          window.__sellclipCapturedVideoUrls = [];
+          const scan = (node, depth = 0) => {
+            if (!node || depth > 8) return;
+            if (typeof node === 'string') {
+              if (/^https:\\/\\/[^\\s"']+\\.mp4(\\?|$)/i.test(node) && !/bytestart=/i.test(node)) {
+                if (!window.__sellclipCapturedVideoUrls.includes(node)) {
+                  window.__sellclipCapturedVideoUrls.push(node);
+                }
+              }
+              return;
+            }
+            if (Array.isArray(node)) {
+              for (let i = 0; i < Math.min(node.length, 60); i++) scan(node[i], depth + 1);
+              return;
+            }
+            if (typeof node === 'object') {
+              for (const k of Object.keys(node)) {
+                if (/playable_url|video_url|video_hd|mp4|download_url/i.test(k) && typeof node[k] === 'string' && /^https?:\\/\\//i.test(node[k])) {
+                  if (!window.__sellclipCapturedVideoUrls.includes(node[k])) {
+                    window.__sellclipCapturedVideoUrls.push(node[k]);
+                  }
+                } else if (typeof node[k] === 'object' && node[k] !== null) {
+                  scan(node[k], depth + 1);
+                }
+              }
+            }
+          };
+          const origFetch = window.fetch;
+          if (typeof origFetch === 'function') {
+            window.fetch = function (...args) {
+              return origFetch.apply(this, args).then((res) => {
+                try {
+                  const ct = res.headers?.get('content-type') || '';
+                  if (ct.includes('json') || ct.includes('text')) {
+                    res.clone().text().then((txt) => {
+                      const matches = txt.match(/https:\\\\?\\/\\\\?\\/[^"'\\s<>]+\\.mp4[^"'\\s<>]*/gi) || [];
+                      for (const raw of matches) {
+                        const clean = raw.replace(/\\\\\\//g, '/').replace(/\\\\u0026/g, '&');
+                        if (!/bytestart=/i.test(clean) && !window.__sellclipCapturedVideoUrls.includes(clean)) {
+                          window.__sellclipCapturedVideoUrls.push(clean);
+                        }
+                      }
+                      try { scan(JSON.parse(txt), 0); } catch {}
+                    }).catch(() => {});
+                  }
+                } catch {}
+                return res;
+              });
+            };
+          }
+        })()`,
+        true,
+      )
+      .catch(() => {});
+
     const noLaughClause = req.noLaugh
       ? ' Do not laugh or grin exaggeratedly; keep a calm, natural, confident facial expression.'
       : '';
@@ -1003,24 +1302,72 @@ export async function runAiBrowserGeneration(
     }
 
     req.onProgress(4, 92, 'กำลังดาวน์โหลดวิดีโอและบันทึกลงคลังวิดีโอ...', generatedImagePath || undefined);
-    const dlVid = await downloadBrowserAsset(vidWin, vidSess, foundVideoUrl);
-    if (!dlVid || dlVid.buf.byteLength < 10_000) {
+    const outPath = path.join(store.getMediaDir('videos'), `${req.jobId}_${Date.now()}.mp4`);
+    let savedFinalPath = '';
+
+    // Collect all candidate direct HTTPS video URLs (from JSON sniffer + webRequest + <video src>)
+    const pageCapturedUrls = (await vidWin.webContents
+      .executeJavaScript(`window.__sellclipCapturedVideoUrls || []`, true)
+      .catch(() => [])) as string[];
+
+    const candidateUrls = Array.from(
+      new Set([
+        ...pageCapturedUrls.slice().reverse(),
+        ...capturedMp4Urls.slice().reverse(),
+        foundVideoUrl,
+      ]),
+    ).filter(Boolean);
+
+    // Layer 1 & 2: Direct authenticated download of full HTTPS MP4 (or non-MSE blob)
+    for (const u of candidateUrls) {
+      const dlVid = await downloadBrowserAsset(vidWin, vidSess, u);
+      if (dlVid && dlVid.buf.byteLength >= 15_000) {
+        const ext = dlVid.contentType.includes('webm') ? 'webm' : 'mp4';
+        const dest = ext === 'mp4' ? outPath : outPath.replace(/\.mp4$/i, '.webm');
+        fs.writeFileSync(dest, dlVid.buf);
+        savedFinalPath = dest;
+        break;
+      }
+    }
+
+    // Layer 3: Silent will-download via Meta.ai / Google Flow official Download button (handles MSE blobs!)
+    if (!savedFinalPath) {
+      req.onProgress(4, 94, 'กำลังกดปุ่มดาวน์โหลดวิดีโอต้นฉบับจากหน้าต่างเบราว์เซอร์...', generatedImagePath || undefined);
+      const okOfficial = await tryOfficialDownloadButton(vidWin, vidSess, outPath);
+      if (okOfficial && fs.existsSync(outPath) && fs.statSync(outPath).size >= 15_000) {
+        savedFinalPath = outPath;
+      }
+    }
+
+    // Layer 4: Zero-failure fallback — capture playing <video> stream + remux to H.264 MP4 via FFmpeg
+    if (!savedFinalPath) {
+      req.onProgress(4, 96, 'กำลังบันทึกสตรีมวิดีโอความละเอียดสูงลงคลัง (Stream Capture)...', generatedImagePath || undefined);
+      const okStream = await capturePlayingVideoViaStream(store, vidWin, outPath);
+      if (okStream) {
+        savedFinalPath = fs.existsSync(outPath) ? outPath : outPath.replace(/\.mp4$/i, '.webm');
+      }
+    }
+
+    // Detach scoped network listener cleanly
+    try {
+      vidSess.webRequest.onResponseStarted(null);
+    } catch {
+      // ignore
+    }
+
+    if (!savedFinalPath || !fs.existsSync(savedFinalPath)) {
       throw new Error('ไม่สามารถดาวน์โหลดไฟล์วิดีโอจากหน้าต่างเบราว์เซอร์ได้');
     }
 
-    const ext = dlVid.contentType.includes('webm') ? 'webm' : 'mp4';
-    const outPath = path.join(store.getMediaDir('videos'), `${req.jobId}_${Date.now()}.${ext}`);
-    fs.writeFileSync(outPath, dlVid.buf);
-
     await vidWin.webContents
       .executeJavaScript(
-        makeHudScript('✅ สร้างวิดีโอและบันทึกลงคลัง SellClip เรียบร้อย!', path.basename(outPath), 'video'),
+        makeHudScript('✅ สร้างวิดีโอและบันทึกลงคลัง SellClip เรียบร้อย!', path.basename(savedFinalPath), 'video'),
         true,
       )
       .catch(() => {});
 
     return {
-      videoFilePath: outPath,
+      videoFilePath: savedFinalPath,
       generatedImagePath,
     };
   } finally {
