@@ -778,37 +778,68 @@ export async function publishShopeeVideoViaAdb(
             3200,
           );
           if (importBtn) {
-            // Select ONLY the 1 newly-imported product at the top of "รายการสินค้า" (NEVER "เลือกทั้งหมด", which would re-select older clips' products!)
+            // Select ONLY the 1 newly-imported product at the top of "รายการสินค้า" (NEVER "เลือกทั้งหมด" first, which would re-select older clips' products!)
             const importedNodes = await dumpUiNodes(adb, req.serial);
             const hasProduct = !importedNodes.some((n) => /ไม่มีสินค้า/i.test(n.text));
             if (hasProduct) {
               const listHeader = importedNodes.find((n) => /^รายการสินค้า$/i.test(n.text.trim()));
-              const firstRowY = listHeader
-                ? Math.min(Math.round(screen.h * 0.72), listHeader.y2 + 165)
-                : Math.round(screen.h * 0.562);
-              // Tap the checkbox circle on the left of the #1 newly imported product row
-              await safeTap(adb, req.serial, screen.w * 0.068, firstRowY);
+              const minY = listHeader ? listHeader.y2 : Math.round(screen.h * 0.45);
+              // Exact clickable checkbox node of the #1 (topmost) imported product row (verified: [33,1343][83,1392])
+              const firstCheckbox = importedNodes
+                .filter(
+                  (n) =>
+                    n.clickable &&
+                    n.x1 < screen.w * 0.10 &&
+                    n.x2 < screen.w * 0.16 &&
+                    n.x2 - n.x1 <= 120 &&
+                    n.y2 - n.y1 <= 120 &&
+                    n.y1 >= minY &&
+                    n.y2 < screen.h * 0.80,
+                )
+                .sort((a, b) => a.y1 - b.y1)[0];
+
+              if (firstCheckbox) {
+                await safeTap(adb, req.serial, firstCheckbox.cx, firstCheckbox.cy);
+              } else {
+                const fallbackY = Math.min(Math.round(screen.h * 0.72), minY + 180);
+                await safeTap(adb, req.serial, screen.w * 0.054, fallbackY);
+              }
               await sleep(800);
 
-              // Verify selection activated (if bottom button doesn't show count yet, tap slightly right on row or fallback to selectAll only if 1 item)
-              const afterCheckNodes = await dumpUiNodes(adb, req.serial);
-              const hasSelectionCount = afterCheckNodes.some(
-                (n) => n.cy > screen.h * 0.80 && /\(\d+\)/.test(n.text),
-              );
-              if (!hasSelectionCount) {
-                await safeTap(adb, req.serial, screen.w * 0.14, firstRowY);
-                await sleep(700);
+              // Tap bottom "เพิ่ม" button -> if product was checked, Shopee immediately returns to PublishVideoActivity!
+              const tapAddBtn = async () =>
+                tapMatchingNode(
+                  adb,
+                  req.serial,
+                  (n) =>
+                    n.cy > screen.h * 0.80 &&
+                    /^(เพิ่ม|ยืนยัน|เสร็จสิ้น|add|confirm)(\s*\(\d+\))?$/i.test(n.text.trim()),
+                  2,
+                  2200,
+                );
+
+              await tapAddBtn();
+              let afterAddAct = await getCurrentActivity(adb, req.serial);
+
+              // Safety fallback: ONLY if still stuck on "กรอกลิงก์สินค้า" (meaning row wasn't checked), tap "เลือกทั้งหมด" then "เพิ่ม"
+              if (!/PublishVideoActivity/i.test(afterAddAct)) {
+                const retryNodes = await dumpUiNodes(adb, req.serial);
+                const stillOnLink = retryNodes.some((n) => /กรอกลิงก์สินค้า/i.test(n.text));
+                if (stillOnLink) {
+                  const selectAll = retryNodes.find((n) => /^เลือกทั้งหมด$/i.test(n.text.trim()));
+                  if (selectAll) {
+                    await safeTap(adb, req.serial, selectAll.cx, selectAll.cy);
+                    await sleep(700);
+                    await tapAddBtn();
+                    afterAddAct = await getCurrentActivity(adb, req.serial);
+                  }
+                }
               }
 
-              const confirmAdd = await tapMatchingNode(
-                adb,
-                req.serial,
-                (n) => n.cy > screen.h * 0.80 && /^(เพิ่ม|ยืนยัน|เสร็จสิ้น|add|confirm)(\s*\(\d+\))?$/i.test(n.text.trim()),
-                2,
-                2200,
-              );
-              if (confirmAdd) {
+              if (/PublishVideoActivity/i.test(afterAddAct)) {
                 logStep(`✓ แนบสินค้าจากลิงก์ Affiliate เรียบร้อย (${safeUrl})`);
+              } else {
+                logStep(`⚠️ กำลังยืนยันการแนบสินค้าจากลิงก์ (${safeUrl})...`);
               }
             } else {
               logStep('⚠️ Shopee ไม่พบสินค้าจากลิงก์ Affiliate นี้ — กลับไปหน้าโพสต์ต่อ');
