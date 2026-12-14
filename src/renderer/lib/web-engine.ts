@@ -1302,6 +1302,16 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
       return job;
     }
 
+    case 'generations.cancel': {
+      const g = db.generations.find((x) => x.id === p.id);
+      if (g && (g.status === 'running' || g.status === 'queued')) {
+        g.status = 'cancelled';
+        g.updatedAt = new Date().toISOString();
+        saveDb(db);
+      }
+      return { ok: true };
+    }
+
     case 'generations.delete':
       db.generations = db.generations.filter((g) => g.id !== p.id);
       saveDb(db);
@@ -1518,11 +1528,52 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
       saveDb(db);
       return { ok: true };
 
+    case 'posts.deleteMany': {
+      const ids = Array.isArray(p.ids) ? new Set(p.ids.map(String)) : new Set<string>();
+      db.posts = db.posts.filter((x) => !ids.has(x.id));
+      saveDb(db);
+      return { ok: true, deleted: ids.size };
+    }
+
     case 'phone.devices':
       return {
         available: false,
         devices: [],
         message: 'USB Android ADB detection requires the Electron desktop app (`npm start`).',
+      };
+
+    case 'phone.bindAccount': {
+      const acctId = typeof p.accountId === 'string' ? p.accountId : null;
+      const serial = typeof p.serial === 'string' ? p.serial : null;
+      if (serial) {
+        for (const a of db.accounts) {
+          if (a.adbDeviceSerial === serial) a.adbDeviceSerial = null;
+        }
+      }
+      if (acctId) {
+        const t = db.accounts.find((a) => a.id === acctId);
+        if (t) t.adbDeviceSerial = serial;
+      }
+      saveDb(db);
+      return { ok: true };
+    }
+
+    case 'phone.test':
+      return {
+        ok: false,
+        serial: String(p.serial || ''),
+        androidVersion: '',
+        resolution: '',
+        shopeeInstalled: false,
+        tiktokInstalled: false,
+        adbKeyboardInstalled: false,
+        message: 'การทดสอบมือถือ USB (ADB) ต้องรันผ่านแอป Desktop (Electron)',
+      };
+
+    case 'phone.screenshot':
+      return {
+        ok: false,
+        error: 'การดูหน้าจอมือถือ USB (ADB) ต้องรันผ่านแอป Desktop (Electron)',
       };
 
     // ---------- MCP ----------

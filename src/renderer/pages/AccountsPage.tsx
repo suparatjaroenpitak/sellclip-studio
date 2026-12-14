@@ -51,6 +51,21 @@ export const AccountsPage: React.FC = () => {
     devices: Array<{ serial: string; state: string; model: string }>;
     message: string;
   } | null>(null);
+  const [diagBySerial, setDiagBySerial] = useState<
+    Record<
+      string,
+      {
+        ok: boolean;
+        androidVersion: string;
+        resolution: string;
+        shopeeInstalled: boolean;
+        adbKeyboardInstalled: boolean;
+        message: string;
+      }
+    >
+  >({});
+  const [screenPreview, setScreenPreview] = useState<{ serial: string; dataUrl: string } | null>(null);
+  const [testingSerial, setTestingSerial] = useState<string | null>(null);
 
   const resolvedPlatform: PlatformId =
     tab === 'provider' ? providerKind : tab === 'phones' ? 'shopee' : tab;
@@ -124,18 +139,24 @@ export const AccountsPage: React.FC = () => {
       </div>
 
       {tab === 'phones' ? (
-        /* PHONES PANEL (Android ADB Setup + Scanner + Calibration matching PhonesPanel.tsx!) */
+        /* PHONES PANEL (Android ADB Setup + Scanner + Account Binding + Live Screen Check) */
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          <Card className="space-y-4 p-5 lg:col-span-6">
+          <Card className="space-y-4 p-5 lg:col-span-7">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Smartphone className="h-5 w-5 text-teal-500" />
-                <h2 className="text-base font-bold">{isTh ? 'มือถือ Android ที่เชื่อมต่อ (ADB)' : 'Connected Android Devices'}</h2>
+                <h2 className="text-base font-bold">
+                  {isTh ? 'มือถือ Android ที่เชื่อมต่อ (ADB)' : 'Connected Android Devices'}
+                </h2>
               </div>
               <Button
                 size="sm"
                 variant="primary"
-                onClick={async () => setAdbInfo(await rpc<NonNullable<typeof adbInfo>>('phone.devices'))}
+                onClick={async () => {
+                  const res = await rpc<NonNullable<typeof adbInfo>>('phone.devices');
+                  setAdbInfo(res);
+                  notify(res.devices.length ? `พบมือถือ ${res.devices.length} เครื่อง` : res.message, res.devices.length ? 'ok' : 'info');
+                }}
               >
                 <RefreshCw className="h-3.5 w-3.5" />
                 {isTh ? 'สแกนมือถือ USB' : 'Scan USB'}
@@ -144,7 +165,9 @@ export const AccountsPage: React.FC = () => {
 
             {!adbInfo ? (
               <div className="rounded-xl border border-dashed border-[var(--studio-border)] p-8 text-center text-xs text-[var(--studio-muted)]">
-                {isTh ? 'เสียบสาย USB แล้วกด "สแกนมือถือ USB" เพื่อตรวจจับเครื่อง' : 'Connect Android phone via USB and click Scan USB.'}
+                {isTh
+                  ? 'เสียบสาย USB เปิด USB Debugging แล้วกด "สแกนมือถือ USB" เพื่อผูกเครื่องกับบัญชี Shopee / TikTok'
+                  : 'Connect Android phone via USB and click Scan USB to bind to a Shopee/TikTok account.'}
               </div>
             ) : adbInfo.devices.length === 0 ? (
               <div className="rounded-xl bg-[var(--studio-surface-2)] p-4 text-xs text-[var(--studio-muted)]">
@@ -152,33 +175,182 @@ export const AccountsPage: React.FC = () => {
                 <p className="mt-1">{adbInfo.message}</p>
               </div>
             ) : (
-              <div className="space-y-2.5">
-                {adbInfo.devices.map((d) => (
-                  <div key={d.serial} className="flex items-center justify-between rounded-xl border border-[var(--studio-border)] p-3.5">
-                    <div>
-                      <div className="text-sm font-bold">📱 {d.model}</div>
-                      <div className="font-mono text-xs text-[var(--studio-muted)]">{d.serial}</div>
+              <div className="space-y-3">
+                {adbInfo.devices.map((d) => {
+                  const boundAccounts = db.accounts.filter((a) => a.adbDeviceSerial === d.serial);
+                  const diag = diagBySerial[d.serial];
+                  const bindableAccounts = db.accounts.filter(
+                    (a) => a.platform === 'shopee' || a.platform === 'tiktok',
+                  );
+                  return (
+                    <div
+                      key={d.serial}
+                      className="space-y-3 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 p-4"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-sm font-bold">📱 {d.model}</div>
+                          <div className="font-mono text-xs text-[var(--studio-muted)]">{d.serial}</div>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <Badge tone={d.state === 'device' ? 'emerald' : 'amber'}>
+                            {d.state === 'device' ? 'ต่ออยู่' : 'รออนุญาตบนมือถือ'}
+                          </Badge>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={testingSerial === d.serial}
+                            onClick={async () => {
+                              setTestingSerial(d.serial);
+                              try {
+                                const res = await rpc<typeof diag>('phone.test', { serial: d.serial });
+                                if (res) {
+                                  setDiagBySerial((prev) => ({ ...prev, [d.serial]: res }));
+                                  notify(res.message, res.ok ? 'ok' : 'error');
+                                }
+                              } finally {
+                                setTestingSerial(null);
+                              }
+                            }}
+                          >
+                            {testingSerial === d.serial ? '...' : 'ทดสอบเครื่อง'}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={async () => {
+                              const shot = await rpc<{ ok: boolean; dataUrl?: string; error?: string }>(
+                                'phone.screenshot',
+                                { serial: d.serial },
+                              );
+                              if (shot.ok && shot.dataUrl) {
+                                setScreenPreview({ serial: d.serial, dataUrl: shot.dataUrl });
+                              } else {
+                                notify(shot.error || 'ดึงภาพหน้าจอไม่สำเร็จ', 'error');
+                              }
+                            }}
+                          >
+                            ดูหน้าจอ
+                          </Button>
+                        </div>
+                      </div>
+
+                      {diag && (
+                        <div className="flex flex-wrap gap-1.5 text-[11px]">
+                          <Badge tone="slate">Android {diag.androidVersion || '-'}</Badge>
+                          <Badge tone="slate">{diag.resolution || '-'}</Badge>
+                          <Badge tone={diag.shopeeInstalled ? 'emerald' : 'rose'}>
+                            {diag.shopeeInstalled ? '✓ มีแอป Shopee' : '✗ ไม่พบ Shopee'}
+                          </Badge>
+                          <Badge tone={diag.adbKeyboardInstalled ? 'emerald' : 'amber'}>
+                            {diag.adbKeyboardInstalled ? '✓ ADBKeyboard พร้อม' : 'ใช้ Clipboard พิมพ์ไทย'}
+                          </Badge>
+                        </div>
+                      )}
+
+                      {/* Bind device to Shopee / TikTok account */}
+                      <div className="flex flex-wrap items-center gap-2 border-t border-[var(--studio-border)] pt-2.5">
+                        <span className="text-xs font-semibold text-[var(--studio-muted)]">
+                          {isTh ? 'ผูกกับบัญชี:' : 'Bind to account:'}
+                        </span>
+                        <Select
+                          className="min-w-[200px] flex-1 py-1.5 text-xs"
+                          value={boundAccounts[0]?.id || ''}
+                          onChange={async (e) => {
+                            const acctId = e.target.value;
+                            await rpc('phone.bindAccount', {
+                              accountId: acctId || null,
+                              serial: d.serial,
+                            });
+                            await refresh();
+                            notify(
+                              acctId
+                                ? isTh
+                                  ? `ผูกมือถือ ${d.model} กับบัญชีเรียบร้อย!`
+                                  : 'Bound device to account!'
+                                : isTh
+                                  ? 'ยกเลิกการผูกมือถือแล้ว'
+                                  : 'Unbound device',
+                            );
+                          }}
+                        >
+                          <option value="">-- ยังไม่ผูกบัญชี --</option>
+                          {bindableAccounts.map((a) => (
+                            <option key={a.id} value={a.id}>
+                              {a.label} ({a.platform.toUpperCase()})
+                            </option>
+                          ))}
+                        </Select>
+                      </div>
                     </div>
-                    <Badge tone={d.state === 'device' ? 'emerald' : 'amber'}>
-                      {d.state === 'device' ? 'ต่ออยู่' : 'รออนุญาตบนมือถือ'}
-                    </Badge>
-                  </div>
-                ))}
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Bound Accounts Overview */}
+            {db.accounts.some((a) => a.adbDeviceSerial) && (
+              <div className="space-y-2 border-t border-[var(--studio-border)] pt-3">
+                <div className="text-xs font-bold uppercase text-[var(--studio-muted)]">
+                  {isTh ? 'บัญชีที่ผูกมือถือไว้แล้ว' : 'Bound Accounts'}
+                </div>
+                {db.accounts
+                  .filter((a) => a.adbDeviceSerial)
+                  .map((a) => (
+                    <div
+                      key={a.id}
+                      className="flex items-center justify-between rounded-lg bg-[var(--studio-surface-2)] px-3 py-2 text-xs"
+                    >
+                      <span>
+                        <b>{a.label}</b> ({a.platform.toUpperCase()}) → <code>{a.adbDeviceSerial}</code>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await rpc('phone.bindAccount', { accountId: a.id, serial: null });
+                          await refresh();
+                        }}
+                        className="text-rose-500 hover:underline cursor-pointer"
+                      >
+                        ยกเลิกผูก
+                      </button>
+                    </div>
+                  ))}
               </div>
             )}
           </Card>
 
-          <Card className="space-y-3 p-5 lg:col-span-6">
+          <Card className="space-y-3 p-5 lg:col-span-5">
             <h2 className="text-base font-bold">
               {isTh ? 'เตรียมมือถือ (ทำครั้งเดียวต่อเครื่อง)' : 'One-Time Android Setup Guide'}
             </h2>
-            <ol className="space-y-2.5 text-xs text-[var(--studio-muted)] list-decimal pl-5">
+            <ol className="list-decimal space-y-2.5 pl-5 text-xs text-[var(--studio-muted)]">
               <li>ตั้งค่า → เกี่ยวกับโทรศัพท์ → แตะ “หมายเลขบิลด์” 7 ครั้งเพื่อเปิดโหมดนักพัฒนา</li>
               <li>ตัวเลือกสำหรับนักพัฒนา → เปิด “การแก้ไขข้อบกพร่อง USB (USB Debugging)”</li>
               <li>สำหรับ Xiaomi / Redmi / POCO / OPPO / vivo: เปิด “การตั้งค่าความปลอดภัย USB” เพิ่มเติม</li>
               <li>เสียบสาย USB เลือกโหมดถ่ายโอนไฟล์ แล้วกด “อนุญาตเสมอ” บนหน้าจอมือถือ</li>
-              <li>ติดตั้งแอป Shopee / TikTok และล็อกอินบัญชีที่จะใช้โพสต์ (แนะนำติดตั้ง ADBKeyboard สำหรับพิมพ์ไทย)</li>
+              <li>ติดตั้งแอป Shopee และล็อกอินบัญชีที่จะใช้โพสต์ จากนั้นเลือกผูกบัญชีทางซ้ายมือ (แนะนำติดตั้ง ADBKeyboard สำหรับพิมพ์ไทย)</li>
             </ol>
+
+            {screenPreview && (
+              <div className="mt-4 space-y-2 border-t border-[var(--studio-border)] pt-3">
+                <div className="flex items-center justify-between text-xs font-bold">
+                  <span>หน้าจอมือถือ ({screenPreview.serial})</span>
+                  <button
+                    type="button"
+                    onClick={() => setScreenPreview(null)}
+                    className="text-[var(--studio-muted)] hover:underline cursor-pointer"
+                  >
+                    ปิด
+                  </button>
+                </div>
+                <img
+                  src={screenPreview.dataUrl}
+                  alt="Phone screen"
+                  className="mx-auto max-h-96 rounded-xl border border-[var(--studio-border)] object-contain"
+                />
+              </div>
+            )}
           </Card>
         </div>
       ) : (

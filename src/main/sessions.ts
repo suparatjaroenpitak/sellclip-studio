@@ -114,6 +114,15 @@ export interface PulledShowcaseItem {
   image: string;
 }
 
+export interface ShopeeAutoPullOptions {
+  pullType?: 'category' | 'keyword';
+  categoryTab?: string;
+  keyword?: string;
+  limit?: number;
+  speed?: 'slow' | 'normal' | 'fast';
+  fetchAffiliateLinks?: boolean;
+}
+
 export interface PullShowcaseCallbacks {
   onAutoImport?: (payload: {
     platform: ProductSourcePlatform;
@@ -122,6 +131,7 @@ export interface PullShowcaseCallbacks {
     source: 'csv_intercept' | 'page_capture';
   }) => Promise<{ addedCount: number; updatedCount: number }>;
   onStatusMessage?: (message: string, tone?: 'ok' | 'info' | 'error') => void;
+  autoPull?: ShopeeAutoPullOptions;
 }
 
 export interface SessionLauncher {
@@ -695,14 +705,16 @@ export function createElectronSessionLauncher(
     }
 
     if (ctx.callbacks?.onAutoImport) {
+      const limit = ctx.callbacks.autoPull?.limit ? Math.max(1, ctx.callbacks.autoPull.limit) : enriched.length;
+      const sliced = enriched.slice(0, limit);
       const res = await ctx.callbacks.onAutoImport({
         platform: ctx.platform,
         accountId: ctx.accountId,
-        items: enriched,
+        items: sliced,
         source: 'csv_intercept',
       });
-      const withPhotos = enriched.filter((x) => Boolean(x.image)).length;
-      const summary = `✅ นำเข้าอัตโนมัติสำเร็จ ${enriched.length} รายการ (เพิ่มใหม่ ${res.addedCount} / อัปเดต ${res.updatedCount} • รูปครบ ${withPhotos}/${enriched.length})`;
+      const withPhotos = sliced.filter((x) => Boolean(x.image)).length;
+      const summary = `✅ นำเข้าอัตโนมัติสำเร็จ ${sliced.length} รายการ (เพิ่มใหม่ ${res.addedCount} / อัปเดต ${res.updatedCount} • รูปครบ ${withPhotos}/${sliced.length})`;
       await notifyPullWindow(ctx.win, summary, false);
       ctx.callbacks.onStatusMessage?.(summary, 'ok');
       setTimeout(() => {
@@ -754,7 +766,8 @@ export function createElectronSessionLauncher(
     if (!ctx) return;
     await notifyPullWindow(ctx.win, '⏳ กำลังดึงสินค้าทั้งหน้านี้พร้อมรูปภาพเข้าคลัง SellClip...');
     const snapshot = await readCatalogSnapshot(ctx.win);
-    const validCards = (snapshot.cards || []).filter((c) => c.name && c.imageUrl).slice(0, 40);
+    const maxItems = ctx.callbacks?.autoPull?.limit ? Math.max(1, Math.min(100, ctx.callbacks.autoPull.limit)) : 40;
+    const validCards = (snapshot.cards || []).filter((c) => c.name && c.imageUrl).slice(0, maxItems);
     if (validCards.length === 0) {
       await notifyPullWindow(ctx.win, '⚠️ ยังไม่พบการ์ดสินค้าบนหน้านี้ ลองเลื่อนลงหรือรอหน้าโหลดเสร็จ', true);
       return;
@@ -806,6 +819,184 @@ export function createElectronSessionLauncher(
       setTimeout(() => {
         options?.focusMainWindow?.();
       }, 650);
+    }
+  }
+
+  async function runAutomatedShopeeSequence(
+    partition: string,
+    sess: import('electron').Session,
+    autoPull: ShopeeAutoPullOptions,
+  ): Promise<void> {
+    const ctx = activePullByPartition.get(partition);
+    if (!ctx || ctx.win.isDestroyed()) return;
+
+    const pauseMs = autoPull.speed === 'slow' ? 2400 : autoPull.speed === 'fast' ? 900 : 1500;
+    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+    try {
+      await notifyPullWindow(
+        ctx.win,
+        '⏳ รอหน้า Shopee Affiliate โหลดเสร็จ (หากมีหน้าล็อกอินหรือยืนยันตัวตน กรุณาทำในหน้าต่างนี้ก่อน)...',
+      );
+
+      // Wait up to 2 minutes for Shopee Product Offer UI to render
+      const deadline = Date.now() + 120_000;
+      let pageReady = false;
+      while (Date.now() < deadline && !ctx.win.isDestroyed()) {
+        pageReady = Boolean(
+          await ctx.win.webContents
+            .executeJavaScript(
+              `(() => {
+                const txt = document.body?.innerText || '';
+                const hasOffer = /Product Offer|Commissions XTRA|Batch Get Link|Select all products/i.test(txt);
+                const hasImgs = document.querySelectorAll('img').length >= 6;
+                return hasOffer && hasImgs;
+              })()`,
+              true,
+            )
+            .catch(() => false),
+        );
+        if (pageReady) break;
+        await wait(1400);
+      }
+
+      if (!pageReady || ctx.win.isDestroyed()) return;
+      await wait(pauseMs);
+
+      // Step 1: Select category tab OR search by keyword
+      if (autoPull.pullType === 'keyword' && autoPull.keyword?.trim()) {
+        const kw = autoPull.keyword.trim();
+        await notifyPullWindow(ctx.win, `🔍 กำลังค้นหาคำว่า "${kw}" บน Shopee Affiliate...`);
+        await ctx.win.webContents
+          .executeJavaScript(
+            `((kw) => {
+              const input =
+                document.querySelector('input[placeholder*="Search" i]') ||
+                document.querySelector('input[placeholder*="ค้นหา" i]') ||
+                document.querySelector('input[type="text"]');
+              if (input) {
+                input.focus();
+                const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+                if (proto?.set) proto.set.call(input, kw);
+                else input.value = kw;
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                input.dispatchEvent(new Event('change', { bubbles: true }));
+                const searchBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+                  /^search$|^ค้นหา$/i.test((b.innerText || '').trim()),
+                );
+                if (searchBtn) searchBtn.click();
+                else input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, bubbles: true }));
+              }
+            })(${JSON.stringify(kw)})`,
+            true,
+          )
+          .catch(() => {});
+        await wait(pauseMs + 2200);
+      } else if (autoPull.categoryTab && autoPull.categoryTab !== 'All') {
+        const cat = autoPull.categoryTab;
+        await notifyPullWindow(ctx.win, `📂 กำลังเปิดหมวด "${cat}"...`);
+        await ctx.win.webContents
+          .executeJavaScript(
+            `((cat) => {
+              const tabs = Array.from(document.querySelectorAll('[role="tab"], .ant-tabs-tab, div, span, a'));
+              const hit = tabs.find((el) => {
+                const t = (el.innerText || '').trim();
+                return t.toLowerCase() === cat.toLowerCase() && el.getBoundingClientRect().height < 64;
+              });
+              if (hit) hit.click();
+            })(${JSON.stringify(cat)})`,
+            true,
+          )
+          .catch(() => {});
+        await wait(pauseMs + 2200);
+      }
+
+      if (ctx.win.isDestroyed()) return;
+      // Trigger scroll slightly & harvest all loaded product images into window.__sellclipCatalog
+      await ctx.win.webContents
+        .executeJavaScript(
+          `(() => {
+            window.scrollBy(0, 420);
+            if (typeof window.__sellclipScanNow === 'function') window.__sellclipScanNow();
+          })()`,
+          true,
+        )
+        .catch(() => {});
+      await wait(pauseMs);
+      await ctx.win.webContents
+        .executeJavaScript(
+          `(() => {
+            window.scrollTo(0, 0);
+            if (typeof window.__sellclipScanNow === 'function') window.__sellclipScanNow();
+          })()`,
+          true,
+        )
+        .catch(() => {});
+      await wait(700);
+
+      // Step 2: If fetchAffiliateLinks enabled, auto-click Select all -> Batch Get Link -> Get Link!
+      if (autoPull.fetchAffiliateLinks !== false) {
+        await notifyPullWindow(
+          ctx.win,
+          '🔗 กำลังเลือกสินค้าทั้งหน้าและขอลิงก์ Affiliate อัตโนมัติ (ไม่เด้งเซฟ CSV)...',
+        );
+        const ticked = Boolean(
+          await ctx.win.webContents
+            .executeJavaScript(
+              `(() => {
+                const labels = Array.from(document.querySelectorAll('label, span, div'));
+                const target = labels.find((el) =>
+                  /select all products on this page|เลือกสินค้าทั้งหมดในหน้านี้/i.test((el.innerText || '').trim()),
+                );
+                if (!target) return false;
+                const cb = target.querySelector('input[type="checkbox"]') || target.closest('label')?.querySelector('input[type="checkbox"]');
+                if (cb && !cb.checked) cb.click();
+                else target.click();
+                return true;
+              })()`,
+              true,
+            )
+            .catch(() => false),
+        );
+
+        if (ticked) {
+          await wait(pauseMs);
+          await ctx.win.webContents
+            .executeJavaScript(
+              `(() => {
+                const btns = Array.from(document.querySelectorAll('button'));
+                const batchBtn = btns.find((b) => /batch get link|รับลิงก์แบบกลุ่ม|รับลิงก์หลายรายการ/i.test((b.innerText || '').trim()));
+                if (batchBtn && !batchBtn.disabled) batchBtn.click();
+              })()`,
+              true,
+            )
+            .catch(() => {});
+
+          await wait(pauseMs + 400);
+
+          // Click "Get Link" inside the Product Offer Link modal -> silent CSV interceptor catches it!
+          await ctx.win.webContents
+            .executeJavaScript(
+              `(() => {
+                const modal =
+                  document.querySelector('.ant-modal-content') ||
+                  document.querySelector('[role="dialog"]') ||
+                  document.body;
+                const btns = Array.from(modal.querySelectorAll('button'));
+                const getLinkBtn = btns.find((b) => /^(get link|รับลิงก์)$/i.test((b.innerText || '').trim()));
+                if (getLinkBtn && !getLinkBtn.disabled) getLinkBtn.click();
+              })()`,
+              true,
+            )
+            .catch(() => {});
+          return;
+        }
+      }
+
+      // Direct page capture fallback (fast mode without Batch Get Link)
+      await importVisiblePageNow(partition, sess);
+    } catch {
+      // leave window interactive for user
     }
   }
 
@@ -1004,6 +1195,10 @@ export function createElectronSessionLauncher(
           } else {
             await win.webContents.executeJavaScript(PULL_WINDOW_HELPER_SCRIPT, true).catch(() => {});
           }
+        }
+
+        if (platform === 'shopee' && callbacks?.autoPull) {
+          void runAutomatedShopeeSequence(partition, sess, callbacks.autoPull);
         }
 
         return {

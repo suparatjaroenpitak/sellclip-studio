@@ -34,6 +34,7 @@ export interface StudioAccount {
   status: 'connected' | 'disconnected' | 'needs_login';
   lastCheckedAt: string | null;
   notes: string;
+  adbDeviceSerial?: string | null;
   createdAt: string;
 }
 
@@ -152,6 +153,8 @@ export interface WatermarkPreset {
   createdAt: string;
 }
 
+export type ImageGenerationEngine = 'meta_ai' | 'google_flow' | 'none';
+
 export interface GenerationJob {
   id: string;
   productId: string | null;
@@ -159,6 +162,12 @@ export interface GenerationJob {
   styleId: string | null;
   watermarkId: string | null;
   accountId: string | null;
+  imageEngine?: ImageGenerationEngine;
+  imageAccountId?: string | null;
+  videoAccountId?: string | null;
+  timeoutMinutes?: number;
+  currentStep?: 1 | 2 | 3 | 4;
+  generatedImagePath?: string | null;
   engine: GenerationEngine;
   aspectRatio: '9:16' | '16:9' | '1:1';
   durationSec: number;
@@ -216,6 +225,8 @@ export interface VideoItem {
   title: string;
   productId: string | null;
   generationId: string | null;
+  accountId?: string | null;
+  provider?: GenerationEngine;
   filePath: string;
   originalFilePath: string | null;
   posterPath: string | null;
@@ -243,7 +254,10 @@ export interface PostItem {
   firstComment: string;
   pinBasket?: boolean;
   autoSound?: boolean;
+  aiLabel?: boolean;
   linkPlacement?: 'caption' | 'comment';
+  adbDeviceSerial?: string | null;
+  adbSteps?: string[];
   scheduledAt: string | null;
   status: PostStatus;
   resultNote: string | null;

@@ -216,10 +216,17 @@ export const LibraryPage: React.FC = () => {
           }
         />
       ) : (
-        <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-4">
           {list.map((v) => {
             const stMeta = STATUS_LABELS[v.status] || STATUS_LABELS.ready;
             const linkedProd = db.products.find((p) => p.id === v.productId);
+            const linkedAcct = db.accounts.find((a) => a.id === v.accountId);
+            const providerLabel =
+              v.provider === 'meta_ai'
+                ? '∞ Meta.ai'
+                : v.provider === 'google_flow'
+                  ? 'G Google Flow'
+                  : 'FFmpeg';
             return (
               <Card key={v.id} className="flex flex-col justify-between overflow-hidden">
                 <div>
@@ -230,9 +237,26 @@ export const LibraryPage: React.FC = () => {
                       controls
                       className="h-full w-full object-contain"
                     />
+                    <span className="pointer-events-none absolute top-2.5 right-2.5 rounded-full bg-black/70 px-2 py-0.5 text-[11px] font-bold text-white backdrop-blur">
+                      {Math.round(v.durationSec || 8)} {isTh ? 'วิ' : 's'}
+                    </span>
                   </div>
                   <div className="space-y-2 p-4">
-                    <div className="flex items-center justify-between gap-2">
+                    <h3 className="line-clamp-2 min-h-[2.4rem] text-sm font-bold leading-snug">
+                      {v.title}
+                    </h3>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {linkedProd && (
+                        <Badge tone="teal">
+                          สินค้า {linkedProd.sourcePlatform.toUpperCase()}
+                        </Badge>
+                      )}
+                      {linkedAcct && <Badge tone="slate">👤 {linkedAcct.label}</Badge>}
+                      <Badge tone={v.provider === 'meta_ai' ? 'sky' : v.provider === 'google_flow' ? 'amber' : 'slate'}>
+                        {providerLabel}
+                      </Badge>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-1">
                       <Select
                         className="w-36 py-1 text-xs font-semibold"
                         value={v.status}
@@ -247,14 +271,7 @@ export const LibraryPage: React.FC = () => {
                           </option>
                         ))}
                       </Select>
-                      <span className="text-[11px] text-[var(--studio-muted)]">
-                        {v.width}×{v.height} • {v.durationSec}s
-                      </span>
-                    </div>
-                    <h3 className="truncate text-sm font-bold">{v.title}</h3>
-                    <div className="flex flex-wrap items-center gap-1.5">
                       <Badge tone={stMeta.tone}>{isTh ? stMeta.th : stMeta.en}</Badge>
-                      {linkedProd && <Badge tone="slate">📦 {linkedProd.shortName}</Badge>}
                     </div>
                   </div>
                 </div>

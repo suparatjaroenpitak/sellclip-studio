@@ -100,6 +100,15 @@ export const ProductsPage: React.FC = () => {
   const [editingProd, setEditingProd] = useState<ProductItem | null>(null);
   const [previewProd, setPreviewProd] = useState<ProductItem | null>(null);
   const [showImportModal, setShowImportModal] = useState(false);
+  const [showShopeePullModal, setShowShopeePullModal] = useState(false);
+
+  // Shopee Affiliate Pull Modal state (Image 2)
+  const [shopeePullType, setShopeePullType] = useState<'category' | 'keyword'>('category');
+  const [shopeeCategory, setShopeeCategory] = useState('Commissions XTRA');
+  const [shopeeKeyword, setShopeeKeyword] = useState('');
+  const [shopeeCount, setShopeeCount] = useState(20);
+  const [shopeeSpeed, setShopeeSpeed] = useState<'slow' | 'normal' | 'fast'>('normal');
+  const [shopeeFetchLinks, setShopeeFetchLinks] = useState(true);
 
   // Add/Edit form fields
   const [formName, setFormName] = useState('');
@@ -234,10 +243,60 @@ export const ProductsPage: React.FC = () => {
   };
 
   // Direct 1-click auto-pull (ZERO CSV needed!)
-  const handleDirectAutoPull = async () => {
+  const executePlatformPull = async (autoPull?: {
+    pullType: 'category' | 'keyword';
+    categoryTab: string;
+    keyword: string;
+    limit: number;
+    speed: 'slow' | 'normal' | 'fast';
+    fetchAffiliateLinks: boolean;
+  }) => {
     setPulling(true);
     try {
-      if (pullMode === 'url') {
+      const targetPlatform: ProductSourcePlatform | 'all' = tab === 'manual' ? 'all' : tab;
+      const res = await rpc<{
+        addedCount: number;
+        updatedCount: number;
+        sessionOpened: boolean;
+        interactiveAutoImport?: boolean;
+      }>('products.pullFromPlatform', {
+        platform: targetPlatform,
+        accountId: selectedAccountId || matchingAccounts[0]?.id || null,
+        keyword: autoPull ? autoPull.keyword : pullKeyword.trim(),
+        sort: pullSort,
+        limit: autoPull ? autoPull.limit : 20,
+        autoPull,
+        mode:
+          isElectronEnv() && matchingAccounts.length > 0 && targetPlatform !== 'all'
+            ? 'session'
+            : 'market_sync',
+      });
+      await refresh();
+      if (res.interactiveAutoImport) {
+        notify(
+          isTh
+            ? `เปิดหน้า ${targetPlatform.toUpperCase()} แล้ว — ระบบกำลังเลือกหมวดและดึงสินค้าพร้อมรูป + ลิงก์ Affiliate ให้อัตโนมัติ (ไม่ต้องเซฟ CSV!)`
+            : `${targetPlatform.toUpperCase()} opened — auto-pulling products with images & affiliate links (zero CSV)!`,
+          'info',
+        );
+      } else {
+        notify(
+          isTh
+            ? `ดึงสินค้าจาก ${targetPlatform === 'all' ? 'ทุกแพลตฟอร์ม' : targetPlatform.toUpperCase()} สำเร็จ! เพิ่มใหม่ ${res.addedCount} อัปเดต ${res.updatedCount} รายการ`
+            : `Auto-pulled ${targetPlatform.toUpperCase()}: +${res.addedCount} new, ${res.updatedCount} updated`,
+        );
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setPulling(false);
+    }
+  };
+
+  const handleDirectAutoPull = async () => {
+    if (pullMode === 'url') {
+      setPulling(true);
+      try {
         if (!quickUrlInput.trim()) {
           notify(isTh ? 'กรุณาวางลิงก์สินค้าอย่างน้อย 1 ลิงก์' : 'Paste at least 1 product URL', 'error');
           return;
@@ -254,45 +313,25 @@ export const ProductsPage: React.FC = () => {
             ? `ดึงข้อมูลจากลิงก์เข้าคลังสำเร็จทันที ${res.addedCount} รายการ!`
             : `Auto-pulled ${res.addedCount} product(s) from URL!`,
         );
-        return;
+      } catch (err) {
+        notify(err instanceof Error ? err.message : String(err), 'error');
+      } finally {
+        setPulling(false);
       }
-
-      const targetPlatform: ProductSourcePlatform | 'all' = tab === 'manual' ? 'all' : tab;
-      const res = await rpc<{
-        addedCount: number;
-        updatedCount: number;
-        sessionOpened: boolean;
-        interactiveAutoImport?: boolean;
-      }>('products.pullFromPlatform', {
-        platform: targetPlatform,
-        accountId: selectedAccountId || matchingAccounts[0]?.id || null,
-        keyword: pullKeyword.trim(),
-        sort: pullSort,
-        mode:
-          isElectronEnv() && matchingAccounts.length > 0 && targetPlatform !== 'all' && !pullKeyword.trim()
-            ? 'session'
-            : 'market_sync',
-      });
-      await refresh();
-      if (res.interactiveAutoImport) {
-        notify(
-          isTh
-            ? `เปิดหน้า ${targetPlatform.toUpperCase()} แล้ว — เลือกสินค้าแล้วกด Batch Get Link → Get Link หรือกด ⚡ ดึงสินค้าหน้านี้เลย (นำเข้าอัตโนมัติพร้อมรูป ไม่ต้องเซฟ CSV!)`
-            : `${targetPlatform.toUpperCase()} opened — select items and click Batch Get Link → Get Link or ⚡ Pull Page (auto-imports with images, no CSV save needed!)`,
-          'info',
-        );
-      } else {
-        notify(
-          isTh
-            ? `ดึงสินค้าจาก ${targetPlatform === 'all' ? 'ทุกแพลตฟอร์ม' : targetPlatform.toUpperCase()} สำเร็จ! เพิ่มใหม่ ${res.addedCount} อัปเดต ${res.updatedCount} รายการ`
-            : `Auto-pulled ${targetPlatform.toUpperCase()}: +${res.addedCount} new, ${res.updatedCount} updated`,
-        );
-      }
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setPulling(false);
+      return;
     }
+
+    // For Shopee tab on Desktop with connected account, open the Shopee Affiliate Pull Config Modal
+    if (tab === 'shopee' && isElectronEnv() && matchingAccounts.length > 0) {
+      if (pullKeyword.trim()) {
+        setShopeePullType('keyword');
+        setShopeeKeyword(pullKeyword.trim());
+      }
+      setShowShopeePullModal(true);
+      return;
+    }
+
+    await executePlatformPull();
   };
 
   const handleBulkImport = async (e: React.FormEvent) => {
@@ -1184,6 +1223,147 @@ export const ProductsPage: React.FC = () => {
                 </Button>
               </div>
             </form>
+          </Card>
+        </div>
+      )}
+
+      {/* Shopee Affiliate Pull Config Modal */}
+      {showShopeePullModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
+          <Card className="w-full max-w-lg p-6">
+            <div className="mb-4 flex items-center justify-between">
+              <h2 className="text-base font-bold">
+                {isTh ? 'ดึงสินค้าจาก Shopee Affiliate' : 'Pull from Shopee Affiliate'}
+              </h2>
+              <button
+                onClick={() => setShowShopeePullModal(false)}
+                className="rounded-lg p-1 hover:bg-[var(--studio-surface-2)] cursor-pointer"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            {/* Tabs */}
+            <div className="mb-4 flex gap-1.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)] p-1">
+              <button
+                type="button"
+                onClick={() => setShopeePullType('category')}
+                className={`flex-1 rounded-lg py-1.5 text-xs font-bold transition cursor-pointer ${
+                  shopeePullType === 'category'
+                    ? 'bg-[var(--studio-surface)] text-[var(--studio-ink)] shadow-xs'
+                    : 'text-[var(--studio-muted)]'
+                }`}
+              >
+                {isTh ? 'ตามหมวดแนะนำ' : 'By Category'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShopeePullType('keyword')}
+                className={`flex-1 rounded-lg py-1.5 text-xs font-bold transition cursor-pointer ${
+                  shopeePullType === 'keyword'
+                    ? 'bg-[var(--studio-surface)] text-[var(--studio-ink)] shadow-xs'
+                    : 'text-[var(--studio-muted)]'
+                }`}
+              >
+                {isTh ? 'ค้นหาด้วยคำ' : 'Search Keyword'}
+              </button>
+            </div>
+
+            <div className="space-y-4">
+              {shopeePullType === 'category' ? (
+                <div>
+                  <FieldLabel>{isTh ? 'หมวด' : 'Category'}</FieldLabel>
+                  <Select value={shopeeCategory} onChange={(e) => setShopeeCategory(e.target.value)}>
+                    <option value="Commissions XTRA">Commissions XTRA (ค่าคอมพิเศษ)</option>
+                    <option value="All">All (สินค้าทั้งหมด)</option>
+                    <option value="Top Performing">Top Performing (ขายดีสูงสุด)</option>
+                    <option value="Free Sample">Free Sample (ขอตัวอย่างฟรี)</option>
+                    <option value="Gaming & Accessories">Gaming & Accessories</option>
+                    <option value="Mobile & Tablets">Mobile & Tablets</option>
+                    <option value="Computers & Laptops">Computers & Laptops</option>
+                    <option value="Sports & Outdoors">Sports & Outdoors</option>
+                  </Select>
+                </div>
+              ) : (
+                <div>
+                  <FieldLabel>{isTh ? 'คำค้นหาสินค้า' : 'Keyword'}</FieldLabel>
+                  <Input
+                    placeholder={isTh ? 'เช่น พัดลมพกพา, กันแดด, เก้าอี้แคมป์ปิ้ง...' : 'e.g. mini fan, serum...'}
+                    value={shopeeKeyword}
+                    onChange={(e) => setShopeeKeyword(e.target.value)}
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <FieldLabel>{isTh ? 'จำนวนสินค้า' : 'Quantity'}</FieldLabel>
+                  <Select value={String(shopeeCount)} onChange={(e) => setShopeeCount(Number(e.target.value))}>
+                    <option value="10">10 รายการ</option>
+                    <option value="20">20 รายการ</option>
+                    <option value="40">40 รายการ</option>
+                    <option value="60">60 รายการ</option>
+                    <option value="100">100 รายการ</option>
+                  </Select>
+                </div>
+                <div>
+                  <FieldLabel>{isTh ? 'ความเร็ว' : 'Speed'}</FieldLabel>
+                  <Select
+                    value={shopeeSpeed}
+                    onChange={(e) => setShopeeSpeed(e.target.value as 'slow' | 'normal' | 'fast')}
+                  >
+                    <option value="slow">ช้า (ปลอดภัยสุด)</option>
+                    <option value="normal">ปกติ</option>
+                    <option value="fast">เร็ว</option>
+                  </Select>
+                  <div className="mt-1 text-[10px] text-[var(--studio-muted)]">
+                    ช้ากว่าดูเป็นธรรมชาติกว่า
+                  </div>
+                </div>
+              </div>
+
+              <label className="flex cursor-pointer items-center gap-2.5 text-xs font-semibold">
+                <input
+                  type="checkbox"
+                  checked={shopeeFetchLinks}
+                  onChange={(e) => setShopeeFetchLinks(e.target.checked)}
+                  className="h-4 w-4 accent-orange-600"
+                />
+                <span>
+                  {isTh
+                    ? 'ขอลิงก์ Affiliate ของแต่ละสินค้าด้วย (นำเข้าอัตโนมัติพร้อมรูป ไม่ต้องเซฟ CSV)'
+                    : 'Fetch official Affiliate short links automatically (no CSV dialog)'}
+                </span>
+              </label>
+
+              <div className="rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)] p-3 text-[11px] leading-relaxed text-[var(--studio-muted)]">
+                ℹ️ หน้า Shopee Affiliate แนะนำตั้งภาษาเป็น English แอปจะเปิดหน้าต่างเบราว์เซอร์ของบัญชีแล้วอ่านรายการพร้อมรูปและลิงก์ให้อัตโนมัติ ถ้ามีหน้าล็อกอินหรือยืนยันตัวตนขึ้นมา ให้ทำเองในหน้าต่างนั้นแล้วระบบจะทำงานต่อให้ทันที
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <Button variant="secondary" onClick={() => setShowShopeePullModal(false)}>
+                  {isTh ? 'ยกเลิก' : 'Cancel'}
+                </Button>
+                <Button
+                  className="bg-orange-600 text-white hover:bg-orange-700"
+                  disabled={pulling}
+                  onClick={() => {
+                    setShowShopeePullModal(false);
+                    void executePlatformPull({
+                      pullType: shopeePullType,
+                      categoryTab: shopeeCategory,
+                      keyword: shopeeKeyword.trim(),
+                      limit: shopeeCount,
+                      speed: shopeeSpeed,
+                      fetchAffiliateLinks: shopeeFetchLinks,
+                    });
+                  }}
+                >
+                  <Download className="h-4 w-4" />
+                  {isTh ? 'เริ่มดึงสินค้า' : 'Start Pulling'}
+                </Button>
+              </div>
+            </div>
           </Card>
         </div>
       )}

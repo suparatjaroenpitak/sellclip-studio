@@ -9,6 +9,7 @@ import type {
   EditSpec,
   GenerationEngine,
   GenerationJob,
+  ImageGenerationEngine,
   LlmConfig,
   LlmProviderId,
   PlatformId,
@@ -41,7 +42,14 @@ import {
   renderEditedVideo,
   synthesizeLocalShowcaseVideo,
 } from './media';
-import { listAdbDevices, type SessionLauncher } from './sessions';
+import { listAdbDevices, type SessionLauncher, type ShopeeAutoPullOptions } from './sessions';
+import { runAiBrowserGeneration } from './ai-browser-gen';
+import {
+  captureAdbScreenshot,
+  inspectAdbDevice,
+  publishShopeeVideoViaAdb,
+  publishVideoViaBrowserSession,
+} from './adb-poster';
 import { STUDIO_MCP_TOOLS, StudioMcpServer } from './mcp-server';
 import { newId, StudioStore } from './store';
 
@@ -54,6 +62,7 @@ export interface HostHooks {
 
 export class StudioRpcRouter {
   public mcp: StudioMcpServer;
+  private cancelledJobs = new Set<string>();
 
   constructor(
     public store: StudioStore,
@@ -387,6 +396,7 @@ export class StudioRpcRouter {
               onStatusMessage: (message, tone) => {
                 this.emit({ type: 'toast', payload: { message, tone: tone || 'ok' } });
               },
+              autoPull: (p.autoPull as ShopeeAutoPullOptions | undefined) || undefined,
             });
             sessionOpened = pulled.opened;
             sessionUrl = pulled.url;
@@ -965,17 +975,43 @@ export class StudioRpcRouter {
       case 'generations.create': {
         const now = new Date().toISOString();
         const product = state.products.find((x) => x.id === p.productId) || null;
+        const presenter = state.presenters.find((x) => x.id === p.presenterId) || null;
         const style = state.styles.find((x) => x.id === p.styleId) || null;
         const watermark = state.watermarks.find((x) => x.id === p.watermarkId) || null;
+
+        const engine = (p.engine as GenerationEngine) || 'local_motion';
+        const imageEngine: ImageGenerationEngine =
+          engine === 'local_motion'
+            ? 'none'
+            : ((p.imageEngine as ImageGenerationEngine) || (engine === 'google_flow' ? 'google_flow' : 'meta_ai'));
+        const imageAccountId =
+          typeof p.imageAccountId === 'string' && p.imageAccountId
+            ? p.imageAccountId
+            : typeof p.accountId === 'string' && p.accountId
+              ? p.accountId
+              : null;
+        const videoAccountId =
+          typeof p.videoAccountId === 'string' && p.videoAccountId
+            ? p.videoAccountId
+            : typeof p.accountId === 'string' && p.accountId
+              ? p.accountId
+              : null;
+        const timeoutMinutes = Math.max(2, Math.min(20, Number(p.timeoutMinutes || 10)));
 
         const job: GenerationJob = {
           id: newId('gen'),
           productId: product?.id ?? null,
-          presenterId: typeof p.presenterId === 'string' ? p.presenterId : null,
+          presenterId: presenter?.id ?? null,
           styleId: style?.id ?? null,
           watermarkId: watermark?.id ?? null,
-          accountId: typeof p.accountId === 'string' ? p.accountId : null,
-          engine: (p.engine as GenerationEngine) || 'local_motion',
+          accountId: videoAccountId || imageAccountId,
+          imageEngine,
+          imageAccountId,
+          videoAccountId,
+          timeoutMinutes,
+          currentStep: 1,
+          generatedImagePath: null,
+          engine,
           aspectRatio: (p.aspectRatio as GenerationJob['aspectRatio']) || state.settings.defaultAspectRatio,
           durationSec: Number(p.durationSec || state.settings.defaultDurationSec || 8),
           sceneDurationSec: Number(p.sceneDurationSec || 8),
@@ -988,8 +1024,8 @@ export class StudioRpcRouter {
           script: String(p.script || ''),
           hookText: String(p.hookText || product?.shortName || 'SellClip Promo'),
           status: 'running',
-          progress: 12,
-          stageMessage: 'Preparing video synthesis pipeline...',
+          progress: 10,
+          stageMessage: 'กำลังวิเคราะห์สินค้าและเขียน Prompt...',
           outputVideoIds: [],
           errorMessage: null,
           createdAt: now,
@@ -1009,25 +1045,187 @@ export class StudioRpcRouter {
             ? this.store.saveDataUrlToMedia(p.watermarkPngDataUrl, 'temp', 'wm')
             : null;
 
-        // If external browser engine (Google Flow / Meta AI), launch the isolated account session AND optionally render local preview
+        // Real 4-stage Meta.ai / Google Flow (Veo) Electron Browser Automation (runs asynchronously so UI updates live!)
         if (job.engine === 'google_flow' || job.engine === 'meta_ai') {
-          const platform: PlatformId = job.engine === 'google_flow' ? 'google_flow' : 'meta_ai';
-          const targetAcct =
-            state.accounts.find((a) => a.id === job.accountId) ||
-            state.accounts.find((a) => a.platform === platform);
-          if (targetAcct) {
-            await this.sessions.openAccountWindow(targetAcct.id, platform, 'studio');
-          }
-          this.store.update((d) => {
-            const g = d.generations.find((x) => x.id === job.id);
-            if (g) {
-              g.status = 'completed';
-              g.progress = 100;
-              g.stageMessage = `Opened ${platform === 'google_flow' ? 'Google Flow' : 'Meta AI'} studio session — paste prompt & download into Video Library.`;
-              g.updatedAt = new Date().toISOString();
+          const browserEngine = job.engine;
+          const updateJob = (patch: Partial<GenerationJob>) => {
+            this.store.update((d) => {
+              const g = d.generations.find((x) => x.id === job.id);
+              if (g) {
+                Object.assign(g, patch, { updatedAt: new Date().toISOString() });
+              }
+            });
+          };
+
+          void (async () => {
+            try {
+              // Stage 1: Analyze product & compose Image + Video prompt
+              updateJob({
+                currentStep: 1,
+                progress: 14,
+                stageMessage: 'ขั้นตอน 1/4: กำลังวิเคราะห์สินค้าและเขียน Prompt ภาพ + วิดีโอ...',
+              });
+              let imgPrompt = job.imagePrompt || '';
+              let vidPrompt = job.prompt || '';
+              if (!imgPrompt || !vidPrompt) {
+                const drafted = await generateCreativePromptAndScript(
+                  this.store.getState().settings.llm,
+                  product,
+                  presenter,
+                  style,
+                  this.store.getState().settings.language,
+                );
+                if (!vidPrompt) vidPrompt = drafted.prompt;
+                if (!imgPrompt) {
+                  imgPrompt =
+                    style?.imagePromptTemplate?.replaceAll('{{product}}', product?.name || 'Product') ||
+                    `Photorealistic vertical ${job.aspectRatio} frame featuring ${product?.name || 'product'} with exact original shape, label and colors, ${presenter ? `held naturally by ${presenter.name} (${presenter.promptDescriptor})` : 'clean tabletop hero composition'}, soft natural daylight, no on-screen text, no watermark.`;
+                }
+                updateJob({ imagePrompt: imgPrompt, prompt: vidPrompt, script: drafted.script, hookText: drafted.hookText });
+              }
+
+              if (this.cancelledJobs.has(job.id)) {
+                updateJob({ status: 'cancelled', stageMessage: 'ผู้ใช้ยกเลิกงานแล้ว' });
+                return;
+              }
+
+              const productImg =
+                product && product.images.length
+                  ? product.images[product.mainImageIndex] || product.images[0]
+                  : null;
+              const presenterImg = presenter?.avatarUrl || null;
+
+              // Stages 2 & 3: Browser Automation (Meta.ai / Google Flow)
+              const result = await runAiBrowserGeneration(this.store, {
+                jobId: job.id,
+                imageEngine,
+                videoEngine: browserEngine,
+                imageAccountId,
+                videoAccountId,
+                aspectRatio: job.aspectRatio,
+                durationSec: job.durationSec,
+                timeoutMinutes,
+                noLaugh: Boolean(job.noLaugh),
+                imagePrompt: imgPrompt,
+                videoPrompt: vidPrompt,
+                presenterImageRef: presenterImg,
+                productImageRef: productImg,
+                isCancelled: () => this.cancelledJobs.has(job.id),
+                onProgress: (curStep, progress, stageMessage, genImgPath) => {
+                  updateJob({
+                    currentStep: curStep,
+                    progress,
+                    stageMessage,
+                    ...(genImgPath ? { generatedImagePath: genImgPath } : {}),
+                  });
+                },
+              });
+
+              if (this.cancelledJobs.has(job.id)) {
+                updateJob({ status: 'cancelled', stageMessage: 'ผู้ใช้ยกเลิกงานแล้ว' });
+                return;
+              }
+
+              // Stage 4: Optional Watermark burn + Probe + Save to Video Library
+              updateJob({
+                currentStep: 4,
+                progress: 94,
+                stageMessage: 'ขั้นตอน 4/4: กำลังตรวจสอบไฟล์และบันทึกลงคลังวิดีโอ...',
+                generatedImagePath: result.generatedImagePath,
+              });
+
+              const vidId = newId('vid');
+              let finalPath = result.videoFilePath;
+              const originalPath = result.videoFilePath;
+              let appliedWmId: string | null = null;
+
+              if (watermark && watermarkPngPath) {
+                try {
+                  const burned = await burnWatermarkOnVideo(
+                    this.store,
+                    originalPath,
+                    watermark,
+                    watermarkPngPath,
+                    vidId,
+                  );
+                  finalPath = burned.filePath;
+                  appliedWmId = watermark.id;
+                } catch {
+                  // keep original if FFmpeg watermark fails
+                }
+              }
+
+              const info = await probeVideo(this.store, finalPath);
+              const posterPath =
+                (await extractPosterFrame(this.store, finalPath, vidId)) || result.generatedImagePath;
+
+              const videoItem: VideoItem = {
+                id: vidId,
+                title: product?.name || product?.shortName || job.hookText || 'AI Studio Clip',
+                productId: product?.id ?? null,
+                generationId: job.id,
+                accountId: videoAccountId || imageAccountId || null,
+                provider: browserEngine,
+                filePath: finalPath,
+                originalFilePath: originalPath,
+                posterPath,
+                durationSec: info.durationSec || job.durationSec,
+                width: info.width || 720,
+                height: info.height || 1280,
+                fileSizeBytes: info.fileSizeBytes,
+                status: 'ready',
+                watermarkAppliedId: appliedWmId,
+                editSpec: null,
+                createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+              };
+
+              this.store.update((d) => {
+                d.videos.unshift(videoItem);
+              });
+
+              updateJob({
+                status: 'completed',
+                currentStep: 4,
+                progress: 100,
+                outputVideoIds: [vidId],
+                stageMessage: `สร้างวิดีโอด้วย ${browserEngine === 'meta_ai' ? 'Meta.ai' : 'Google Flow'} และบันทึกลงคลังเรียบร้อย!`,
+              });
+              this.store.logHistory(
+                'generation',
+                `Generated AI video (${browserEngine === 'meta_ai' ? 'Meta.ai' : 'Google Flow'})`,
+                videoItem.title,
+                'ok',
+              );
+              this.emit({
+                type: 'toast',
+                payload: {
+                  message: `✅ สร้างวิดีโอ "${videoItem.title.slice(0, 36)}" เสร็จและเก็บลงคลังแล้ว!`,
+                  tone: 'ok',
+                },
+              });
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              const cancelled = this.cancelledJobs.has(job.id);
+              updateJob({
+                status: cancelled ? 'cancelled' : 'failed',
+                errorMessage: cancelled ? null : msg,
+                stageMessage: cancelled ? 'ยกเลิกแล้ว' : `ล้มเหลว: ${msg}`,
+              });
+              this.store.logHistory(
+                'generation',
+                cancelled ? 'Cancelled AI generation' : 'AI browser generation failed',
+                msg,
+                cancelled ? 'ok' : 'error',
+              );
+              if (!cancelled) {
+                this.emit({ type: 'toast', payload: { message: `⚠️ ${msg}`, tone: 'error' } });
+              }
+            } finally {
+              this.cancelledJobs.delete(job.id);
             }
-          });
-          this.store.logHistory('generation', `Launched ${platform} Studio`, job.hookText);
+          })();
+
           return this.store.getState().generations.find((g) => g.id === job.id);
         }
 
@@ -1068,6 +1266,8 @@ export class StudioRpcRouter {
                   : `${product?.shortName || job.hookText || 'Studio Clip'}`,
               productId: product?.id ?? null,
               generationId: job.id,
+              accountId: videoAccountId || null,
+              provider: 'local_motion',
               filePath: rendered.filePath,
               originalFilePath: rendered.filePath,
               posterPath: rendered.posterPath,
@@ -1092,6 +1292,7 @@ export class StudioRpcRouter {
             const g = d.generations.find((x) => x.id === job.id);
             if (g) {
               g.status = 'completed';
+              g.currentStep = 4;
               g.progress = 100;
               g.outputVideoIds = producedIds;
               g.stageMessage = `Generated ${producedIds.length} MP4 clip(s) into Video Library.`;
@@ -1122,10 +1323,12 @@ export class StudioRpcRouter {
 
       case 'generations.cancel': {
         const id = String(p.id);
+        this.cancelledJobs.add(id);
         this.store.update((d) => {
           const g = d.generations.find((x) => x.id === id);
           if (g && (g.status === 'queued' || g.status === 'running')) {
             g.status = 'cancelled';
+            g.stageMessage = 'ยกเลิกแล้ว';
             g.updatedAt = new Date().toISOString();
           }
         });
@@ -1322,7 +1525,10 @@ export class StudioRpcRouter {
           firstComment: String(p.firstComment || ''),
           pinBasket: p.pinBasket !== undefined ? Boolean(p.pinBasket) : undefined,
           autoSound: p.autoSound !== undefined ? Boolean(p.autoSound) : undefined,
+          aiLabel: p.aiLabel !== undefined ? Boolean(p.aiLabel) : true,
           linkPlacement: (p.linkPlacement as PostItem['linkPlacement']) || undefined,
+          adbDeviceSerial: typeof p.adbDeviceSerial === 'string' ? p.adbDeviceSerial : null,
+          adbSteps: [],
           scheduledAt: typeof p.scheduledAt === 'string' && p.scheduledAt ? p.scheduledAt : null,
           status: (p.status as PostStatus) || (p.scheduledAt ? 'scheduled' : 'draft'),
           resultNote: null,
@@ -1344,14 +1550,123 @@ export class StudioRpcRouter {
         const acct =
           state.accounts.find((a) => a.id === post.accountId) ||
           state.accounts.find((a) => a.platform === post.platform);
-
-        let openedUrl = '';
-        if (acct) {
-          const res = await this.sessions.openAccountWindow(acct.id, post.platform, 'studio');
-          openedUrl = res.url;
-        }
         const vid = state.videos.find((v) => v.id === post.videoId);
-        if (vid && this.hooks.revealPath && p.revealFile !== false) {
+        const fullCaption = [post.caption, post.hashtags.join(' ')].filter(Boolean).join('\n');
+
+        // 1. Real Android ADB Posting for Shopee Video!
+        if (post.platform === 'shopee') {
+          let targetSerial =
+            (typeof p.adbDeviceSerial === 'string' && p.adbDeviceSerial) ||
+            post.adbDeviceSerial ||
+            acct?.adbDeviceSerial ||
+            '';
+
+          if (!targetSerial) {
+            const scan = await listAdbDevices(this.store);
+            const firstOnline = scan.devices.find((d) => d.state === 'device');
+            if (firstOnline) targetSerial = firstOnline.serial;
+          }
+
+          if (!targetSerial) {
+            const errNote =
+              'ไม่พบมือถือ Android ที่เชื่อมต่อ USB — กรุณาเสียบสาย USB และผูกมือถือที่หน้า บัญชีของฉัน → แท็บมือถือ ก่อนกดโพสต์เลย';
+            this.store.update((d) => {
+              const target = d.posts.find((x) => x.id === id);
+              if (target) {
+                target.status = 'failed';
+                target.resultNote = errNote;
+                target.updatedAt = new Date().toISOString();
+              }
+            });
+            return this.store.getState().posts.find((x) => x.id === id);
+          }
+
+          if (!vid || !fs.existsSync(vid.filePath)) {
+            const errNote = 'ไม่พบไฟล์วิดีโอในเครื่องสำหรับส่งเข้ามือถือ';
+            this.store.update((d) => {
+              const target = d.posts.find((x) => x.id === id);
+              if (target) {
+                target.status = 'failed';
+                target.resultNote = errNote;
+                target.updatedAt = new Date().toISOString();
+              }
+            });
+            return this.store.getState().posts.find((x) => x.id === id);
+          }
+
+          this.store.update((d) => {
+            const target = d.posts.find((x) => x.id === id);
+            if (target) {
+              target.status = 'publishing';
+              target.adbDeviceSerial = targetSerial;
+              target.adbSteps = [];
+              target.resultNote = `กำลังส่งวิดีโอเข้ามือถือ ${targetSerial}...`;
+              target.updatedAt = new Date().toISOString();
+            }
+          });
+
+          try {
+            const res = await publishShopeeVideoViaAdb(this.store, {
+              serial: targetSerial,
+              videoFilePath: vid.filePath,
+              caption: post.caption,
+              hashtags: post.hashtags,
+              affiliateLink: post.affiliateLink,
+              aiLabel: post.aiLabel !== false,
+              autoSubmit: p.autoSubmit !== false,
+              onStep: (stepMsg) => {
+                this.store.update((d) => {
+                  const target = d.posts.find((x) => x.id === id);
+                  if (target) {
+                    target.adbSteps = [...(target.adbSteps || []), stepMsg];
+                    target.resultNote = stepMsg;
+                    target.updatedAt = new Date().toISOString();
+                  }
+                });
+              },
+            });
+
+            this.store.update((d) => {
+              const target = d.posts.find((x) => x.id === id);
+              if (target) {
+                target.status = 'published';
+                target.adbSteps = res.steps;
+                target.resultNote = res.summary;
+                target.updatedAt = new Date().toISOString();
+              }
+              const vTarget = d.videos.find((v) => v.id === vid.id);
+              if (vTarget) vTarget.status = 'posted';
+            });
+            this.store.logHistory('post', `Shopee Video ADB (${targetSerial})`, res.summary, 'ok');
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.store.update((d) => {
+              const target = d.posts.find((x) => x.id === id);
+              if (target) {
+                target.status = 'failed';
+                target.resultNote = msg;
+                target.updatedAt = new Date().toISOString();
+              }
+            });
+            this.store.logHistory('post', 'Shopee ADB post failed', msg, 'error');
+          }
+          return this.store.getState().posts.find((x) => x.id === id);
+        }
+
+        // 2. TikTok / Facebook Automated Browser Upload Composer
+        let resultNote = `Marked published at ${new Date().toLocaleTimeString()}.`;
+        if (acct) {
+          const res = await publishVideoViaBrowserSession({
+            accountId: acct.id,
+            platform: post.platform,
+            videoFilePath: vid?.filePath || null,
+            captionText: fullCaption,
+            affiliateLink: post.affiliateLink,
+          });
+          if (res.opened) {
+            resultNote = `เปิดหน้า ${post.platform.toUpperCase()} Studio แล้ว${res.attachedFile ? ' • แนบไฟล์วิดีโออัตโนมัติ' : ''}${res.filledCaption ? ' • กรอกแคปชันแล้ว' : ''}`;
+          }
+        } else if (vid && this.hooks.revealPath && p.revealFile !== false) {
           await this.hooks.revealPath(vid.filePath);
         }
 
@@ -1359,9 +1674,7 @@ export class StudioRpcRouter {
           const target = d.posts.find((x) => x.id === id);
           if (target) {
             target.status = 'published';
-            target.resultNote = openedUrl
-              ? `Opened ${post.platform} studio (${openedUrl}) with ready clip & caption.`
-              : `Marked published at ${new Date().toLocaleTimeString()}.`;
+            target.resultNote = resultNote;
             target.updatedAt = new Date().toISOString();
           }
           if (vid) {
@@ -1381,8 +1694,45 @@ export class StudioRpcRouter {
         return { ok: true };
       }
 
+      case 'posts.deleteMany': {
+        const ids = Array.isArray(p.ids) ? new Set(p.ids.map(String)) : new Set<string>();
+        this.store.update((d) => {
+          d.posts = d.posts.filter((x) => !ids.has(x.id));
+        });
+        return { ok: true, deleted: ids.size };
+      }
+
       case 'phone.devices':
         return listAdbDevices(this.store);
+
+      case 'phone.bindAccount': {
+        const acctId = typeof p.accountId === 'string' && p.accountId ? p.accountId : null;
+        const serial = typeof p.serial === 'string' && p.serial ? p.serial : null;
+        this.store.update((d) => {
+          if (serial) {
+            for (const a of d.accounts) {
+              if (a.adbDeviceSerial === serial) a.adbDeviceSerial = null;
+            }
+          }
+          if (acctId) {
+            const target = d.accounts.find((a) => a.id === acctId);
+            if (target) target.adbDeviceSerial = serial;
+          }
+        });
+        return { ok: true };
+      }
+
+      case 'phone.test': {
+        const serial = String(p.serial || '');
+        if (!serial) throw new Error('Device serial is required');
+        return inspectAdbDevice(this.store, serial);
+      }
+
+      case 'phone.screenshot': {
+        const serial = String(p.serial || '');
+        if (!serial) throw new Error('Device serial is required');
+        return captureAdbScreenshot(this.store, serial);
+      }
 
       // ---------- MCP ----------
       case 'mcp.status':
