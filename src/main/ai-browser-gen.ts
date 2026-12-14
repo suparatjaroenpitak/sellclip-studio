@@ -838,16 +838,18 @@ async function snapshotMediaUrls(win: import('electron').BrowserWindow): Promise
 
 interface MetaSidebarSnapshot {
   count: number;
-  topKey: string;
+  topHref: string;
+  hrefs: string[];
   keys: string[];
 }
 
 /**
- * Snapshots left-sidebar chat entries on Meta.ai ("ประวัติ / History") BEFORE submitting a prompt
- * using StyleX-aware row detection (Meta.ai renders sidebar rows as <div role="button"> / cursor:pointer, NOT <nav><a>!).
+ * Snapshots left-sidebar chat entries on Meta.ai ("ประวัติ / History") BEFORE submitting a prompt.
+ * Meta.ai renders each history item as `<li><div><a href="/prompt/<UUID>"><span>title</span></a></div></li>`
+ * (with StyleX fallback for non-anchor rows). Captures ALL unique `/prompt/<UUID>` hrefs below "ประวัติ".
  */
 async function snapshotMetaSidebarChats(win: import('electron').BrowserWindow): Promise<MetaSidebarSnapshot> {
-  if (win.isDestroyed()) return { count: 0, topKey: '', keys: [] };
+  if (win.isDestroyed()) return { count: 0, topHref: '', hrefs: [], keys: [] };
   try {
     return (await win.webContents.executeJavaScript(
       `(() => {
@@ -855,13 +857,13 @@ async function snapshotMetaSidebarChats(win: import('electron').BrowserWindow): 
         const historyHeading = Array.from(document.querySelectorAll('div, span, h2, h3, p')).find((el) => {
           if (el.childElementCount > 2) return false;
           const r = el.getBoundingClientRect();
-          if (r.left > 260 || r.width > 260 || r.width < 12 || r.height < 10) return false;
+          if (r.left > 280 || r.width > 280 || r.width < 12 || r.height < 10) return false;
           return /^(ประวัติ|history|recent|ล่าสุด|วันนี้|today)$/i.test((el.innerText || '').trim());
         });
         const pinnedHeading = Array.from(document.querySelectorAll('div, span, h2, h3, p')).find((el) => {
           if (el.childElementCount > 2) return false;
           const r = el.getBoundingClientRect();
-          if (r.left > 260 || r.width > 260 || r.width < 12) return false;
+          if (r.left > 280 || r.width > 280 || r.width < 12) return false;
           return /^(ปักหมุดแล้ว|pinned)$/i.test((el.innerText || '').trim());
         });
         const minY = historyHeading
@@ -870,48 +872,68 @@ async function snapshotMetaSidebarChats(win: import('electron').BrowserWindow): 
             ? pinnedHeading.getBoundingClientRect().bottom + 140
             : 210;
 
+        // Primary: exact <a href="/prompt/..."> / <a href="/c/..."> chat links under "ประวัติ"
+        const anchors = Array.from(document.querySelectorAll('a[href*="/prompt/"], a[href*="/c/"]'))
+          .filter((a) => {
+            if (a.closest?.('#sellclip-ai-hud')) return false;
+            const r = a.getBoundingClientRect();
+            return r.width >= 60 && r.height >= 18 && r.left <= 160 && r.right <= 360 && r.top >= minY;
+          })
+          .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+
+        if (anchors.length > 0) {
+          const hrefs = [];
+          const keys = [];
+          for (const a of anchors) {
+            const href = a.getAttribute('href') || '';
+            const txt = (a.innerText || '').replace(/\\s+/g, ' ').trim();
+            if (!href || NAV_SKIP_RE.test(txt)) continue;
+            if (!hrefs.includes(href)) {
+              hrefs.push(href);
+              keys.push(href + '|' + txt.slice(0, 60));
+            }
+          }
+          return { count: hrefs.length, topHref: hrefs[0] || '', hrefs, keys };
+        }
+
+        // Fallback: StyleX clickable rows if Meta.ai ever removes <a> tags
         const raw = [];
-        const nodes = Array.from(document.querySelectorAll('a, [role="link"], [role="button"], [tabindex="0"], [role="listitem"], div'));
+        const nodes = Array.from(document.querySelectorAll('[role="link"], [role="button"], [tabindex="0"], [role="listitem"], div'));
         for (const el of nodes) {
           if (el.closest?.('#sellclip-ai-hud')) continue;
           const r = el.getBoundingClientRect();
-          if (r.left > 130 || r.right > 345 || r.width < 75 || r.height < 22 || r.height > 64) continue;
-          if (r.top < minY || r.bottom > window.innerHeight - 52) continue;
-          const tag = el.tagName;
+          if (r.left > 140 || r.right > 360 || r.width < 75 || r.height < 20 || r.height > 64) continue;
+          if (r.top < minY || r.bottom > window.innerHeight - 40) continue;
           const role = el.getAttribute('role') || '';
-          const interactive = tag === 'A' || role === 'link' || role === 'button' || role === 'listitem' || el.getAttribute('tabindex') === '0' || getComputedStyle(el).cursor === 'pointer';
+          const interactive = role === 'link' || role === 'button' || role === 'listitem' || el.getAttribute('tabindex') === '0' || getComputedStyle(el).cursor === 'pointer';
           if (!interactive) continue;
-          const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+          const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
           if (!txt || txt.length > 140 || NAV_SKIP_RE.test(txt)) continue;
-          const href = el.getAttribute('href') || el.querySelector?.('a')?.getAttribute('href') || '';
-          raw.push({ top: r.top, width: r.width, isAnchor: tag === 'A', key: href + '|' + txt.slice(0, 60) });
+          const href = el.getAttribute('href') || el.closest?.('a')?.getAttribute('href') || el.querySelector?.('a')?.getAttribute('href') || '';
+          raw.push({ top: r.top, width: r.width, href, key: href + '|' + txt.slice(0, 60) });
         }
-
-        // Deduplicate nested elements belonging to the same visual sidebar row (within 14px Y-band)
         raw.sort((a, b) => a.top - b.top);
         const rows = [];
         for (const item of raw) {
           const existing = rows.find((x) => Math.abs(x.top - item.top) < 14);
-          if (!existing) {
-            rows.push(item);
-          } else if ((item.isAnchor && !existing.isAnchor) || (item.width > existing.width && item.width <= 320)) {
-            Object.assign(existing, item);
-          }
+          if (!existing) rows.push(item);
         }
+        const hrefs = rows.map((x) => x.href).filter(Boolean);
         const keys = rows.map((x) => x.key);
-        return { count: rows.length, topKey: keys[0] || '', keys };
+        return { count: rows.length, topHref: hrefs[0] || '', hrefs, keys };
       })()`,
       true,
     )) as MetaSidebarSnapshot;
   } catch {
-    return { count: 0, topKey: '', keys: [] };
+    return { count: 0, topHref: '', hrefs: [], keys: [] };
   }
 }
 
 /**
  * Ensures the Meta.ai window is actively viewing the newly created chat thread (not stuck on the Home screen
  * "ฉันช่วยอะไรคุณได้บ้าง" while the new chat sits unopened in the left sidebar "ประวัติ") and keeps chat scrolled down!
- * Supports Meta.ai's StyleX <div> sidebar rows, auto-expands collapsed sidebar, and detects duplicate-prefix new chats.
+ * Uses exact `/prompt/<UUID>` links below "ประวัติ", auto-expands collapsed sidebar, and verifies pathname navigation
+ * with a 3-tier click strategy (trustedClickAt -> DOM anchor.click() -> direct loadURL fallback).
  */
 async function ensureInsideActiveMetaChat(
   win: import('electron').BrowserWindow,
@@ -929,7 +951,7 @@ async function ensureInsideActiveMetaChat(
         `(() => {
           const hasSidebarText = Array.from(document.querySelectorAll('div, span, a, button')).some((el) => {
             const r = el.getBoundingClientRect();
-            if (r.left > 240 || r.width < 10) return false;
+            if (r.left > 260 || r.width < 10) return false;
             return /^(ประวัติ|แชทใหม่|ปักหมุดแล้ว|history|new chat)$/i.test((el.innerText || '').trim());
           });
           if (hasSidebarText) return null;
@@ -958,13 +980,15 @@ async function ensureInsideActiveMetaChat(
 
     const info = (await win.webContents.executeJavaScript(
       `((prevSnap, hint) => {
-        const prevSet = new Set(prevSnap.keys || []);
+        const prevHrefSet = new Set(prevSnap.hrefs || []);
+        const prevKeySet = new Set(prevSnap.keys || []);
         const prevCount = prevSnap.count || 0;
         const path = window.location.pathname || '/';
         const bodyTxt = document.body?.innerText || '';
+        // Note: document.body.innerText starts with the sidebar (2,000+ chars), so search full text!
         const onHomeWelcome =
           path === '/' ||
-          /ฉันช่วยอะไรคุณได้บ้าง|ask meta ai anything|how can i help/i.test(bodyTxt.slice(0, 1200));
+          /ฉันช่วยอะไรคุณได้บ้าง|ask meta ai anything|how can i help/i.test(bodyTxt);
 
         // Always keep main chat scroller scrolled to the latest message at bottom
         const scrollers = Array.from(document.querySelectorAll('main, [role="main"], div')).filter((el) => {
@@ -979,13 +1003,13 @@ async function ensureInsideActiveMetaChat(
         const historyHeading = Array.from(document.querySelectorAll('div, span, h2, h3, p')).find((el) => {
           if (el.childElementCount > 2) return false;
           const r = el.getBoundingClientRect();
-          if (r.left > 260 || r.width > 260 || r.width < 12 || r.height < 10) return false;
+          if (r.left > 280 || r.width > 280 || r.width < 12 || r.height < 10) return false;
           return /^(ประวัติ|history|recent|ล่าสุด|วันนี้|today)$/i.test((el.innerText || '').trim());
         });
         const pinnedHeading = Array.from(document.querySelectorAll('div, span, h2, h3, p')).find((el) => {
           if (el.childElementCount > 2) return false;
           const r = el.getBoundingClientRect();
-          if (r.left > 260 || r.width > 260 || r.width < 12) return false;
+          if (r.left > 280 || r.width > 280 || r.width < 12) return false;
           return /^(ปักหมุดแล้ว|pinned)$/i.test((el.innerText || '').trim());
         });
         const minY = historyHeading
@@ -994,113 +1018,187 @@ async function ensureInsideActiveMetaChat(
             ? pinnedHeading.getBoundingClientRect().bottom + 140
             : 210;
 
-        const raw = [];
-        const nodes = Array.from(document.querySelectorAll('a, [role="link"], [role="button"], [tabindex="0"], [role="listitem"], div'));
-        for (const el of nodes) {
-          if (el.closest?.('#sellclip-ai-hud')) continue;
-          const r = el.getBoundingClientRect();
-          if (r.left > 130 || r.right > 345 || r.width < 75 || r.height < 22 || r.height > 64) continue;
-          if (r.top < minY || r.bottom > window.innerHeight - 52) continue;
-          const tag = el.tagName;
-          const role = el.getAttribute('role') || '';
-          const interactive = tag === 'A' || role === 'link' || role === 'button' || role === 'listitem' || el.getAttribute('tabindex') === '0' || getComputedStyle(el).cursor === 'pointer';
-          if (!interactive) continue;
-          const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
-          if (!txt || txt.length > 140 || NAV_SKIP_RE.test(txt)) continue;
-          const href = el.getAttribute('href') || el.querySelector?.('a')?.getAttribute('href') || '';
-          const key = href + '|' + txt.slice(0, 60);
+        const isBlueRgb = (bg) => {
+          if (!bg) return false;
+          const nums = bg.match(/\\d+/g);
+          if (!nums || nums.length < 3) return false;
+          const r = Number(nums[0]);
+          const g = Number(nums[1]);
+          const b = Number(nums[2]);
+          return r <= 75 && g >= 85 && g <= 175 && b >= 195;
+        };
 
-          const hasBlueDot = Array.from(el.querySelectorAll('span, div, svg')).some((dot) => {
+        const checkBlueDot = (root) =>
+          Array.from(root.querySelectorAll('span, div, svg')).some((dot) => {
             const dr = dot.getBoundingClientRect();
             if (dr.width < 4 || dr.width > 14 || dr.height < 4 || dr.height > 14) return false;
-            const bg = getComputedStyle(dot).backgroundColor || '';
-            return /rgb\(\s*(0|[1-6][0-9]),\s*(9[0-9]|1[0-5][0-9]),\s*(2[0-5][0-9])/i.test(bg);
+            return isBlueRgb(getComputedStyle(dot).backgroundColor || '');
           });
 
-          const bg = getComputedStyle(el).backgroundColor || '';
-          const hasSelectedBg =
-            bg &&
-            bg !== 'transparent' &&
-            bg !== 'rgba(0, 0, 0, 0)' &&
-            bg !== 'rgb(255, 255, 255)' &&
-            bg !== 'rgb(0, 0, 0)';
-          const isActive =
-            (href && path !== '/' && href.includes(path)) ||
-            el.getAttribute('aria-current') === 'page' ||
-            (!onHomeWelcome && hasSelectedBg);
+        // Primary: exact <a href="/prompt/..."> / <a href="/c/..."> items under "ประวัติ"
+        let candidates = Array.from(document.querySelectorAll('a[href*="/prompt/"], a[href*="/c/"]'))
+          .filter((a) => {
+            if (a.closest?.('#sellclip-ai-hud')) return false;
+            const r = a.getBoundingClientRect();
+            return r.width >= 60 && r.height >= 18 && r.left <= 160 && r.right <= 360 && r.top >= minY;
+          })
+          .map((a) => {
+            const r = a.getBoundingClientRect();
+            const href = a.getAttribute('href') || '';
+            const txt = (a.innerText || '').replace(/\\s+/g, ' ').trim();
+            const key = href + '|' + txt.slice(0, 60);
+            const isNew = href ? !prevHrefSet.has(href) : !prevKeySet.has(key);
+            const isActive =
+              (href && path !== '/' && (path === href || path.startsWith(href) || href.includes(path))) ||
+              a.getAttribute('aria-current') === 'page';
+            return {
+              x: r.left + r.width / 2,
+              y: r.top + r.height / 2,
+              top: r.top,
+              bottom: r.bottom,
+              href,
+              txt,
+              key,
+              isNew,
+              hasBlueDot: checkBlueDot(a.parentElement || a),
+              isActive,
+            };
+          })
+          .filter((c) => c.txt && !NAV_SKIP_RE.test(c.txt))
+          .sort((a, b) => a.top - b.top);
 
-          raw.push({
-            x: r.left + r.width / 2,
-            y: r.top + r.height / 2,
-            top: r.top,
-            width: r.width,
-            isAnchor: tag === 'A',
-            href,
-            txt,
-            key,
-            isNew: !prevSet.has(key),
-            hasBlueDot,
-            isActive,
-          });
-        }
-
-        // Deduplicate nested elements belonging to the same visual sidebar row (within 14px Y-band)
-        raw.sort((a, b) => a.top - b.top);
-        const candidates = [];
-        for (const item of raw) {
-          const existing = candidates.find((x) => Math.abs(x.top - item.top) < 14);
-          if (!existing) {
-            candidates.push(item);
-          } else {
-            existing.hasBlueDot = existing.hasBlueDot || item.hasBlueDot;
-            existing.isActive = existing.isActive || item.isActive;
-            if ((item.isAnchor && !existing.isAnchor) || (item.width > existing.width && item.width <= 320)) {
-              existing.x = item.x;
-              existing.y = item.y;
-              existing.width = item.width;
-              existing.href = item.href || existing.href;
-              existing.key = item.key;
-              existing.isNew = !prevSet.has(item.key);
+        // Fallback if no <a> chat links found: StyleX clickable rows
+        if (candidates.length === 0) {
+          const raw = [];
+          const nodes = Array.from(document.querySelectorAll('[role="link"], [role="button"], [tabindex="0"], [role="listitem"], div'));
+          for (const el of nodes) {
+            if (el.closest?.('#sellclip-ai-hud')) continue;
+            const r = el.getBoundingClientRect();
+            if (r.left > 140 || r.right > 360 || r.width < 75 || r.height < 20 || r.height > 64) continue;
+            if (r.top < minY || r.bottom > window.innerHeight - 40) continue;
+            const role = el.getAttribute('role') || '';
+            const interactive = role === 'link' || role === 'button' || role === 'listitem' || el.getAttribute('tabindex') === '0' || getComputedStyle(el).cursor === 'pointer';
+            if (!interactive) continue;
+            const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+            if (!txt || txt.length > 140 || NAV_SKIP_RE.test(txt)) continue;
+            const href = el.getAttribute('href') || el.closest?.('a')?.getAttribute('href') || el.querySelector?.('a')?.getAttribute('href') || '';
+            const key = href + '|' + txt.slice(0, 60);
+            raw.push({
+              x: r.left + r.width / 2,
+              y: r.top + r.height / 2,
+              top: r.top,
+              bottom: r.bottom,
+              href,
+              txt,
+              key,
+              isNew: href ? !prevHrefSet.has(href) : !prevKeySet.has(key),
+              hasBlueDot: checkBlueDot(el),
+              isActive: (href && path !== '/' && href.includes(path)) || el.getAttribute('aria-current') === 'page',
+            });
+          }
+          raw.sort((a, b) => a.top - b.top);
+          for (const item of raw) {
+            if (!candidates.some((x) => Math.abs(x.top - item.top) < 14)) {
+              candidates.push(item);
             }
           }
         }
 
-        // Priority 1: A brand-new sidebar chat created after submit that we are NOT currently viewing!
-        const newUnopened = candidates.find((c) => c.isNew && !c.isActive);
-        if (newUnopened) {
-          return { click: { x: newUnopened.x, y: newUnopened.y, txt: newUnopened.txt, reason: 'new_sidebar_chat' } };
-        }
+        const chooseTarget = () => {
+          // Priority 1: Brand-new chat UUID under "ประวัติ" created after submit that we are NOT currently viewing!
+          const newUnopened = candidates.find((c) => c.isNew && !c.isActive);
+          if (newUnopened) return { ...newUnopened, reason: 'new_sidebar_chat' };
 
-        // Priority 2: A new chat with identical truncated prefix was prepended at top of "ประวัติ" (list grew!) and is NOT active
-        if (candidates.length > prevCount && candidates[0] && !candidates[0].isActive) {
-          return { click: { x: candidates[0].x, y: candidates[0].y, txt: candidates[0].txt, reason: 'prepended_top_chat' } };
-        }
+          // Priority 2: Topmost chat under "ประวัติ" changed from beforeSnap.topHref and we are NOT viewing it!
+          if (candidates[0] && prevSnap.topHref && candidates[0].href && candidates[0].href !== prevSnap.topHref && !candidates[0].isActive) {
+            return { ...candidates[0], reason: 'top_href_changed' };
+          }
 
-        // Priority 3: Still stuck on Home welcome screen -> click the newest / top chat right under "ประวัติ"!
-        if (onHomeWelcome && candidates.length > 0) {
-          const hintWords = (hint || '').split(/\s+/).filter((w) => w.length >= 4).slice(0, 5);
-          const matched =
-            candidates.find((c) => c.isNew) ||
-            candidates.find((c) => c.hasBlueDot && !c.isActive) ||
-            candidates.find((c) => hintWords.some((w) => c.txt.toLowerCase().includes(w.toLowerCase()))) ||
-            candidates[0];
-          if (matched && !matched.isActive) {
-            return { click: { x: matched.x, y: matched.y, txt: matched.txt, reason: 'home_top_history' } };
+          // Priority 3: List grew and topmost row is not active
+          if (candidates.length > prevCount && candidates[0] && !candidates[0].isActive) {
+            return { ...candidates[0], reason: 'prepended_top_chat' };
+          }
+
+          // Priority 4: Still stuck on Home welcome screen ("ฉันช่วยอะไรคุณได้บ้าง" or path === '/') -> click top history chat!
+          if (onHomeWelcome && candidates.length > 0) {
+            const hintWords = (hint || '').split(/\\s+/).filter((w) => w.length >= 4).slice(0, 6);
+            const matched =
+              candidates.find((c) => c.isNew) ||
+              candidates.find((c) => c.hasBlueDot && !c.isActive) ||
+              candidates.find((c) => hintWords.some((w) => c.txt.toLowerCase().includes(w.toLowerCase()))) ||
+              candidates[0];
+            if (matched && !matched.isActive) {
+              return { ...matched, reason: 'home_top_history' };
+            }
+          }
+
+          return null;
+        };
+
+        const picked = chooseTarget();
+        if (!picked) return { click: null };
+
+        // Ensure target link is scrolled into the visible sidebar viewport before returning coordinates
+        if (picked.href) {
+          const anchor = Array.from(document.querySelectorAll('a[href]')).find((a) => a.getAttribute('href') === picked.href);
+          if (anchor) {
+            anchor.scrollIntoView({ block: 'nearest' });
+            const nr = anchor.getBoundingClientRect();
+            if (nr.width >= 40 && nr.height >= 16) {
+              picked.x = nr.left + nr.width / 2;
+              picked.y = nr.top + nr.height / 2;
+            }
           }
         }
 
-        return { click: null };
+        return {
+          click: {
+            x: picked.x,
+            y: picked.y,
+            href: picked.href,
+            txt: picked.txt,
+            reason: picked.reason,
+          },
+        };
       })(${JSON.stringify(beforeSnap)}, ${JSON.stringify(promptHint.slice(0, 80))})`,
       true,
-    )) as { click: { x: number; y: number; txt: string; reason: string } | null } | null;
+    )) as { click: { x: number; y: number; href: string; txt: string; reason: string } | null } | null;
 
     if (info?.click) {
       if (win.isMinimized()) win.restore();
       win.show();
       win.focus();
       await sleep(150);
+
+      // Tier 1: Trusted native pointer click on the sidebar chat link
       await trustedClickAt(win, info.click.x, info.click.y);
-      await sleep(1500);
+      await sleep(1100);
+
+      if (info.click.href) {
+        const afterUrl1 = win.webContents.getURL() || '';
+        if (!afterUrl1.includes(info.click.href)) {
+          // Tier 2: Direct DOM anchor.click() (triggers React Router SPA transition without full reload)
+          await win.webContents
+            .executeJavaScript(
+              `((targetHref) => {
+                const a = Array.from(document.querySelectorAll('a[href]')).find((el) => el.getAttribute('href') === targetHref);
+                if (a) { a.click(); return true; }
+                return false;
+              })(${JSON.stringify(info.click.href)})`,
+              true,
+            )
+            .catch(() => false);
+          await sleep(1100);
+        }
+
+        const afterUrl2 = win.webContents.getURL() || '';
+        if (!afterUrl2.includes(info.click.href)) {
+          // Tier 3: Guaranteed URL navigation to the exact newly created Meta.ai chat thread
+          const fullUrl = new URL(info.click.href, 'https://www.meta.ai').toString();
+          await win.loadURL(fullUrl).catch(() => {});
+          await sleep(1400);
+        }
+      }
       return true;
     }
   } catch {
@@ -1627,7 +1725,7 @@ export async function runAiBrowserGeneration(
       const beforeImgSidebar: MetaSidebarSnapshot =
         req.imageEngine === 'meta_ai'
           ? await snapshotMetaSidebarChats(win)
-          : { count: 0, topKey: '', keys: [] };
+          : { count: 0, topHref: '', hrefs: [], keys: [] };
       await fillPromptAndSubmit(win, fullImgPrompt);
 
       if (req.imageEngine === 'meta_ai') {
@@ -1912,7 +2010,7 @@ export async function runAiBrowserGeneration(
     const beforeVidSidebar: MetaSidebarSnapshot =
       req.videoEngine === 'meta_ai'
         ? await snapshotMetaSidebarChats(vidWin)
-        : { count: 0, topKey: '', keys: [] };
+        : { count: 0, topHref: '', hrefs: [], keys: [] };
     if (!triggeredInPlaceAnimate) {
       // If we are ALREADY in the same Meta.ai chat right after Stage 2 created the hero image,
       // DO NOT re-upload the product image — ask Meta.ai to animate the hero image directly above!
