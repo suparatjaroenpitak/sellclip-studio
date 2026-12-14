@@ -1,9 +1,13 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Download,
   ExternalLink,
   KeyRound,
+  Keyboard,
+  Loader2,
   LogOut,
+  MonitorPlay,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -66,6 +70,22 @@ export const AccountsPage: React.FC = () => {
   >({});
   const [screenPreview, setScreenPreview] = useState<{ serial: string; dataUrl: string } | null>(null);
   const [testingSerial, setTestingSerial] = useState<string | null>(null);
+  const [phoneTools, setPhoneTools] = useState<{
+    adbPath: string | null;
+    scrcpyPath: string | null;
+    adbKeyboardApkPath: string | null;
+    ready: boolean;
+  } | null>(null);
+  const [installingTools, setInstallingTools] = useState(false);
+  const [installingKbSerial, setInstallingKbSerial] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (tab === 'phones') {
+      void rpc<NonNullable<typeof phoneTools>>('phone.toolsStatus')
+        .then((res) => setPhoneTools(res))
+        .catch(() => {});
+    }
+  }, [tab]);
 
   const resolvedPlatform: PlatformId =
     tab === 'provider' ? providerKind : tab === 'phones' ? 'shopee' : tab;
@@ -139,7 +159,62 @@ export const AccountsPage: React.FC = () => {
       </div>
 
       {tab === 'phones' ? (
-        /* PHONES PANEL (Android ADB Setup + Scanner + Account Binding + Live Screen Check) */
+        /* PHONES PANEL (1-Click scrcpy + ADB + ADBKeyboard Installer + Scanner + Account Binding) */
+        <div className="space-y-4">
+          {/* 1-Click Phone Tools Installer Bar (Genymobile/scrcpy + adb.exe + ADBKeyboard.apk) */}
+          <Card className="flex flex-wrap items-center justify-between gap-4 p-4">
+            <div className="space-y-1">
+              <div className="text-sm font-bold">
+                🔌 {isTh ? 'ชุดเครื่องมือเชื่อมมือถือ Android (Genymobile scrcpy + ADB + ADBKeyboard)' : 'Android USB Automation Suite (scrcpy + ADB + ADBKeyboard)'}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <Badge tone={phoneTools?.adbPath ? 'emerald' : 'amber'}>
+                  {phoneTools?.adbPath ? '✓ ADB พร้อมใช้งาน' : '⏳ ยังไม่ได้ติดตั้ง ADB'}
+                </Badge>
+                <Badge tone={phoneTools?.scrcpyPath ? 'emerald' : 'slate'}>
+                  {phoneTools?.scrcpyPath ? '✓ scrcpy จอสดพร้อม' : 'scrcpy ยังไม่ได้โหลด'}
+                </Badge>
+                <Badge tone={phoneTools?.adbKeyboardApkPath ? 'emerald' : 'slate'}>
+                  {phoneTools?.adbKeyboardApkPath ? '✓ ADBKeyboard.apk พร้อม' : 'ADBKeyboard ยังไม่ได้โหลด'}
+                </Badge>
+              </div>
+            </div>
+            <Button
+              variant={phoneTools?.scrcpyPath ? 'secondary' : 'primary'}
+              disabled={installingTools}
+              onClick={async () => {
+                setInstallingTools(true);
+                try {
+                  const res = await rpc<NonNullable<typeof phoneTools> & { tag?: string }>('phone.installTools');
+                  setPhoneTools(res);
+                  await refresh();
+                  notify(
+                    isTh
+                      ? `ดาวน์โหลดชุดเชื่อมมือถือ scrcpy ${res.tag || ''} + ADB + ADBKeyboard เรียบร้อย!`
+                      : 'Downloaded scrcpy + ADB + ADBKeyboard!',
+                  );
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : String(err), 'error');
+                } finally {
+                  setInstallingTools(false);
+                }
+              }}
+            >
+              {installingTools ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+              {installingTools
+                ? isTh
+                  ? 'กำลังดาวน์โหลด (~12 MB)...'
+                  : 'Downloading...'
+                : phoneTools?.scrcpyPath
+                  ? isTh
+                    ? 'อัปเดตชุดเชื่อมมือถือ'
+                    : 'Re-download Phone Tools'
+                  : isTh
+                    ? 'ดาวน์โหลดชุดเชื่อมมือถือ (ADB + scrcpy + คีย์บอร์ดไทย)'
+                    : 'Download Phone Tools (ADB + scrcpy)'}
+            </Button>
+          </Card>
+
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           <Card className="space-y-4 p-5 lg:col-span-7">
             <div className="flex items-center justify-between">
@@ -219,6 +294,38 @@ export const AccountsPage: React.FC = () => {
                             size="sm"
                             variant="secondary"
                             onClick={async () => {
+                              const res = await rpc<{ ok: boolean; message: string }>('phone.mirror', {
+                                serial: d.serial,
+                              });
+                              notify(res.message, res.ok ? 'ok' : 'error');
+                            }}
+                          >
+                            <MonitorPlay className="h-3.5 w-3.5 text-teal-500" /> จอสด
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={installingKbSerial === d.serial}
+                            onClick={async () => {
+                              setInstallingKbSerial(d.serial);
+                              try {
+                                const res = await rpc<{ ok: boolean; message: string }>(
+                                  'phone.installKeyboard',
+                                  { serial: d.serial },
+                                );
+                                notify(res.message, res.ok ? 'ok' : 'error');
+                              } finally {
+                                setInstallingKbSerial(null);
+                              }
+                            }}
+                          >
+                            <Keyboard className="h-3.5 w-3.5 text-amber-500" />
+                            {installingKbSerial === d.serial ? '...' : 'ลงคีย์บอร์ดไทย'}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={async () => {
                               const shot = await rpc<{ ok: boolean; dataUrl?: string; error?: string }>(
                                 'phone.screenshot',
                                 { serial: d.serial },
@@ -230,7 +337,7 @@ export const AccountsPage: React.FC = () => {
                               }
                             }}
                           >
-                            ดูหน้าจอ
+                            แคปจอ
                           </Button>
                         </div>
                       </div>
@@ -352,6 +459,7 @@ export const AccountsPage: React.FC = () => {
               </div>
             )}
           </Card>
+        </div>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">

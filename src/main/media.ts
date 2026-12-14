@@ -65,10 +65,31 @@ async function resolveExecutable(customPath: string, commandName: string): Promi
 
 export async function inspectSystemTools(store: StudioStore): Promise<SystemToolsStatus> {
   const { settings } = store.getState();
+
+  // Check bundled scrcpy/adb inside <dataDir>/tools/scrcpy automatically
+  let bundledAdb = '';
+  const scrcpyDir = path.join(store.dataDir, 'tools', 'scrcpy');
+  if (fs.existsSync(scrcpyDir)) {
+    const targetName = process.platform === 'win32' ? 'adb.exe' : 'adb';
+    const scanDir = (dir: string, depth: number): string => {
+      if (depth < 0) return '';
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, e.name);
+        if (e.isFile() && e.name.toLowerCase() === targetName) return full;
+        if (e.isDirectory()) {
+          const hit = scanDir(full, depth - 1);
+          if (hit) return hit;
+        }
+      }
+      return '';
+    };
+    bundledAdb = scanDir(scrcpyDir, 2);
+  }
+
   const [ffmpegPath, ffprobePath, adbPath] = await Promise.all([
     resolveExecutable(settings.ffmpegPath, 'ffmpeg'),
     resolveExecutable(settings.ffprobePath, 'ffprobe'),
-    resolveExecutable(settings.adbPath, 'adb'),
+    resolveExecutable(settings.adbPath || bundledAdb, 'adb'),
   ]);
 
   let ffmpegVersion: string | null = null;
@@ -436,10 +457,26 @@ export async function renderEditedVideo(
   videoId: string,
   spec: EditSpec,
   timedOverlays: Array<{ pngPath: string; startSec: number; endSec: number }>,
+  zoomMoments: Array<{ startSec: number; endSec: number; scale?: number }> = [],
 ): Promise<{ filePath: string; posterPath: string | null; info: VideoProbeInfo }> {
   const tools = await inspectSystemTools(store);
   if (!tools.ffmpegPath) {
     throw new Error('FFmpeg not found. Configure FFmpeg in Settings to render edits.');
+  }
+
+  // Probe whether source clip already has an audio track so SFX mixes cleanly with spoken dialogue
+  let hasSourceAudio = false;
+  if (tools.ffprobePath) {
+    try {
+      const { stdout } = await execFileAsync(
+        tools.ffprobePath,
+        ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', sourceVideoPath],
+        { windowsHide: true },
+      );
+      hasSourceAudio = stdout.trim().length > 0;
+    } catch {
+      hasSourceAudio = false;
+    }
   }
 
   const outPath = path.join(store.getMediaDir('videos'), `${videoId}_edit_${Date.now()}.mp4`);
@@ -464,6 +501,21 @@ export async function renderEditedVideo(
     vLabel = '[vspd]';
   }
 
+  // Real Punch-In Zoom moments (fast split + scaled crop overlay during highlight beats!)
+  const validZooms = (zoomMoments || []).filter((z) => z.endSec > z.startSec + 0.2).slice(0, 4);
+  if (validZooms.length > 0) {
+    const scaleFactor = Math.max(1.06, Math.min(1.22, validZooms[0].scale || 1.12)).toFixed(2);
+    const enableExpr = validZooms
+      .map((z) => `between(t,${Math.max(0, z.startSec).toFixed(2)},${z.endSec.toFixed(2)})`)
+      .join('+');
+    filters.push(`${vLabel}split=2[vzbase][vzsrc]`);
+    filters.push(
+      `[vzsrc]scale=trunc(iw*${scaleFactor}/2)*2:trunc(ih*${scaleFactor}/2)*2,crop=iw/${scaleFactor}:ih/${scaleFactor}:(iw-ow)/2:(ih-oh)/2[vzoomed]`,
+    );
+    filters.push(`[vzbase][vzoomed]overlay=0:0:enable='${enableExpr}'[vzout]`);
+    vLabel = '[vzout]';
+  }
+
   let inputIdx = 1;
   for (let i = 0; i < timedOverlays.length; i++) {
     const ov = timedOverlays[i];
@@ -471,7 +523,7 @@ export async function renderEditedVideo(
     inputs.push('-i', ov.pngPath);
     const nextLabel = `[vov${i}]`;
     const s = Math.max(0, ov.startSec).toFixed(2);
-    const e = Math.max(ov.startSec + 0.2, ov.endSec).toFixed(2);
+    const e = Math.max(ov.startSec + 0.15, ov.endSec).toFixed(2);
     filters.push(
       `${vLabel}[${inputIdx}:v]overlay=0:0:enable='between(t,${s},${e})'${nextLabel}`,
     );
@@ -479,23 +531,26 @@ export async function renderEditedVideo(
     inputIdx++;
   }
 
-  // Mix SFX cues onto audio track (or synthesized silent base)
+  // Mix SFX cues onto original spoken audio (preserving presenter voice!) or silent bed
   const validSfx = (spec.sfxCues || []).slice(0, 12);
   let audioMap = '0:a?';
 
   if (validSfx.length > 0) {
     const sfxLabels: string[] = [];
-    // Generate silent bed matching video so amix always works even on silent source videos
-    inputs.push('-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo');
-    const nullAudioIdx = inputIdx++;
-    sfxLabels.push(`[${nullAudioIdx}:a]`);
+    if (hasSourceAudio) {
+      sfxLabels.push('[0:a]');
+    } else {
+      inputs.push('-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo');
+      const nullAudioIdx = inputIdx++;
+      sfxLabels.push(`[${nullAudioIdx}:a]`);
+    }
 
     for (let i = 0; i < validSfx.length; i++) {
       const cue = validSfx[i];
       const wavPath = ensureSynthesizedSfx(store, cue.type);
       inputs.push('-i', wavPath);
       const delayMs = Math.max(0, Math.round(cue.timeSec * 1000));
-      const vol = Math.max(0.1, Math.min(1, cue.volume ?? 0.7)).toFixed(2);
+      const vol = Math.max(0.1, Math.min(1, cue.volume ?? 0.65)).toFixed(2);
       const lbl = `[sfx${i}]`;
       filters.push(`[${inputIdx}:a]adelay=${delayMs}|${delayMs},volume=${vol}${lbl}`);
       sfxLabels.push(lbl);
@@ -503,7 +558,7 @@ export async function renderEditedVideo(
     }
 
     filters.push(
-      `${sfxLabels.join('')}amix=inputs=${sfxLabels.length}:duration=first:dropout_transition=0[amixout]`,
+      `${sfxLabels.join('')}amix=inputs=${sfxLabels.length}:duration=first:dropout_transition=0:normalize=0[amixout]`,
     );
     audioMap = '[amixout]';
   }

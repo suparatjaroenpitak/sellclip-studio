@@ -1392,6 +1392,55 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
       return v;
     }
 
+    case 'videos.aiPlanEdit': {
+      const v = db.videos.find((x) => x.id === p.videoId);
+      if (!v) throw new Error('Video not found');
+      const prod = db.products.find((x) => x.id === v.productId) || null;
+      const dur = Math.max(4, v.durationSec || 8);
+      const seg = Math.max(1.4, Number((dur / 3).toFixed(1)));
+      const font = typeof p.preferredFont === 'string' && p.preferredFont !== 'auto' ? p.preferredFont : 'Kanit';
+      const titleShort = (prod?.shortName || v.title || 'สินค้าแนะนำ').slice(0, 26);
+      const pt1 = (prod?.sellingPoints?.[0] || 'ใช้งานง่าย คุ้มเกินราคา').slice(0, 26);
+      const pt2 = (prod?.sellingPoints?.[1] || 'ของดีบอกต่อ ส่งไว').slice(0, 26);
+      return {
+        usedOpenRouter: false,
+        model: 'web-template',
+        hasSpeech: false,
+        transcript: '',
+        coverTitle: titleShort,
+        coverCta: 'กดตะกร้าดูได้เลย',
+        callouts: [
+          { id: 'co1', startSec: 0.5, endSec: Math.min(dur, 3), text: pt1, bgColor: '#06b6d4', textColor: '#ffffff', position: 'upper' },
+          { id: 'co2', startSec: Number((dur * 0.42).toFixed(1)), endSec: Number((dur * 0.72).toFixed(1)), text: pt2, bgColor: '#fef3c7', textColor: '#1e293b', position: 'top' },
+          { id: 'co3', startSec: Math.max(3, Number((dur - 2.2).toFixed(1))), endSec: dur, text: 'กดตะกร้าดูได้เลย 🛒', bgColor: '#ea580c', textColor: '#ffffff', position: 'lower' },
+        ],
+        zoomMoments: [{ startSec: Number((dur * 0.25).toFixed(1)), endSec: Number((dur * 0.5).toFixed(1)), scale: 1.12 }],
+        spec: {
+          hookBanner: titleShort,
+          hookDurationSec: Math.min(2.4, dur),
+          subtitleFont: font,
+          subtitleSize: 40,
+          subtitleColor: '#ffffff',
+          subtitleAccentColor: '#2dd4bf',
+          subtitlePosition: 'bottom',
+          subtitles: [
+            { id: 'c1', startSec: 0.4, endSec: seg, text: `${titleShort} ตัวนี้ดีจริง!` },
+            { id: 'c2', startSec: Number((seg + 0.1).toFixed(1)), endSec: Number(Math.min(dur - 0.6, seg * 2).toFixed(1)), text: pt1 },
+            { id: 'c3', startSec: Number(Math.min(dur - 2, seg * 2 + 0.1).toFixed(1)), endSec: dur, text: 'กดตะกร้าซ้ายล่างก่อนหมดโปรนะ!' },
+          ],
+          sfxCues: [
+            { id: 's1', timeSec: 0.1, type: 'whoosh', volume: 0.65 },
+            { id: 's2', timeSec: 1.0, type: 'pop', volume: 0.7 },
+            { id: 's3', timeSec: Math.max(0.8, dur - 1.5), type: 'ding', volume: 0.65 },
+          ],
+          trimStartSec: 0,
+          trimEndSec: dur,
+          playbackSpeed: 1,
+          watermarkId: null,
+        },
+      };
+    }
+
     case 'videos.renderEdit': {
       const v = db.videos.find((x) => x.id === p.videoId);
       if (!v) throw new Error('Video not found');
@@ -1574,6 +1623,25 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
       return {
         ok: false,
         error: 'การดูหน้าจอมือถือ USB (ADB) ต้องรันผ่านแอป Desktop (Electron)',
+      };
+
+    case 'phone.toolsStatus':
+      return {
+        toolsDir: '',
+        adbPath: null,
+        scrcpyPath: null,
+        adbKeyboardApkPath: null,
+        ready: false,
+      };
+
+    case 'phone.installTools':
+      throw new Error('การดาวน์โหลด scrcpy + ADB + ADBKeyboard ใช้ได้ในแอป Desktop (Electron) ครับ');
+
+    case 'phone.installKeyboard':
+    case 'phone.mirror':
+      return {
+        ok: false,
+        message: 'ฟีเจอร์เชื่อมมือถือ USB (scrcpy / ADBKeyboard) ต้องรันผ่านแอป Desktop (Electron)',
       };
 
     // ---------- MCP ----------

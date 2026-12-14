@@ -50,6 +50,13 @@ import {
   publishShopeeVideoViaAdb,
   publishVideoViaBrowserSession,
 } from './adb-poster';
+import {
+  getPhoneToolsStatus,
+  installAdbKeyboardOnDevice,
+  installPhoneTools,
+  launchScrcpyMirror,
+} from './adb-tools';
+import { planAiVideoEdit } from './ai-editor';
 import { STUDIO_MCP_TOOLS, StudioMcpServer } from './mcp-server';
 import { newId, StudioStore } from './store';
 
@@ -1437,10 +1444,25 @@ export class StudioRpcRouter {
         return this.store.getState().videos.find((x) => x.id === videoId);
       }
 
+      case 'videos.aiPlanEdit': {
+        const videoId = String(p.videoId);
+        const video = state.videos.find((v) => v.id === videoId);
+        if (!video) throw new Error('Video not found');
+        const product = state.products.find((x) => x.id === video.productId) || null;
+        return planAiVideoEdit(this.store, {
+          video,
+          product,
+          preferredFont: typeof p.preferredFont === 'string' ? p.preferredFont : 'auto',
+          openRouterApiKey: typeof p.openRouterApiKey === 'string' ? p.openRouterApiKey : undefined,
+        });
+      }
+
       case 'videos.renderEdit': {
         const videoId = String(p.videoId);
         const spec = p.spec as EditSpec;
         const rawOverlays = (p.timedOverlays as Array<{ pngDataUrl: string; startSec: number; endSec: number }>) || [];
+        const zoomMoments =
+          (p.zoomMoments as Array<{ startSec: number; endSec: number; scale?: number }>) || [];
         const video = state.videos.find((v) => v.id === videoId);
         if (!video) throw new Error('Video not found');
 
@@ -1456,7 +1478,14 @@ export class StudioRpcRouter {
             endSec: o.endSec,
           }));
 
-        const result = await renderEditedVideo(this.store, source, video.id, spec, savedOverlays);
+        const result = await renderEditedVideo(
+          this.store,
+          source,
+          video.id,
+          spec,
+          savedOverlays,
+          zoomMoments,
+        );
         this.store.update((d) => {
           const target = d.videos.find((x) => x.id === videoId);
           if (target) {
@@ -1732,6 +1761,26 @@ export class StudioRpcRouter {
         const serial = String(p.serial || '');
         if (!serial) throw new Error('Device serial is required');
         return captureAdbScreenshot(this.store, serial);
+      }
+
+      case 'phone.toolsStatus':
+        return getPhoneToolsStatus(this.store);
+
+      case 'phone.installTools':
+        return installPhoneTools(this.store, (msg) => {
+          this.emit({ type: 'toast', payload: { message: msg, tone: 'info' } });
+        });
+
+      case 'phone.installKeyboard': {
+        const serial = String(p.serial || '');
+        if (!serial) throw new Error('Device serial is required');
+        return installAdbKeyboardOnDevice(this.store, serial);
+      }
+
+      case 'phone.mirror': {
+        const serial = String(p.serial || '');
+        if (!serial) throw new Error('Device serial is required');
+        return launchScrcpyMirror(this.store, serial);
       }
 
       // ---------- MCP ----------

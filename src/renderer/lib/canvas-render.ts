@@ -234,6 +234,114 @@ export function renderSubtitleOverlayPng(
   return canvas.toDataURL('image/png');
 }
 
+/**
+ * Renders the crisp first-frame Cover Card (bold Thai headline + bright CTA pill)
+ * burnt onto frame 0 (0.0s–0.45s) so the video thumbnail pops in feeds.
+ */
+export function renderCoverOverlayPng(
+  width: number,
+  height: number,
+  fontFamily: string,
+  coverTitle: string,
+  coverCta: string,
+): string {
+  const canvas = document.createElement('canvas');
+  canvas.width = width || 720;
+  canvas.height = height || 1280;
+  const ctx = canvas.getContext('2d')!;
+
+  // Subtle bottom gradient vignette so cover text is ultra-legible
+  const grad = ctx.createLinearGradient(0, canvas.height * 0.55, 0, canvas.height);
+  grad.addColorStop(0, 'rgba(0,0,0,0)');
+  grad.addColorStop(1, 'rgba(2,6,23,0.78)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, canvas.height * 0.55, canvas.width, canvas.height * 0.45);
+
+  const fontSize = Math.round(canvas.width * 0.088);
+  ctx.font = `800 ${fontSize}px "${fontFamily || 'Kanit'}", "IBM Plex Sans Thai", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  const lines = wrapThaiText(ctx, coverTitle, canvas.width - 80, 2);
+  const lineH = fontSize * 1.28;
+  const baseY = canvas.height * 0.72;
+  lines.forEach((line, idx) => {
+    const ly = baseY + idx * lineH;
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 10;
+    ctx.strokeStyle = 'rgba(2, 6, 23, 0.95)';
+    ctx.strokeText(line, canvas.width / 2, ly);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(line, canvas.width / 2, ly);
+  });
+
+  if (coverCta.trim()) {
+    const ctaSize = Math.round(canvas.width * 0.044);
+    ctx.font = `700 ${ctaSize}px "${fontFamily || 'Kanit'}", "IBM Plex Sans Thai", sans-serif`;
+    const pillW = Math.min(canvas.width - 80, ctx.measureText(coverCta).width + 54);
+    const pillH = ctaSize + 26;
+    const pillY = baseY + lines.length * lineH + 14;
+    ctx.fillStyle = '#e11d48';
+    ctx.beginPath();
+    ctx.roundRect((canvas.width - pillW) / 2, pillY, pillW, pillH, 999);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(coverCta, canvas.width / 2, pillY + pillH / 2 + 1);
+  }
+
+  return canvas.toDataURL('image/png');
+}
+
+/**
+ * Renders a floating selling-point callout pill badge (e.g. "โครงเสริม 8 ก้าน", "กดตะกร้าดูได้เลย")
+ * positioned cleanly at top / upper / lower-mid of the 9:16 vertical frame.
+ */
+export function renderCalloutBadgePng(
+  width: number,
+  height: number,
+  fontFamily: string,
+  callout: { text: string; bgColor: string; textColor: string; position: 'top' | 'upper' | 'lower' },
+): string {
+  const canvas = document.createElement('canvas');
+  canvas.width = width || 720;
+  canvas.height = height || 1280;
+  const ctx = canvas.getContext('2d')!;
+
+  const fontSize = Math.round(canvas.width * 0.048);
+  ctx.font = `800 ${fontSize}px "${fontFamily || 'Kanit'}", "IBM Plex Sans Thai", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  const lines = wrapThaiText(ctx, callout.text, canvas.width - 140, 2);
+  const lineH = fontSize * 1.3;
+  const boxH = lines.length * lineH + 28;
+  const boxW = Math.min(canvas.width - 72, Math.max(...lines.map((l) => ctx.measureText(l).width), 140) + 56);
+  const cy =
+    callout.position === 'top'
+      ? canvas.height * 0.14
+      : callout.position === 'lower'
+        ? canvas.height * 0.64
+        : canvas.height * 0.27;
+
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.35)';
+  ctx.shadowBlur = 18;
+  ctx.shadowOffsetY = 6;
+  ctx.fillStyle = callout.bgColor || '#06b6d4';
+  ctx.beginPath();
+  ctx.roundRect((canvas.width - boxW) / 2, cy - boxH / 2, boxW, boxH, 20);
+  ctx.fill();
+  ctx.restore();
+
+  const startY = cy - ((lines.length - 1) * lineH) / 2;
+  ctx.fillStyle = callout.textColor || '#ffffff';
+  lines.forEach((line, i) => {
+    ctx.fillText(line, canvas.width / 2, startY + i * lineH);
+  });
+
+  return canvas.toDataURL('image/png');
+}
+
 function wrapThaiText(
   ctx: CanvasRenderingContext2D,
   text: string,

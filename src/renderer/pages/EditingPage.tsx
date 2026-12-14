@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
+  CheckCircle2,
   CheckSquare,
   Clapperboard,
+  KeyRound,
   Layers,
   Loader2,
   Plus,
@@ -12,10 +14,15 @@ import {
   Square,
   Trash2,
   Volume2,
+  Wand2,
 } from 'lucide-react';
 import type { EditSpec, SfxType, SubtitleCue } from '@shared/types';
 import { resolveMediaUrl, rpc } from '@renderer/lib/api';
-import { renderSubtitleOverlayPng } from '@renderer/lib/canvas-render';
+import {
+  renderCalloutBadgePng,
+  renderCoverOverlayPng,
+  renderSubtitleOverlayPng,
+} from '@renderer/lib/canvas-render';
 import { playPreviewSfx } from '@renderer/lib/sfx-synth';
 import { useStudio } from '@renderer/lib/store';
 import {
@@ -30,7 +37,7 @@ import {
 } from '@renderer/components/ui';
 
 const FONT_GROUPS = [
-  { groupTh: 'ให้ AI เลือก / อัตโนมัติ', fonts: [{ id: 'Kanit', label: 'อัตโนมัติ (Kanit)' }] },
+  { groupTh: 'ให้ AI เลือก / อัตโนมัติ', fonts: [{ id: 'auto', label: 'ให้ AI เลือกอัตโนมัติ' }] },
   {
     groupTh: 'ตัวหนา (Impact)',
     fonts: [
@@ -85,15 +92,37 @@ function defaultEditSpec(durationSec: number, font = 'Kanit'): EditSpec {
   };
 }
 
+interface AiEditPlanPayload {
+  usedOpenRouter: boolean;
+  model: string;
+  hasSpeech: boolean;
+  transcript: string;
+  coverTitle: string;
+  coverCta: string;
+  callouts: Array<{
+    id: string;
+    startSec: number;
+    endSec: number;
+    text: string;
+    bgColor: string;
+    textColor: string;
+    position: 'top' | 'upper' | 'lower';
+  }>;
+  zoomMoments: Array<{ startSec: number; endSec: number; scale: number }>;
+  spec: EditSpec;
+}
+
 export const EditingPage: React.FC = () => {
-  const { db, lang, refresh, notify } = useStudio();
+  const { db, tools, lang, refresh, notify } = useStudio();
   const [params] = useSearchParams();
   const navigate = useNavigate();
   const isTh = lang === 'th';
 
   const [mode, setMode] = useState<'batch' | 'timeline'>(params.get('videoId') ? 'timeline' : 'batch');
   const [videoId, setVideoId] = useState(params.get('videoId') || '');
-  const [globalFont, setGlobalFont] = useState('Kanit');
+  const [globalFont, setGlobalFont] = useState('auto');
+  const [orKeyInput, setOrKeyInput] = useState('');
+  const [savingKey, setSavingKey] = useState(false);
 
   // 5 Auto-Edit Feature Toggles studio workflow
   const [featSubtitles, setFeatSubtitles] = useState(true);
@@ -107,35 +136,112 @@ export const EditingPage: React.FC = () => {
   const [batchPicked, setBatchPicked] = useState<string[]>([]);
   const [batchRunning, setBatchRunning] = useState(false);
 
-  // Timeline single-clip editor
-  const [spec, setSpec] = useState<EditSpec>(() => defaultEditSpec(8, globalFont));
+  // Timeline single-clip editor + AI plan state
+  const [spec, setSpec] = useState<EditSpec>(() => defaultEditSpec(8, 'Kanit'));
+  const [activePlan, setActivePlan] = useState<AiEditPlanPayload | null>(null);
+  const [planningAi, setPlanningAi] = useState(false);
   const [rendering, setRendering] = useState(false);
 
   const selectedVideo = db?.videos.find((v) => v.id === videoId) || db?.videos[0] || null;
+  const hasOpenRouterKey = Boolean(db?.settings?.llm?.providers?.openrouter?.apiKey?.trim());
 
   useEffect(() => {
     if (!selectedVideo) return;
     if (videoId !== selectedVideo.id) setVideoId(selectedVideo.id);
+    setActivePlan(null);
     if (selectedVideo.editSpec) {
       setSpec(structuredClone(selectedVideo.editSpec));
     } else {
-      setSpec(defaultEditSpec(selectedVideo.durationSec, globalFont));
+      setSpec(defaultEditSpec(selectedVideo.durationSec, globalFont === 'auto' ? 'Kanit' : globalFont));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedVideo?.id]);
 
-  const renderSingleClip = async (targetVid: NonNullable<typeof selectedVideo>, activeSpec: EditSpec) => {
-    const timedOverlays: Array<{ pngDataUrl: string; startSec: number; endSec: number }> = [];
-
-    if (featCallout && activeSpec.hookBanner.trim()) {
-      timedOverlays.push({
-        pngDataUrl: renderSubtitleOverlayPng(targetVid.width, targetVid.height, activeSpec, {
-          text: activeSpec.hookBanner.trim(),
-          isHook: true,
-        }),
-        startSec: 0,
-        endSec: Math.max(0.5, activeSpec.hookDurationSec || 2.5),
+  const handleSaveOpenRouterKey = async () => {
+    if (!db || !orKeyInput.trim()) return;
+    setSavingKey(true);
+    try {
+      await rpc('llm.updateConfig', {
+        ...db.settings.llm,
+        providers: {
+          ...db.settings.llm.providers,
+          openrouter: {
+            ...db.settings.llm.providers.openrouter,
+            apiKey: orKeyInput.trim(),
+          },
+        },
       });
+      setOrKeyInput('');
+      await refresh();
+      notify(isTh ? 'บันทึก OpenRouter API Key เรียบร้อย! พร้อมถอดเสียงและวางแผนตัดต่อด้วย AI' : 'Saved OpenRouter API key!');
+    } finally {
+      setSavingKey(false);
+    }
+  };
+
+  const handleAiPlanSingle = async () => {
+    if (!selectedVideo) return;
+    setPlanningAi(true);
+    try {
+      const plan = await rpc<AiEditPlanPayload>('videos.aiPlanEdit', {
+        videoId: selectedVideo.id,
+        preferredFont: globalFont,
+      });
+      setActivePlan(plan);
+      setSpec(plan.spec);
+      notify(
+        plan.usedOpenRouter
+          ? isTh
+            ? `AI วิเคราะห์คลิป${plan.hasSpeech ? ' + ถอดเสียงพูดไทย' : ''} และจัดวางซับ/ป้าย/ซูมเรียบร้อย!`
+            : 'OpenRouter multimodal AI edit plan ready!'
+          : isTh
+            ? 'สร้างแผนตัดต่ออัตโนมัติแล้ว (ใส่ OpenRouter API Key เพื่อถอดเสียงพูดจริงจากคลิป)'
+            : 'Created auto-edit plan (add OpenRouter key for real speech transcription)',
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setPlanningAi(false);
+    }
+  };
+
+  const renderSingleClip = async (
+    targetVid: NonNullable<typeof selectedVideo>,
+    activeSpec: EditSpec,
+    plan?: AiEditPlanPayload | null,
+  ) => {
+    const timedOverlays: Array<{ pngDataUrl: string; startSec: number; endSec: number }> = [];
+    const fontToUse = activeSpec.subtitleFont || (globalFont === 'auto' ? 'Kanit' : globalFont);
+
+    if (featCover) {
+      const cTitle = plan?.coverTitle || activeSpec.hookBanner.trim() || targetVid.title;
+      const cCta = plan?.coverCta || 'กดตะกร้าดูได้เลย';
+      timedOverlays.push({
+        pngDataUrl: renderCoverOverlayPng(targetVid.width, targetVid.height, fontToUse, cTitle, cCta),
+        startSec: 0,
+        endSec: 0.45,
+      });
+    }
+
+    if (featCallout) {
+      if (plan?.callouts?.length) {
+        for (const co of plan.callouts) {
+          timedOverlays.push({
+            pngDataUrl: renderCalloutBadgePng(targetVid.width, targetVid.height, fontToUse, co),
+            startSec: co.startSec,
+            endSec: co.endSec,
+          });
+        }
+      } else if (activeSpec.hookBanner.trim()) {
+        timedOverlays.push({
+          pngDataUrl: renderSubtitleOverlayPng(targetVid.width, targetVid.height, activeSpec, {
+            text: activeSpec.hookBanner.trim(),
+            isHook: true,
+          }),
+          startSec: 0.45,
+          endSec: Math.max(1.2, activeSpec.hookDurationSec || 2.5),
+        });
+      }
     }
 
     if (featSubtitles) {
@@ -149,13 +255,17 @@ export const EditingPage: React.FC = () => {
       }
     }
 
+    const defaultZoom = [{ startSec: Math.min(2, targetVid.durationSec * 0.25), endSec: Math.min(4.2, targetVid.durationSec * 0.55), scale: 1.12 }];
+
     await rpc('videos.renderEdit', {
       videoId: targetVid.id,
       spec: {
         ...activeSpec,
+        subtitleFont: fontToUse,
         sfxCues: featSfx ? activeSpec.sfxCues : [],
       },
       timedOverlays,
+      zoomMoments: featZoom ? (plan?.zoomMoments?.length ? plan.zoomMoments : defaultZoom) : [],
     });
   };
 
@@ -163,7 +273,8 @@ export const EditingPage: React.FC = () => {
     if (!selectedVideo) return;
     setRendering(true);
     try {
-      await renderSingleClip(selectedVideo, { ...spec, subtitleFont: globalFont || spec.subtitleFont });
+      const font = globalFont === 'auto' ? spec.subtitleFont || 'Kanit' : globalFont;
+      await renderSingleClip(selectedVideo, { ...spec, subtitleFont: font }, activePlan);
       await refresh();
       notify(isTh ? 'ตัดต่อและเรนเดอร์คลิปเสร็จแล้ว!' : 'Edited clip rendered!');
     } catch (err) {
@@ -181,14 +292,16 @@ export const EditingPage: React.FC = () => {
       for (const id of batchPicked) {
         const v = db.videos.find((x) => x.id === id);
         if (!v) continue;
-        const autoSpec = defaultEditSpec(v.durationSec, globalFont);
-        autoSpec.hookBanner = v.title;
-        await renderSingleClip(v, autoSpec);
+        const plan = await rpc<AiEditPlanPayload>('videos.aiPlanEdit', {
+          videoId: v.id,
+          preferredFont: globalFont,
+        });
+        await renderSingleClip(v, plan.spec, plan);
         done++;
       }
       setBatchPicked([]);
       await refresh();
-      notify(isTh ? `ตัดต่ออัตโนมัติสำเร็จ ${done} คลิป!` : `Batch edited ${done} clip(s)!`);
+      notify(isTh ? `AI วิเคราะห์และตัดต่ออัตโนมัติสำเร็จ ${done} คลิป!` : `AI batch edited ${done} clip(s)!`);
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -232,6 +345,64 @@ export const EditingPage: React.FC = () => {
           </div>
         }
       />
+
+      {/* AI Auto-Edit Capabilities + OpenRouter API Key Status Banner (matching reference) */}
+      <Card className="space-y-3 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-sm font-bold">
+            ✨ {isTh ? 'ตัดต่อคลิปให้อัตโนมัติด้วย AI (OpenRouter Multimodal + Chromium Canvas + FFmpeg)' : 'Automated AI Video Editing'}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge tone={tools?.ffmpegAvailable ? 'emerald' : 'amber'}>
+              {tools?.ffmpegAvailable ? '✓ FFmpeg พร้อมเรนเดอร์ (ไม่ต้องโหลด 148 MB)' : '⚠️ กำลังใช้ Browser Engine'}
+            </Badge>
+            <Badge tone={hasOpenRouterKey ? 'emerald' : 'amber'}>
+              {hasOpenRouterKey ? '✓ OpenRouter API พร้อมถอดเสียง' : '⏳ ยังไม่ได้ใส่ OpenRouter Key'}
+            </Badge>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-1.5 text-xs text-[var(--studio-muted)] md:grid-cols-2">
+          <div>💬 <b>ซับไตเติล</b> — ถอดเสียงพูดในคลิปเป็นซับภาษาไทยตามจังหวะ</div>
+          <div>🏷️ <b>ป้ายข้อความและโมชัน</b> — หัวข้อเปิดคลิป จุดขาย และชวนกดตะกร้า AI เลือกตำแหน่งและเวลา</div>
+          <div>🔍 <b>ซูมเน้นจังหวะ</b> — ซูมเข้าช่วงที่น่าสนใจอัตโนมัติ</div>
+          <div>🔊 <b>เสียงเอฟเฟกต์</b> — เสียง whoosh, pop, ding, click, riser ผสมกับเสียงพูดต้นฉบับ</div>
+          <div>🖼️ <b>ภาพปก</b> — เฟรมเด่นพร้อมหัวข้อตัวหนังสือ เป็นเฟรมแรกของวิดีโอ</div>
+          <div>🎨 <b>AI เลือกโทน สี และฟอนต์</b> — ปรับให้เข้ากับสินค้าเอง ไม่ต้องตั้งค่า</div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs">
+          <div className="min-w-0 flex-1 text-amber-800 dark:text-amber-300">
+            ℹ️ การตัดต่อด้วย AI ใช้ <b>OpenRouter API key</b> (ประมาณไม่ถึง \$0.01 ต่อคลิปสั้น) เพื่อถอดเสียงพูดภาษาไทยและวิเคราะห์ภาพบางเฟรมของคลิป — หรือใช้งานแบบเทมเพลตฟรีได้ทันทีโดยไม่ต้องใส่ Key
+          </div>
+          {!hasOpenRouterKey ? (
+            <div className="flex items-center gap-2">
+              <Input
+                type="password"
+                className="w-52 bg-[var(--studio-surface)] py-1.5 text-xs"
+                placeholder="sk-or-v1-..."
+                value={orKeyInput}
+                onChange={(e) => setOrKeyInput(e.target.value)}
+              />
+              <Button size="sm" variant="amber" disabled={savingKey || !orKeyInput.trim()} onClick={() => void handleSaveOpenRouterKey()}>
+                <KeyRound className="h-3.5 w-3.5" /> บันทึก Key
+              </Button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1 font-bold text-emerald-600 dark:text-emerald-400">
+                <CheckCircle2 className="h-4 w-4" /> พร้อมใช้งาน
+              </span>
+              {selectedVideo && mode === 'timeline' && (
+                <Button size="sm" variant="primary" disabled={planningAi} onClick={() => void handleAiPlanSingle()}>
+                  {planningAi ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wand2 className="h-3.5 w-3.5" />}
+                  AI ถอดเสียง & วางแผนคลิปนี้
+                </Button>
+              )}
+            </div>
+          )}
+        </div>
+      </Card>
 
       {/* Top 5 Auto-Edit Features + Global Font Selector (studio workflow*/}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
