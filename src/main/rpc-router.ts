@@ -314,6 +314,7 @@ export class StudioRpcRouter {
         let updatedCount = 0;
         let sessionOpened = false;
         let sessionUrl = '';
+        let interactiveAutoImport = false;
 
         // 1. Live Electron isolated BrowserWindow pull when an account session is chosen
         if (mode === 'session' && platform !== 'all' && platform !== 'manual') {
@@ -321,9 +322,75 @@ export class StudioRpcRouter {
             state.accounts.find((a) => a.id === accountId) ||
             state.accounts.find((a) => a.platform === platform);
           if (acct) {
-            const pulled = await this.sessions.pullShowcaseFromSession(acct.id, platform);
+            const pulled = await this.sessions.pullShowcaseFromSession(acct.id, platform, {
+              onAutoImport: async ({ platform: srcPlat, accountId: acctId, items, source }) => {
+                const stamp = new Date().toISOString();
+                let incAdded = 0;
+                let incUpdated = 0;
+                this.store.update((d) => {
+                  for (const raw of items) {
+                    const exists = d.products.find(
+                      (x) =>
+                        (raw.externalProductId && x.externalProductId === raw.externalProductId) ||
+                        x.name === raw.name,
+                    );
+                    if (exists) {
+                      if (raw.price > 0) exists.price = raw.price;
+                      if (raw.commissionRate > 0) exists.commissionRate = raw.commissionRate;
+                      if (raw.monthlySales && raw.monthlySales > 0) exists.monthlySales = raw.monthlySales;
+                      if (raw.soldLabel) exists.soldLabel = raw.soldLabel;
+                      if (raw.affiliateUrl) exists.affiliateUrl = raw.affiliateUrl;
+                      if (raw.image && (!exists.images || exists.images.length === 0 || source === 'csv_intercept')) {
+                        exists.images = [raw.image, ...(exists.images || []).filter((img) => img !== raw.image)];
+                        exists.mainImageIndex = 0;
+                      }
+                      exists.updatedAt = stamp;
+                      incUpdated++;
+                    } else {
+                      d.products.unshift({
+                        id: newId('prod'),
+                        externalProductId: raw.externalProductId,
+                        name: raw.name,
+                        shortName: raw.name.slice(0, 48),
+                        category: inferThaiCategory(raw.name),
+                        price: raw.price || 199,
+                        commissionRate: raw.commissionRate || 8,
+                        monthlySales: raw.monthlySales || 0,
+                        soldLabel: raw.soldLabel || formatSoldLabel(raw.monthlySales || 0),
+                        affiliateUrl: raw.affiliateUrl,
+                        sourcePlatform: srcPlat,
+                        accountId: acctId,
+                        description: `นำเข้าอัตโนมัติจากบัญชี ${acct.label} (${srcPlat.toUpperCase()})`,
+                        sellingPoints: [
+                          `ค่าคอม ${raw.commissionRate || 8}% • พร้อมลิงก์ Affiliate`,
+                          `ดึงตรงจากคลัง ${srcPlat.toUpperCase()}`,
+                        ],
+                        images: raw.image ? [raw.image] : [],
+                        mainImageIndex: 0,
+                        favorite: false,
+                        aiCategorized: false,
+                        aiRenamed: false,
+                        createdAt: stamp,
+                        updatedAt: stamp,
+                      });
+                      incAdded++;
+                    }
+                  }
+                });
+                this.store.logHistory(
+                  'system',
+                  `Auto-imported ${srcPlat.toUpperCase()} (${source})`,
+                  `Added ${incAdded}, updated ${incUpdated}`,
+                );
+                return { addedCount: incAdded, updatedCount: incUpdated };
+              },
+              onStatusMessage: (message, tone) => {
+                this.emit({ type: 'toast', payload: { message, tone: tone || 'ok' } });
+              },
+            });
             sessionOpened = pulled.opened;
             sessionUrl = pulled.url;
+            interactiveAutoImport = Boolean(pulled.interactiveAutoImport);
             if (pulled.items.length > 0) {
               this.store.update((d) => {
                 for (const raw of pulled.items) {
@@ -335,6 +402,11 @@ export class StudioRpcRouter {
                   if (exists) {
                     if (raw.price > 0) exists.price = raw.price;
                     if (raw.commissionRate > 0) exists.commissionRate = raw.commissionRate;
+                    if (raw.affiliateUrl) exists.affiliateUrl = raw.affiliateUrl;
+                    if (raw.image && (!exists.images || exists.images.length === 0)) {
+                      exists.images = [raw.image];
+                      exists.mainImageIndex = 0;
+                    }
                     exists.updatedAt = now;
                     updatedCount++;
                   } else {
@@ -342,12 +414,12 @@ export class StudioRpcRouter {
                       id: newId('prod'),
                       externalProductId: raw.externalProductId,
                       name: raw.name,
-                      shortName: raw.name.slice(0, 42),
+                      shortName: raw.name.slice(0, 48),
                       category: inferThaiCategory(raw.name),
                       price: raw.price || 199,
                       commissionRate: raw.commissionRate || 8,
-                      monthlySales: 0,
-                      soldLabel: 'ดึงจากคลังบัญชี',
+                      monthlySales: raw.monthlySales || 0,
+                      soldLabel: raw.soldLabel || 'ดึงจากคลังบัญชี',
                       affiliateUrl: raw.affiliateUrl,
                       sourcePlatform: platform,
                       accountId: acct.id,
@@ -442,7 +514,7 @@ export class StudioRpcRouter {
           `Pulled ${platform.toUpperCase()} catalog`,
           `Added ${addedCount}, updated ${updatedCount}`,
         );
-        return { addedCount, updatedCount, sessionOpened, sessionUrl };
+        return { addedCount, updatedCount, sessionOpened, sessionUrl, interactiveAutoImport };
       }
 
       case 'products.importBulk': {

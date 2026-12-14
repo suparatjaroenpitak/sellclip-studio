@@ -77,10 +77,15 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         void refresh();
       } else if (evt.type === 'mcp-changed') {
         setMcp(evt.payload as McpStatus);
+      } else if (evt.type === 'toast') {
+        const p = evt.payload as { message?: string; tone?: ToastItem['tone'] } | null;
+        if (p?.message) {
+          notify(p.message, p.tone || 'ok');
+        }
       }
     });
     return unsub;
-  }, [refresh]);
+  }, [refresh, notify]);
 
   const theme = db?.settings.theme ?? 'light';
   const lang: Lang = db?.settings.language ?? 'th';

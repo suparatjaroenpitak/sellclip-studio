@@ -320,6 +320,7 @@ export const MarketPage: React.FC = () => {
                         src={item.imageUrl}
                         alt={item.title}
                         loading="lazy"
+                        referrerPolicy="no-referrer"
                         className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
                       />
                     ) : (
@@ -448,6 +449,7 @@ export const MarketPage: React.FC = () => {
                     <img
                       src={item.imageUrl}
                       alt={item.title}
+                      referrerPolicy="no-referrer"
                       className="h-12 w-12 shrink-0 rounded-lg object-cover border border-[var(--studio-border)]"
                     />
                   )}
@@ -508,6 +510,7 @@ export const MarketPage: React.FC = () => {
               <img
                 src={previewItem.imageUrl}
                 alt={previewItem.title}
+                referrerPolicy="no-referrer"
                 className="mt-3 h-52 w-full rounded-xl object-cover border border-[var(--studio-border)]"
               />
             )}

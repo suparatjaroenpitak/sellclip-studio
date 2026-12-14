@@ -262,6 +262,7 @@ export const ProductsPage: React.FC = () => {
         addedCount: number;
         updatedCount: number;
         sessionOpened: boolean;
+        interactiveAutoImport?: boolean;
       }>('products.pullFromPlatform', {
         platform: targetPlatform,
         accountId: selectedAccountId || matchingAccounts[0]?.id || null,
@@ -273,11 +274,20 @@ export const ProductsPage: React.FC = () => {
             : 'market_sync',
       });
       await refresh();
-      notify(
-        isTh
-          ? `ดึงสินค้าจาก ${targetPlatform === 'all' ? 'ทุกแพลตฟอร์ม' : targetPlatform.toUpperCase()} สำเร็จ! เพิ่มใหม่ ${res.addedCount} อัปเดต ${res.updatedCount} รายการ`
-          : `Auto-pulled ${targetPlatform.toUpperCase()}: +${res.addedCount} new, ${res.updatedCount} updated`,
-      );
+      if (res.interactiveAutoImport) {
+        notify(
+          isTh
+            ? `เปิดหน้า ${targetPlatform.toUpperCase()} แล้ว — เลือกสินค้าแล้วกด Batch Get Link → Get Link หรือกด ⚡ ดึงสินค้าหน้านี้เลย (นำเข้าอัตโนมัติพร้อมรูป ไม่ต้องเซฟ CSV!)`
+            : `${targetPlatform.toUpperCase()} opened — select items and click Batch Get Link → Get Link or ⚡ Pull Page (auto-imports with images, no CSV save needed!)`,
+          'info',
+        );
+      } else {
+        notify(
+          isTh
+            ? `ดึงสินค้าจาก ${targetPlatform === 'all' ? 'ทุกแพลตฟอร์ม' : targetPlatform.toUpperCase()} สำเร็จ! เพิ่มใหม่ ${res.addedCount} อัปเดต ${res.updatedCount} รายการ`
+            : `Auto-pulled ${targetPlatform.toUpperCase()}: +${res.addedCount} new, ${res.updatedCount} updated`,
+        );
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -751,6 +761,7 @@ export const ProductsPage: React.FC = () => {
                         src={resolveMediaUrl(img)}
                         alt={prod.shortName}
                         loading="lazy"
+                        referrerPolicy="no-referrer"
                         className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
                       />
                     ) : (
@@ -951,6 +962,7 @@ export const ProductsPage: React.FC = () => {
                     <img
                       src={resolveMediaUrl(img)}
                       alt={prod.shortName}
+                      referrerPolicy="no-referrer"
                       className="h-12 w-12 shrink-0 rounded-lg object-cover border border-[var(--studio-border)]"
                     />
                   )}
@@ -1194,6 +1206,7 @@ export const ProductsPage: React.FC = () => {
               <img
                 src={resolveMediaUrl(previewProd.images[previewProd.mainImageIndex] || previewProd.images[0])}
                 alt={previewProd.name}
+                referrerPolicy="no-referrer"
                 className="mt-3 h-52 w-full rounded-xl object-cover border border-[var(--studio-border)]"
               />
             )}

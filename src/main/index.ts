@@ -66,7 +66,15 @@ async function createMainWindow(): Promise<void> {
 
 app.whenReady().then(async () => {
   const store = new StudioStore();
-  const sessions = createElectronSessionLauncher();
+  const sessions = createElectronSessionLauncher({
+    store,
+    focusMainWindow: () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.focus();
+      }
+    },
+  });
 
   // Secure media protocol constrained to files inside the user's SellClip data directory
   protocol.handle('sellclip-media', (request) => {

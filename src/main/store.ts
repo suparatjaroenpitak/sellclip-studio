@@ -138,6 +138,19 @@ export class StudioStore {
     return fullPath;
   }
 
+  public saveBufferToMedia(
+    buf: Buffer,
+    sub: 'images' | 'watermarks' | 'posters' | 'temp',
+    ext = 'jpg',
+    prefix = 'asset',
+  ): string {
+    const cleanExt = ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'jpg';
+    const filename = `${prefix}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${cleanExt}`;
+    const fullPath = path.join(this.getMediaDir(sub), filename);
+    fs.writeFileSync(fullPath, buf);
+    return fullPath;
+  }
+
   public copyFileToMedia(
     sourcePath: string,
     sub: 'images' | 'videos' | 'watermarks',
