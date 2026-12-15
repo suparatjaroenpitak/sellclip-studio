@@ -305,38 +305,50 @@ export const CreatePage: React.FC = () => {
     if (!firstProd) return;
     setDrafting(true);
     try {
-      const res = await rpc<{ prompt: string; script: string; hookText: string; usedLlm: boolean }>(
-        'styles.suggestPrompt',
-        {
-          productId: firstProd.id,
-          presenterId: selectedPresenter?.id,
-          styleId: selectedStyle?.id,
-        },
-      );
+      const res = await rpc<{
+        prompt: string;
+        imagePrompt?: string;
+        displayText?: string;
+        script: string;
+        hookText: string;
+        usedLlm: boolean;
+      }>('styles.suggestPrompt', {
+        productId: firstProd.id,
+        presenterId: selectedPresenter?.id,
+        styleId: selectedStyle?.id,
+        displayText: hookText.trim() || undefined,
+      });
       const isMulti = selectedProducts.length > 1;
-      setHookText(isMulti ? '' : res.hookText);
+      setHookText(
+        isMulti
+          ? selectedStyle?.displayTextTemplate || 'รีวิวใช้จริง • {{product}}'
+          : res.displayText || res.hookText,
+      );
       setImagePrompt(
-        selectedStyle?.imagePromptTemplate
-          ? isMulti
-            ? selectedStyle.imagePromptTemplate
-            : selectedStyle.imagePromptTemplate.replaceAll('{{product}}', firstProd.name)
-          : isMulti
-            ? 'Photorealistic vertical 9:16 frame showing {{product}} clearly with exact original shape, label and colors, studio natural lighting, no text overlay, no watermark.'
-            : `Photorealistic vertical 9:16 frame showing ${firstProd.name} clearly with exact original shape, label and colors, studio natural lighting, no text overlay, no watermark.`,
+        isMulti
+          ? selectedStyle?.imagePromptTemplate ||
+              'Photorealistic vertical {{aspect_ratio}} lifestyle frame featuring {{product}} with exact original shape, label and colors, {{presenter}}, soft natural daylight, crisp depth of field, clean upper safe zone reading "{{display_text}}", no watermark.'
+          : res.imagePrompt ||
+              (selectedStyle?.imagePromptTemplate
+                ? selectedStyle.imagePromptTemplate
+                    .replaceAll('{{product}}', firstProd.name)
+                    .replaceAll('{{display_text}}', res.displayText || res.hookText)
+                : `Photorealistic vertical 9:16 lifestyle frame featuring ${firstProd.name} with exact original shape, label and colors, studio natural daylight, clean upper safe zone reading "${res.displayText || res.hookText}", no watermark.`),
       );
       setPrompt(
         isMulti
-          ? res.prompt.replaceAll(firstProd.name, '{{product}}').replaceAll(firstProd.shortName, '{{product}}')
+          ? selectedStyle?.promptTemplate ||
+              res.prompt.replaceAll(firstProd.name, '{{product}}').replaceAll(firstProd.shortName, '{{product}}')
           : res.prompt,
       );
       setScript(isMulti ? '' : res.script);
       setShowCustomPrompts(true);
       notify(
         isMulti
-          ? 'สร้างเทมเพลต Prompt แล้ว — ระบบจะแทนชื่อและรูปของสินค้าแต่ละชิ้นแยกกันอัตโนมัติ (ไม่ปนกัน!)'
+          ? 'สร้างเทมเพลต Prompt + ข้อความแสดงแล้ว — ระบบจะแทนชื่อและรูปของสินค้าแต่ละชิ้นแยกกันอัตโนมัติ!'
           : res.usedLlm
-            ? 'AI เขียน Prompt ภาพและวิดีโอให้แล้ว!'
-            : 'สร้าง Prompt จากเทมเพลตเรียบร้อย!',
+            ? 'AI เขียน Prompt ภาพ + วิดีโอ + ข้อความแสดงให้แล้ว!'
+            : 'สร้าง Prompt ทันสมัยพร้อมข้อความแสดงเรียบร้อย!',
       );
     } finally {
       setDrafting(false);
@@ -398,11 +410,19 @@ export const CreatePage: React.FC = () => {
               ? presenters[Math.floor(Math.random() * presenters.length)]
               : selectedPresenter;
 
+        const resolvedHookForProd =
+          resolvePerProductText(hookText, prod) ||
+          (selectedStyle?.displayTextTemplate
+            ? selectedStyle.displayTextTemplate.replaceAll('{{product}}', prod.shortName || prod.name.slice(0, 28))
+            : undefined) ||
+          prod.shortName ||
+          'สินค้าแนะนำ';
+
         let overlayPngDataUrl: string | undefined;
         if (videoEngine === 'local_motion') {
           overlayPngDataUrl = renderShowcaseOverlayPng({
             aspectRatio,
-            hookText: (!isMultiProduct && hookText.trim()) || prod.shortName || 'สินค้าขายดี',
+            hookText: resolvedHookForProd,
             priceText: prod.price ? `฿${prod.price.toLocaleString()}` : undefined,
             badgeText: prod.commissionRate
               ? `${prod.sourcePlatform.toUpperCase()} • คอม ${prod.commissionRate}%`
@@ -427,7 +447,7 @@ export const CreatePage: React.FC = () => {
           noLaugh,
           autoEdit,
           count: 1,
-          hookText: (!isMultiProduct && hookText.trim()) || prod.shortName,
+          hookText: resolvedHookForProd,
           imagePrompt: resolvePerProductText(imagePrompt, prod),
           prompt: resolvePerProductText(prompt, prod),
           script: resolvePerProductText(script, prod),
@@ -1513,24 +1533,38 @@ export const CreatePage: React.FC = () => {
                 </div>
 
                 {showCustomPrompts && (
-                  <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+                  <div className="mt-3 space-y-3">
                     <div>
-                      <FieldLabel>Image Prompt</FieldLabel>
-                      <Textarea
-                        rows={3}
-                        value={imagePrompt}
-                        onChange={(e) => setImagePrompt(e.target.value)}
-                        placeholder="Prompt สำหรับสร้างภาพนิ่ง 9:16..."
+                      <FieldLabel>
+                        {isTh
+                          ? '💬 ข้อความแสดงบนคลิป (Display Text / Hook — รองรับ {{product}})'
+                          : '💬 On-Screen Display Text / Hook (supports {{product}})'}
+                      </FieldLabel>
+                      <Input
+                        value={hookText}
+                        onChange={(e) => setHookText(e.target.value)}
+                        placeholder={selectedStyle?.displayTextTemplate || 'เช่น รีวิวใช้จริง • {{product}}'}
                       />
                     </div>
-                    <div>
-                      <FieldLabel>Video Prompt</FieldLabel>
-                      <Textarea
-                        rows={3}
-                        value={prompt}
-                        onChange={(e) => setPrompt(e.target.value)}
-                        placeholder="Prompt สำหรับสร้างวิดีโอเคลื่อนไหว..."
-                      />
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                      <div>
+                        <FieldLabel>Image Prompt ({isTh ? 'รองรับ {{product}}, {{display_text}}, {{presenter}}' : 'Image'})</FieldLabel>
+                        <Textarea
+                          rows={3}
+                          value={imagePrompt}
+                          onChange={(e) => setImagePrompt(e.target.value)}
+                          placeholder="Prompt สำหรับสร้างภาพนิ่ง 9:16 พร้อมโซนข้อความแสดงด้านบน..."
+                        />
+                      </div>
+                      <div>
+                        <FieldLabel>Video Prompt ({isTh ? 'รองรับ {{selling_point}}, {{display_text}}, {{duration}}' : 'Video'})</FieldLabel>
+                        <Textarea
+                          rows={3}
+                          value={prompt}
+                          onChange={(e) => setPrompt(e.target.value)}
+                          placeholder="Prompt สำหรับสร้างวิดีโอเคลื่อนไหวพร้อมข้อความแสดง..."
+                        />
+                      </div>
                     </div>
                   </div>
                 )}

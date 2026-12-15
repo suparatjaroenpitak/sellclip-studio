@@ -2249,11 +2249,11 @@ export async function runAiBrowserGeneration(
       : '';
     const cleanVidPrompt =
       sanitizeForAiMediaPrompt(req.videoPrompt) ||
-      'Authentic vertical lifestyle product review video with smooth natural motion, clean focus, no on-screen text.';
+      'Authentic vertical lifestyle product review video with smooth natural motion, clean focus, minimal editorial typography in upper safe zone.';
     const fullVideoPrompt =
       sameAccountAndProvider && req.videoEngine === 'meta_ai' && req.imageEngine !== 'none'
-        ? `สร้างวิดีโอจากภาพที่เพิ่งสร้างด้านบน (ใช้ภาพนั้นเป็นเฟรมแรก ไม่ต้องสร้างภาพใหม่ ไม่มีข้อความขายหรือป้ายโฆษณาบนภาพ) ความยาว ${req.durationSec} วินาที: ${cleanVidPrompt}${noLaughClause}`.trim()
-        : `สร้างวิดีโอ ${req.aspectRatio} ความยาว ${req.durationSec} วินาที แบบรีวิวไลฟ์สไตล์ธรรมชาติ ไม่มีข้อความหรือป้ายโฆษณาบนภาพ: ${cleanVidPrompt}${noLaughClause}`.trim();
+        ? `สร้างวิดีโอจากภาพที่เพิ่งสร้างด้านบน (ใช้ภาพนั้นเป็นเฟรมแรก ไม่ต้องสร้างภาพใหม่ ห้ามใส่ข้อความค่าคอม ลิงก์ Affiliate หรือโลโก้ลายน้ำ หากพรอมต์ระบุข้อความหัวข้อแสดงบนคลิปให้วางแบบเรียบคลีนอ่านง่าย) ความยาว ${req.durationSec} วินาที: ${cleanVidPrompt}${noLaughClause}`.trim()
+        : `สร้างวิดีโอ ${req.aspectRatio} ความยาว ${req.durationSec} วินาที แบบรีวิวไลฟ์สไตล์ธรรมชาติ ห้ามใส่ข้อความค่าคอม ลิงก์ Affiliate หรือโลโก้ลายน้ำ (หากพรอมต์ระบุข้อความหัวข้อแสดงบนคลิปให้วางแบบเรียบคลีนอ่านง่าย): ${cleanVidPrompt}${noLaughClause}`.trim();
 
     if (req.videoEngine === 'meta_ai') {
       await dismissMetaPopups(vidWin);

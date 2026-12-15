@@ -33,11 +33,13 @@ export const StylesPage: React.FC = () => {
   const [aspectRatio, setAspectRatio] = useState<'9:16' | '16:9' | '1:1'>('9:16');
   const [durationSec, setDurationSec] = useState(8);
   const [description, setDescription] = useState('');
+  const [displayTextTemplate, setDisplayTextTemplate] = useState('รีวิวใช้จริง • {{product}}');
+  const [showDisplayText, setShowDisplayText] = useState(true);
   const [imagePromptTemplate, setImagePromptTemplate] = useState(
-    'Photorealistic vertical 9:16 hero still frame of {{product}} in bright natural light.',
+    'Photorealistic vertical {{aspect_ratio}} lifestyle frame featuring {{product}} with exact original shape, label and colors, {{presenter}}, soft natural daylight, crisp focus, clean upper safe zone with minimal title reading "{{display_text}}", no watermark.',
   );
   const [promptTemplate, setPromptTemplate] = useState(
-    'Vertical 9:16 crisp showcase of {{product}} demonstrating {{selling_point}}, natural bright daylight.',
+    'Vertical {{aspect_ratio}} modern authentic lifestyle video ({{duration}}s) of {{product}} highlighting {{selling_point}}. {{presenter}}, smooth handheld camera glide, bright natural daylight, clean minimal floating title overlay reading "{{display_text}}" in upper safe zone.',
   );
   const [suggesting, setSuggesting] = useState(false);
 
@@ -53,14 +55,19 @@ export const StylesPage: React.FC = () => {
   const handleSuggestPrompts = async () => {
     setSuggesting(true);
     try {
-      const res = await rpc<{ prompt: string }>('styles.suggestPrompt', {
+      const res = await rpc<{ prompt: string; imagePrompt?: string; displayText?: string; hookText?: string }>('styles.suggestPrompt', {
         productId: db?.products[0]?.id,
+        displayText: displayTextTemplate || undefined,
       });
       setPromptTemplate(res.prompt);
       setImagePromptTemplate(
-        `Photorealistic ${aspectRatio} still photography matching style "${nameTh || name || 'Affiliate Hero'}" for {{product}}, commercial lighting, sharp focus.`,
+        res.imagePrompt ||
+          `Photorealistic ${aspectRatio} lifestyle still photography matching style "${nameTh || name || 'Modern Showcase'}" for {{product}}, {{presenter}}, crisp natural daylight, clean upper safe zone reading "{{display_text}}", no watermark.`,
       );
-      notify(isTh ? 'AI ช่วยเขียน Prompt ภาพและวิดีโอแล้ว!' : 'AI suggested image & video prompts!');
+      if (res.displayText || res.hookText) {
+        setDisplayTextTemplate(res.displayText || res.hookText || 'รีวิวใช้จริง • {{product}}');
+      }
+      notify(isTh ? 'AI ช่วยเขียน Prompt ภาพ + วิดีโอ + ข้อความแสดงแล้ว!' : 'AI suggested image, video & display-text prompts!');
     } finally {
       setSuggesting(false);
     }
@@ -78,6 +85,8 @@ export const StylesPage: React.FC = () => {
       aspectRatio,
       durationSec,
       description,
+      displayTextTemplate,
+      showDisplayText,
       imagePromptTemplate,
       promptTemplate,
     });
@@ -171,7 +180,13 @@ export const StylesPage: React.FC = () => {
 
               <div className="p-4">
                 <p className="text-xs leading-relaxed text-[var(--studio-muted)]">{st.description}</p>
-                <div className="mt-3 rounded-xl bg-[var(--studio-surface-2)] p-2.5 text-[11px] text-[var(--studio-muted)] line-clamp-3">
+                {st.displayTextTemplate && (
+                  <div className="mt-2.5 inline-flex max-w-full items-center gap-1 rounded-lg bg-teal-500/10 px-2 py-1 text-[11px] font-semibold text-teal-700 dark:text-teal-300">
+                    <span>💬</span>
+                    <span className="truncate">{st.displayTextTemplate}</span>
+                  </div>
+                )}
+                <div className="mt-2.5 rounded-xl bg-[var(--studio-surface-2)] p-2.5 text-[11px] text-[var(--studio-muted)] line-clamp-3">
                   <Sparkles className="mr-1 inline h-3 w-3 text-teal-500" />
                   {st.promptTemplate}
                 </div>
@@ -271,6 +286,39 @@ export const StylesPage: React.FC = () => {
                 <Input value={description} onChange={(e) => setDescription(e.target.value)} />
               </div>
 
+              <div className="rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)] p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <FieldLabel>{isTh ? '💬 ข้อความแสดงบนคลิป (Display Text Template)' : '💬 On-Screen Display Text Template'}</FieldLabel>
+                  <label className="flex items-center gap-1.5 text-xs font-semibold cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={showDisplayText}
+                      onChange={(e) => setShowDisplayText(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-teal-600"
+                    />
+                    {isTh ? 'ใส่ข้อความแสดงใน Prompt' : 'Include display text'}
+                  </label>
+                </div>
+                <Input
+                  value={displayTextTemplate}
+                  onChange={(e) => setDisplayTextTemplate(e.target.value)}
+                  placeholder="เช่น รีวิวใช้จริง • {{product}}"
+                />
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--studio-muted)]">
+                  <span>{isTh ? 'ตัวแปรที่ใช้ได้:' : 'Variables:'}</span>
+                  {['{{product}}', '{{selling_point}}', '{{display_text}}', '{{presenter}}', '{{aspect_ratio}}', '{{duration}}'].map((v) => (
+                    <button
+                      key={v}
+                      type="button"
+                      onClick={() => setPromptTemplate((prev) => `${prev} ${v}`.trim())}
+                      className="rounded-md bg-[var(--studio-surface)] px-1.5 py-0.5 font-mono text-[10px] border border-[var(--studio-border)] hover:border-teal-500 cursor-pointer"
+                    >
+                      {v}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="flex justify-end">
                 <Button type="button" size="sm" variant="amber" disabled={suggesting} onClick={() => void handleSuggestPrompts()}>
                   <Wand2 className="h-3.5 w-3.5" />
@@ -315,8 +363,30 @@ export const StylesPage: React.FC = () => {
               </button>
             </div>
             <p className="text-xs text-[var(--studio-muted)]">{previewStyle.description}</p>
+            {previewStyle.displayTextTemplate && (
+              <div>
+                <div className="mb-1 text-[11px] font-bold uppercase text-[var(--studio-muted)]">
+                  💬 {isTh ? 'ข้อความแสดงบนคลิป (Display Text)' : 'On-Screen Display Text'}
+                </div>
+                <div className="rounded-xl bg-teal-500/10 px-3 py-2 text-xs font-semibold text-teal-700 dark:text-teal-300">
+                  {previewStyle.displayTextTemplate}
+                </div>
+              </div>
+            )}
+            {previewStyle.imagePromptTemplate && (
+              <div>
+                <div className="mb-1 text-[11px] font-bold uppercase text-[var(--studio-muted)]">
+                  🖼️ {isTh ? 'Image Prompt Template (ภาพนิ่ง)' : 'Image Prompt Template'}
+                </div>
+                <pre className="whitespace-pre-wrap rounded-xl bg-[var(--studio-surface-2)] p-3 text-xs">
+                  {previewStyle.imagePromptTemplate}
+                </pre>
+              </div>
+            )}
             <div>
-              <div className="mb-1 text-[11px] font-bold uppercase text-[var(--studio-muted)]">Prompt Template</div>
+              <div className="mb-1 text-[11px] font-bold uppercase text-[var(--studio-muted)]">
+                🎬 {isTh ? 'Video Prompt Template (วิดีโอ)' : 'Video Prompt Template'}
+              </div>
               <pre className="whitespace-pre-wrap rounded-xl bg-[var(--studio-surface-2)] p-3 text-xs">
                 {previewStyle.promptTemplate}
               </pre>

@@ -112,6 +112,8 @@ export interface StylePreset {
   description: string;
   imagePromptTemplate?: string;
   promptTemplate: string;
+  displayTextTemplate?: string;
+  showDisplayText?: boolean;
   gradient: [string, string];
   badge: string;
   favorite: boolean;

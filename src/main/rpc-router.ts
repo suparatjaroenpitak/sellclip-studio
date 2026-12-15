@@ -5,6 +5,7 @@ import {
   inferThaiCategory,
   parseImportedCatalogText,
 } from '@shared/product-pull';
+import { resolveStylePrompts } from '@shared/prompt-templates';
 import type {
   AutomationConfig,
   AutomationRunSummary,
@@ -1204,6 +1205,8 @@ export class StudioRpcRouter {
           description: String(p.description || ''),
           imagePromptTemplate: typeof p.imagePromptTemplate === 'string' ? p.imagePromptTemplate : undefined,
           promptTemplate: String(p.promptTemplate || ''),
+          displayTextTemplate: typeof p.displayTextTemplate === 'string' ? p.displayTextTemplate : undefined,
+          showDisplayText: p.showDisplayText !== false,
           gradient: Array.isArray(p.gradient) && p.gradient.length === 2
             ? [String(p.gradient[0]), String(p.gradient[1])]
             : ['#0f766e', '#14b8a6'],
@@ -1238,12 +1241,14 @@ export class StudioRpcRouter {
         const product = state.products.find((x) => x.id === p.productId) || null;
         const presenter = state.presenters.find((x) => x.id === p.presenterId) || null;
         const style = state.styles.find((x) => x.id === p.styleId) || null;
+        const customDisplayText = typeof p.displayText === 'string' ? p.displayText : undefined;
         return generateCreativePromptAndScript(
           state.settings.llm,
           product,
           presenter,
           style,
           state.settings.language,
+          customDisplayText,
         );
       }
 
@@ -1438,6 +1443,31 @@ export class StudioRpcRouter {
                 }
               }
 
+              const resolvedBundle = resolveStylePrompts({
+                style,
+                product,
+                presenter,
+                aspectRatio: job.aspectRatio,
+                durationSec: job.durationSec,
+                customDisplayText: job.hookText || undefined,
+                language: this.store.getState().settings.language,
+              });
+
+              // Expand any {{product}} / {{selling_point}} / {{display_text}} / {{presenter}} placeholders in custom prompts too!
+              const interpolateCustom = (raw: string): string =>
+                sanitizeForAiMediaPrompt(
+                  raw
+                    .replaceAll('{{product}}', resolvedBundle.productName)
+                    .replaceAll('{{selling_point}}', resolvedBundle.sellingPoint)
+                    .replaceAll('{{display_text}}', resolvedBundle.displayText || resolvedBundle.productName.slice(0, 28))
+                    .replaceAll('{{presenter}}', presenter ? `${presenter.name} (${presenter.promptDescriptor})` : 'clean tabletop composition')
+                    .replaceAll('{{aspect_ratio}}', job.aspectRatio)
+                    .replaceAll('{{duration}}', String(job.durationSec)),
+                );
+
+              if (imgPrompt) imgPrompt = interpolateCustom(imgPrompt);
+              if (vidPrompt) vidPrompt = interpolateCustom(vidPrompt);
+
               if (!imgPrompt || !vidPrompt) {
                 const drafted = await generateCreativePromptAndScript(
                   this.store.getState().settings.llm,
@@ -1445,18 +1475,16 @@ export class StudioRpcRouter {
                   presenter,
                   style,
                   this.store.getState().settings.language,
+                  job.hookText || undefined,
                 );
                 if (!vidPrompt) vidPrompt = drafted.prompt;
-                if (!imgPrompt) {
-                  const cleanProdName =
-                    sanitizeForAiMediaPrompt(product?.shortName || product?.name || 'Product').slice(0, 68) ||
-                    'Product';
-                  imgPrompt = sanitizeForAiMediaPrompt(
-                    style?.imagePromptTemplate?.replaceAll('{{product}}', cleanProdName) ||
-                      `Photorealistic vertical ${job.aspectRatio} frame featuring ${cleanProdName} with exact original shape, label and colors, ${presenter ? `held naturally by ${presenter.name} (${presenter.promptDescriptor})` : 'clean tabletop hero composition'}, soft natural daylight, no on-screen text, no watermark.`,
-                  );
-                }
-                updateJob({ imagePrompt: imgPrompt, prompt: vidPrompt, script: drafted.script, hookText: drafted.hookText });
+                if (!imgPrompt) imgPrompt = drafted.imagePrompt || resolvedBundle.imagePrompt;
+                updateJob({
+                  imagePrompt: imgPrompt,
+                  prompt: vidPrompt,
+                  script: drafted.script,
+                  hookText: job.hookText || drafted.hookText,
+                });
               }
 
               if (this.cancelledJobs.has(job.id)) {

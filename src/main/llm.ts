@@ -6,6 +6,13 @@ import type {
   ProductItem,
   StylePreset,
 } from '@shared/types';
+import {
+  cleanDisplayTextForVideo,
+  resolveStylePrompts,
+  sanitizeForAiMediaPrompt,
+} from '@shared/prompt-templates';
+
+export { sanitizeForAiMediaPrompt };
 
 export interface LlmTestResult {
   ok: boolean;
@@ -172,87 +179,75 @@ export async function testLlmConnection(config: LlmConfig): Promise<LlmTestResul
   }
 }
 
-export function sanitizeForAiMediaPrompt(raw: string): string {
-  return String(raw || '')
-    .replace(/【[^】]*】/g, ' ')
-    .replace(/\[[^\]]*\]/g, ' ')
-    .replace(/ค่าคอม\s*[\d.,]*%?/gi, ' ')
-    .replace(/พร้อมลิงก์\s*affiliate/gi, ' ')
-    .replace(/\baffiliate\b/gi, ' ')
-    .replace(/ลิงก์สินค้า|ปักตะกร้า|ตะกร้าส้ม|กดตะกร้า|ชวนคลิก/gi, ' ')
-    .replace(/จัดส่งภายในประเทศ|พร้อมส่ง|ส่งฟรี|ขายดีอันดับ\s*\d+|รับหน้าร้านเท่านั้น|โค้ดส่วนลด|โปรโมชั่น|ลดราคา/gi, ' ')
-    .replace(/energetic\s+short-form\s+commercial/gi, 'authentic short-form lifestyle showcase')
-    .replace(/high-contrast\s+retail\s+energy/gi, 'natural crisp studio lighting')
-    .replace(/\bcommercial\b/gi, 'lifestyle showcase')
-    .replace(/[🔥🚚👉⚡✨💥🛒•]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 export async function generateCreativePromptAndScript(
   config: LlmConfig,
   product: ProductItem | null,
   presenter: PresenterProfile | null,
   style: StylePreset | null,
   language: 'th' | 'en',
-): Promise<{ prompt: string; script: string; hookText: string; usedLlm: boolean }> {
-  const rawProductName = product?.shortName || product?.name || 'Everyday Product';
-  const productName = sanitizeForAiMediaPrompt(rawProductName).slice(0, 68) || 'Everyday Product';
-  const cleanSellingPoints = (product?.sellingPoints || [])
-    .map((sp) => sanitizeForAiMediaPrompt(sp))
-    .filter((sp) => sp.length >= 4 && !/^(ค่าคอม|affiliate|พร้อมลิงก์)/i.test(sp));
-  const cleanDesc = sanitizeForAiMediaPrompt(product?.description || '');
-  const safePoint = cleanSellingPoints[0] || (cleanDesc.length >= 6 ? cleanDesc.slice(0, 60) : 'practical everyday design and clean details');
-  const points = cleanSellingPoints.length ? cleanSellingPoints.join('; ') : safePoint;
+  customDisplayText?: string,
+): Promise<{
+  prompt: string;
+  imagePrompt: string;
+  displayText: string;
+  script: string;
+  hookText: string;
+  usedLlm: boolean;
+}> {
+  const resolved = resolveStylePrompts({
+    style,
+    product,
+    presenter,
+    customDisplayText,
+    language,
+  });
+  const productName = resolved.productName;
+  const points = resolved.sellingPoint;
   const styleDesc = style ? `${style.name} (${style.audioMode})` : 'Authentic Lifestyle Review';
   const presenterDesc = presenter?.promptDescriptor || 'Friendly Thai content creator';
 
-  // Deterministic clean-room fallback (strictly free of ad/commission/affiliate keywords so Meta.ai never refuses!)
-  const basePrompt = sanitizeForAiMediaPrompt(
-    (
-      style?.promptTemplate ||
-      'Vertical 9:16 crisp handheld lifestyle product showcase of {{product}} highlighting {{selling_point}}, natural lighting.'
-    )
-      .replaceAll('{{product}}', productName)
-      .replaceAll('{{selling_point}}', safePoint)
-      .concat(` Presenter: ${presenterDesc}. Natural authentic review mood, realistic motion, clean focus, no text overlay.`),
-  );
-
-  const fallbackHook =
+  const fallbackHook = resolved.displayText || (
     language === 'th'
-      ? `ของมันต้องมี! ${productName} คุ้มเกินราคา`
-      : `Must-Have Find: ${productName}`;
+      ? `ของมันต้องมี! ${productName.slice(0, 28)}`
+      : `Must-Have Find: ${productName.slice(0, 28)}`
+  );
 
   const fallbackScript =
     language === 'th'
       ? [
-          `[0-2วิ Hook] ใครยังไม่มี ${productName} บอกเลยพลาดมาก!`,
-          `[2-5วิ จุดเด่น] ${product?.sellingPoints?.[0] || 'ใช้งานง่าย สะดวกสุดๆ'} แถม ${product?.sellingPoints?.[1] || 'คุณภาพเกินราคา'}`,
-          `[5-8วิ CTA] ราคาแค่ ${product?.price ? `${product.price} บาท` : 'หลักร้อย'} พิกัดปักไว้ที่ตะกร้าซ้ายล่าง กดก่อนหมดโปรนะ!`,
+          `[0-2วิ Hook] ${fallbackHook}`,
+          `[2-5วิ จุดเด่น] ${points} ใช้งานจริงคือตอบโจทย์มาก`,
+          `[5-8วิ CTA] ราคาแค่ ${product?.price ? `${product.price} บาท` : 'หลักร้อย'} กดดูรายละเอียดเพิ่มเติมที่ตะกร้าซ้ายล่างได้เลย!`,
         ].join('\n')
       : [
-          `[0-2s Hook] Wait until you see how good this ${productName} actually is!`,
+          `[0-2s Hook] ${fallbackHook}`,
           `[2-5s Value] ${points}`,
-          `[5-8s CTA] Tap the product link below before the deal ends.`,
+          `[5-8s CTA] Tap below to check out the full details!`,
         ].join('\n');
 
   try {
     const raw = await callLlmText(
       config,
-      'You are an expert Thai affiliate short-video director. Return strictly valid JSON with keys: "hookText", "prompt" (English cinematic video prompt for AI video generators), and "script" (short 8-second Thai voiceover script with timing cues).',
-      `Product: ${productName}\nPrice: ${product?.price ?? 0} THB\nHighlights: ${points}\nStyle: ${styleDesc}\nPresenter: ${presenterDesc}\nOutput language for hookText & script: ${language === 'th' ? 'Thai' : 'English'}.`,
+      'You are an expert 2026 short-form vertical lifestyle video director. Return strictly valid JSON with keys: "hookText" (short clean on-screen display title <= 36 chars, NO commission/affiliate/clickbait words), "imagePrompt" (photorealistic 9:16 still frame prompt with clean upper typography safe zone showing the display title), "prompt" (cinematic English video prompt for Meta.ai / Veo with natural motion and clean minimal floating typography overlay reading the display title, strictly NO affiliate/commission/commercial ad phrasing), and "script" (short 8-second voiceover script with timing cues).',
+      `Product: ${productName}\nHighlights: ${points}\nStyle: ${styleDesc}\nDisplay Text Suggestion: ${fallbackHook}\nPresenter: ${presenterDesc}\nOutput language for hookText & script: ${language === 'th' ? 'Thai' : 'English'}.`,
     );
     if (raw) {
       const jsonMatch = raw.match(/\{[\s\S]*\}/);
       if (jsonMatch) {
         const parsed = JSON.parse(jsonMatch[0]) as {
           hookText?: string;
+          imagePrompt?: string;
           prompt?: string;
           script?: string;
         };
         if (parsed.prompt && parsed.script) {
+          const cleanHook = cleanDisplayTextForVideo(parsed.hookText || fallbackHook, fallbackHook);
           return {
-            hookText: parsed.hookText || fallbackHook,
+            hookText: cleanHook,
+            displayText: cleanHook,
+            imagePrompt: parsed.imagePrompt
+              ? sanitizeForAiMediaPrompt(parsed.imagePrompt)
+              : resolved.imagePrompt,
             prompt: sanitizeForAiMediaPrompt(parsed.prompt),
             script: parsed.script,
             usedLlm: true,
@@ -261,11 +256,13 @@ export async function generateCreativePromptAndScript(
       }
     }
   } catch {
-    // Graceful fallback to template generator
+    // Graceful fallback to modern template resolver
   }
 
   return {
-    prompt: basePrompt,
+    prompt: resolved.videoPrompt,
+    imagePrompt: resolved.imagePrompt,
+    displayText: resolved.displayText,
     script: fallbackScript,
     hookText: fallbackHook,
     usedLlm: false,

@@ -1,4 +1,5 @@
 import { createInitialDatabase, migrateStudioDatabase } from '@shared/defaults';
+import { cleanDisplayTextForVideo, resolveStylePrompts, sanitizeForAiMediaPrompt } from '@shared/prompt-templates';
 import { computeWatermarkFrame } from '@shared/watermark-math';
 import {
   formatSoldLabel,
@@ -1083,6 +1084,8 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
         description: String(p.description || ''),
         imagePromptTemplate: typeof p.imagePromptTemplate === 'string' ? p.imagePromptTemplate : undefined,
         promptTemplate: String(p.promptTemplate || ''),
+        displayTextTemplate: typeof p.displayTextTemplate === 'string' ? p.displayTextTemplate : undefined,
+        showDisplayText: p.showDisplayText !== false,
         gradient: ['#0f766e', '#14b8a6'],
         badge: 'Custom',
         favorite: false,
@@ -1109,36 +1112,40 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
       const product = db.products.find((x) => x.id === p.productId) || null;
       const presenter = db.presenters.find((x) => x.id === p.presenterId) || null;
       const style = db.styles.find((x) => x.id === p.styleId) || null;
-      const productName = product?.shortName || product?.name || 'Trending Affiliate Product';
-      const fallbackPrompt = (
-        style?.promptTemplate ||
-        'Vertical 9:16 crisp handheld product showcase of {{product}} highlighting {{selling_point}}, natural lighting.'
-      )
-        .replaceAll('{{product}}', productName)
-        .replaceAll('{{selling_point}}', product?.sellingPoints?.[0] || 'daily convenience')
-        .concat(` Presenter: ${presenter?.promptDescriptor || 'Friendly Thai creator'}.`);
-      const fallbackHook =
+      const customDisplayText = typeof p.displayText === 'string' ? p.displayText : undefined;
+      const resolved = resolveStylePrompts({
+        style,
+        product,
+        presenter,
+        customDisplayText,
+        language: db.settings.language,
+      });
+      const fallbackHook = resolved.displayText || (
         db.settings.language === 'th'
-          ? `ของมันต้องมี! ${productName} คุ้มเกินราคา`
-          : `Must-Have Find: ${productName}`;
+          ? `ของมันต้องมี! ${resolved.productName.slice(0, 28)}`
+          : `Must-Have Find: ${resolved.productName.slice(0, 28)}`
+      );
       const fallbackScript =
         db.settings.language === 'th'
-          ? `[0-2วิ Hook] ใครยังไม่มี ${productName} บอกเลยพลาดมาก!\n[2-5วิ จุดเด่น] ${product?.sellingPoints?.[0] || 'ใช้งานง่าย สะดวกสุดๆ'}\n[5-8วิ CTA] ราคาแค่ ${product?.price ? `${product.price} บาท` : 'หลักร้อย'} พิกัดตะกร้าซ้ายล่าง กดก่อนหมดโปร!`
-          : `[0-2s Hook] Wait until you try this ${productName}!\n[2-5s Value] ${product?.sellingPoints?.[0] || 'Effortless daily upgrade'}\n[5-8s CTA] Tap the product link below!`;
+          ? `[0-2วิ Hook] ${fallbackHook}\n[2-5วิ จุดเด่น] ${resolved.sellingPoint}\n[5-8วิ CTA] ราคาแค่ ${product?.price ? `${product.price} บาท` : 'หลักร้อย'} กดดูรายละเอียดเพิ่มเติมที่ตะกร้าซ้ายล่าง!`
+          : `[0-2s Hook] ${fallbackHook}\n[2-5s Value] ${resolved.sellingPoint}\n[5-8s CTA] Tap below for full details!`;
 
       try {
         const raw = await callServerlessLlm(
           db.settings.llm,
-          'Return strictly valid JSON: {"hookText": "...", "prompt": "English video prompt", "script": "short timed script"}',
-          `Product: ${productName}\nPrice: ${product?.price ?? 0} THB\nStyle: ${style?.name || 'UGC'}\nPresenter: ${presenter?.promptDescriptor || 'Thai creator'}\nLang: ${db.settings.language}`,
+          'Return strictly valid JSON: {"hookText": "clean short on-screen headline (NO affiliate/commission words)", "imagePrompt": "photorealistic 9:16 still prompt with upper typography safe zone", "prompt": "modern 2026 English video prompt with clean minimal display text overlay", "script": "short timed script"}',
+          `Product: ${resolved.productName}\nHighlights: ${resolved.sellingPoint}\nDisplay Text: ${fallbackHook}\nStyle: ${style?.name || 'UGC'}\nPresenter: ${presenter?.promptDescriptor || 'Thai creator'}\nLang: ${db.settings.language}`,
         );
         const m = raw?.match(/\{[\s\S]*\}/);
         if (m) {
-          const parsed = JSON.parse(m[0]) as { hookText?: string; prompt?: string; script?: string };
+          const parsed = JSON.parse(m[0]) as { hookText?: string; imagePrompt?: string; prompt?: string; script?: string };
           if (parsed.prompt && parsed.script) {
+            const cleanHook = cleanDisplayTextForVideo(parsed.hookText || fallbackHook, fallbackHook);
             return {
-              hookText: parsed.hookText || fallbackHook,
-              prompt: parsed.prompt,
+              hookText: cleanHook,
+              displayText: cleanHook,
+              imagePrompt: parsed.imagePrompt ? sanitizeForAiMediaPrompt(parsed.imagePrompt) : resolved.imagePrompt,
+              prompt: sanitizeForAiMediaPrompt(parsed.prompt),
               script: parsed.script,
               usedLlm: true,
             };
@@ -1147,7 +1154,14 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
       } catch {
         // fallback
       }
-      return { prompt: fallbackPrompt, script: fallbackScript, hookText: fallbackHook, usedLlm: false };
+      return {
+        prompt: resolved.videoPrompt,
+        imagePrompt: resolved.imagePrompt,
+        displayText: resolved.displayText,
+        script: fallbackScript,
+        hookText: fallbackHook,
+        usedLlm: false,
+      };
     }
 
     // ---------- WATERMARKS ----------
