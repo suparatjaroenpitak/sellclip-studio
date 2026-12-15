@@ -2689,18 +2689,27 @@ export class StudioRpcRouter {
           },
         });
 
+        const expectedAutoSubmit = opts.autoSubmit !== false;
+        const postActuallySucceeded = expectedAutoSubmit ? res.submitted : true;
         this.store.update((d) => {
           const target = d.posts.find((x) => x.id === id);
           if (target) {
-            target.status = 'published';
+            target.status = postActuallySucceeded ? 'published' : 'failed';
             target.adbSteps = res.steps;
             target.resultNote = res.summary;
             target.updatedAt = new Date().toISOString();
           }
-          const vTarget = d.videos.find((v) => v.id === vid.id);
-          if (vTarget) vTarget.status = 'posted';
+          if (postActuallySucceeded) {
+            const vTarget = d.videos.find((v) => v.id === vid.id);
+            if (vTarget) vTarget.status = 'posted';
+          }
         });
-        this.store.logHistory('post', `Shopee Video ADB (${targetSerial})`, res.summary, 'ok');
+        this.store.logHistory(
+          'post',
+          `Shopee Video ADB (${targetSerial})`,
+          res.summary,
+          postActuallySucceeded ? 'ok' : 'error',
+        );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         this.store.update((d) => {

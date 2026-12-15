@@ -1029,9 +1029,15 @@ export async function publishShopeeVideoViaAdb(
       await sleep(700);
     }
 
-    // 10. Attach Affiliate Product via Link (with full retries so links are NEVER silently skipped!)
+    // 10. Attach Affiliate Product via Link (STRICT: NEVER post a video if the Affiliate product fails to attach!)
     if (req.affiliateLink) {
       logStep('🛒 เปิดหน้าเพิ่มสินค้า → แนบลิงก์ Affiliate...');
+      let affiliateAttached = false;
+      let affiliateFailReason = 'เปิดหน้าเพิ่มสินค้าไม่สำเร็จ';
+      const rawAffUrl = req.affiliateLink.trim().replace(/\s+/g, '');
+      const offerPortalMatch = rawAffUrl.match(/affiliate\.shopee\.co\.th\/offer\/product_offer\/(\d{7,19})/i);
+      const safeUrl = offerPortalMatch ? `https://shopee.co.th/product/0/${offerPortalMatch[1]}` : rawAffUrl;
+
       let enteredAddProd = false;
       for (let openTry = 0; openTry < 3 && !enteredAddProd; openTry++) {
         await ensureCaptionOverlayDismissed(adb, req.serial, screen);
@@ -1071,160 +1077,191 @@ export async function publishShopeeVideoViaAdb(
         }
 
         if (onLinkPage) {
-          // Clear any leftover link from a previous queued post first!
-          const clearAllBtn = linkPageNodes.find((n) => /^ลบทั้งหมด$/i.test(n.text.trim()));
-          if (clearAllBtn) {
-            await safeTap(adb, req.serial, clearAllBtn.cx, clearAllBtn.cy);
-            await sleep(500);
-          }
+          const isPureAscii = /^[\x20-\x7E]+$/.test(safeUrl);
+          let importedNodes: UiNode[] = [];
+          let hasProduct = false;
 
-          const urlBox = linkPageNodes.find(
-            (n) =>
-              (/รองรับเฉพาะลิงก์|ลิงก์สินค้า/i.test(n.text) || /EditText/i.test(n.className)) &&
-              n.clickable &&
-              n.y2 - n.y1 > 80,
-          );
-          // Sanitize broken internal affiliate.shopee.co.th/offer/product_offer/<id>?trace=... URLs into valid shopee.co.th/product/0/<id>
-          const rawAffUrl = req.affiliateLink.trim().replace(/\s+/g, '');
-          const offerPortalMatch = rawAffUrl.match(/affiliate\.shopee\.co\.th\/offer\/product_offer\/(\d{7,19})/i);
-          const safeUrl = offerPortalMatch ? `https://shopee.co.th/product/0/${offerPortalMatch[1]}` : rawAffUrl;
-          const tapUrlBox = async () => {
-            if (urlBox) {
-              await safeTap(adb, req.serial, urlBox.cx, urlBox.cy);
-            } else {
-              await safeTap(adb, req.serial, screen.w * 0.50, screen.h * 0.22);
-            }
-            await sleep(700);
-          };
-
-          // Verify URL ACTUALLY appears inside the EditText (NOTE: "นำเข้า" button is always present even when disabled!)
-          let urlPastedOk = false;
-          for (let pasteTry = 0; pasteTry < 3 && !urlPastedOk; pasteTry++) {
-            await tapUrlBox();
-            if (pasteTry === 0 && diag.adbKeyboardInstalled) {
-              await inputUnicodeTextOnPhone(adb, req.serial, safeUrl, true);
-            } else if (pasteTry === 1 || !diag.adbKeyboardInstalled) {
-              // Native ASCII key injection — 100% reliable on React Native TextInput for https://s.shopee.co.th/...
-              const quotedUrl = `'${safeUrl.replace(/'/g, "'\\''")}'`;
-              await runAdb(adb, req.serial, ['shell', `input text ${quotedUrl}`]).catch(() => {});
-            } else {
-              // Last fallback: clear field & re-try ADB_INPUT_B64
-              await inputUnicodeTextOnPhone(adb, req.serial, safeUrl, true);
-            }
-            await sleep(900);
-            const postInputNodes = await dumpUiNodes(adb, req.serial);
-            urlPastedOk = postInputNodes.some((n) => /https?:\/\/|s\.shopee|shopee\.co/i.test(n.text));
-          }
-          await hideKeyboardSafely(adb, req.serial);
-          await sleep(500);
-
-          // Tap "นำเข้า"
-          const importBtn = await tapMatchingNode(
-            adb,
-            req.serial,
-            (n) => /^(นำเข้า|import)$/i.test(n.text.trim()),
-            3,
-            2500,
-          );
-          if (importBtn) {
-            // Poll up to 9s for Shopee server to resolve the Affiliate short link into a product card!
-            let importedNodes: UiNode[] = [];
-            let hasProduct = false;
-            for (let waitImp = 0; waitImp < 6; waitImp++) {
-              importedNodes = await dumpUiNodes(adb, req.serial);
-              hasProduct =
-                importedNodes.length > 0 &&
-                !importedNodes.some((n) => /ไม่มีสินค้า/i.test(n.text)) &&
-                importedNodes.some((n) => /฿|ค่าคอม|ขายแล้ว/i.test(n.text));
-              if (hasProduct) break;
-              await sleep(1500);
+          // Up to 2 full import cycles (Attempt 1: native Android `input text` which reliably fires React Native onChangeText;
+          // Attempt 2: clear via "ลบทั้งหมด" + alternate input method in case first import didn't activate "นำเข้า")!
+          for (let importCycle = 0; importCycle < 2 && !hasProduct; importCycle++) {
+            linkPageNodes = await dumpUiNodes(adb, req.serial);
+            const clearAllBtn = linkPageNodes.find((n) => /^ลบทั้งหมด$/i.test(n.text.trim()));
+            if (clearAllBtn) {
+              await safeTap(adb, req.serial, clearAllBtn.cx, clearAllBtn.cy);
+              await sleep(600);
+              linkPageNodes = await dumpUiNodes(adb, req.serial);
             }
 
-            if (hasProduct) {
-              const listHeader = importedNodes.find((n) => /^รายการสินค้า$/i.test(n.text.trim()));
-              const minY = listHeader ? listHeader.y2 : Math.round(screen.h * 0.45);
-              // Exact clickable checkbox node of the #1 (topmost) imported product row (verified: [33,1343][83,1392])
-              const firstCheckbox = importedNodes
-                .filter(
-                  (n) =>
-                    n.clickable &&
-                    n.x1 < screen.w * 0.10 &&
-                    n.x2 < screen.w * 0.16 &&
-                    n.x2 - n.x1 <= 120 &&
-                    n.y2 - n.y1 <= 120 &&
-                    n.y1 >= minY &&
-                    n.y2 < screen.h * 0.80,
-                )
-                .sort((a, b) => a.y1 - b.y1)[0];
-
-              if (firstCheckbox) {
-                await safeTap(adb, req.serial, firstCheckbox.cx, firstCheckbox.cy);
+            const urlBox = linkPageNodes.find(
+              (n) =>
+                (/รองรับเฉพาะลิงก์|ลิงก์สินค้า/i.test(n.text) || /EditText/i.test(n.className)) &&
+                n.clickable &&
+                n.y2 - n.y1 > 80,
+            );
+            const tapUrlBox = async () => {
+              if (urlBox) {
+                await safeTap(adb, req.serial, urlBox.cx, urlBox.cy);
               } else {
-                const fallbackY = Math.min(Math.round(screen.h * 0.72), minY + 180);
-                await safeTap(adb, req.serial, screen.w * 0.054, fallbackY);
+                await safeTap(adb, req.serial, screen.w * 0.50, screen.h * 0.22);
               }
-              await sleep(800);
+              await sleep(700);
+            };
 
-              const tapAddBtn = async () =>
-                tapMatchingNode(
-                  adb,
-                  req.serial,
-                  (n) =>
-                    n.cy > screen.h * 0.80 &&
-                    /^(เพิ่ม|ยืนยัน|เสร็จสิ้น|add|confirm)(\s*\(\d+\))?$/i.test(n.text.trim()),
-                  2,
-                  2200,
-                );
+            // Verify URL ACTUALLY appears inside the EditText
+            let urlPastedOk = false;
+            for (let pasteTry = 0; pasteTry < 3 && !urlPastedOk; pasteTry++) {
+              await tapUrlBox();
+              const useNativeAscii =
+                (importCycle === 0 && pasteTry === 0 && isPureAscii) ||
+                (importCycle === 1 && pasteTry === 1 && isPureAscii) ||
+                !diag.adbKeyboardInstalled;
 
-              await tapAddBtn();
-              let afterAddAct = await getCurrentActivity(adb, req.serial);
+              if (useNativeAscii) {
+                // Native Android key injection reliably updates React Native TextInput JS state so "นำเข้า" activates!
+                const quotedUrl = `'${safeUrl.replace(/'/g, "'\\''")}'`;
+                await runAdb(adb, req.serial, ['shell', `input text ${quotedUrl}`]).catch(() => {});
+              } else {
+                await inputUnicodeTextOnPhone(adb, req.serial, safeUrl, true);
+              }
+              await sleep(900);
+              const postInputNodes = await dumpUiNodes(adb, req.serial);
+              urlPastedOk = postInputNodes.some((n) => /https?:\/\/|s\.shopee|shopee\.co/i.test(n.text));
+            }
+            await hideKeyboardSafely(adb, req.serial);
+            await sleep(500);
 
-              // Safety fallback: ONLY if still stuck on "กรอกลิงก์สินค้า" (meaning row wasn't checked), tap "เลือกทั้งหมด" then "เพิ่ม"
-              if (!/PublishVideoActivity/i.test(afterAddAct)) {
-                const retryNodes = await dumpUiNodes(adb, req.serial);
-                const stillOnLink = retryNodes.some((n) => /กรอกลิงก์สินค้า/i.test(n.text));
-                if (stillOnLink) {
-                  const selectAll = retryNodes.find((n) => /^เลือกทั้งหมด$/i.test(n.text.trim()));
-                  if (selectAll) {
-                    await safeTap(adb, req.serial, selectAll.cx, selectAll.cy);
-                    await sleep(700);
-                    await tapAddBtn();
-                    afterAddAct = await getCurrentActivity(adb, req.serial);
-                  }
+            if (importCycle > 0) {
+              logStep('🔄 ลองวางลิงก์และกด "นำเข้า" สินค้าซ้ำอีกครั้ง...');
+            }
+
+            // Tap "นำเข้า"
+            const importBtn = await tapMatchingNode(
+              adb,
+              req.serial,
+              (n) => /^(นำเข้า|import)$/i.test(n.text.trim()),
+              3,
+              2500,
+            );
+            if (importBtn) {
+              // Poll up to 9s for Shopee server to resolve the Affiliate link into a product card
+              for (let waitImp = 0; waitImp < 6; waitImp++) {
+                importedNodes = await dumpUiNodes(adb, req.serial);
+                hasProduct =
+                  importedNodes.length > 0 &&
+                  !importedNodes.some((n) => /ไม่มีสินค้า/i.test(n.text)) &&
+                  importedNodes.some((n) => /฿|ค่าคอม|ขายแล้ว/i.test(n.text));
+                if (hasProduct) break;
+                await sleep(1500);
+              }
+            }
+          }
+
+          if (hasProduct) {
+            const listHeader = importedNodes.find((n) => /^รายการสินค้า$/i.test(n.text.trim()));
+            const minY = listHeader ? listHeader.y2 : Math.round(screen.h * 0.45);
+            // Exact clickable checkbox node of the #1 (topmost) imported product row (verified: [33,1343][83,1392])
+            const firstCheckbox = importedNodes
+              .filter(
+                (n) =>
+                  n.clickable &&
+                  n.x1 < screen.w * 0.10 &&
+                  n.x2 < screen.w * 0.16 &&
+                  n.x2 - n.x1 <= 120 &&
+                  n.y2 - n.y1 <= 120 &&
+                  n.y1 >= minY &&
+                  n.y2 < screen.h * 0.80,
+              )
+              .sort((a, b) => a.y1 - b.y1)[0];
+
+            if (firstCheckbox) {
+              await safeTap(adb, req.serial, firstCheckbox.cx, firstCheckbox.cy);
+            } else {
+              const fallbackY = Math.min(Math.round(screen.h * 0.72), minY + 180);
+              await safeTap(adb, req.serial, screen.w * 0.054, fallbackY);
+            }
+            await sleep(800);
+
+            const tapAddBtn = async () =>
+              tapMatchingNode(
+                adb,
+                req.serial,
+                (n) =>
+                  n.cy > screen.h * 0.80 &&
+                  /^(เพิ่ม|ยืนยัน|เสร็จสิ้น|add|confirm)(\s*\(\d+\))?$/i.test(n.text.trim()),
+                2,
+                2200,
+              );
+
+            await tapAddBtn();
+            let afterAddAct = await getCurrentActivity(adb, req.serial);
+
+            // Safety fallback: ONLY if still stuck on "กรอกลิงก์สินค้า" (meaning row wasn't checked), tap "เลือกทั้งหมด" then "เพิ่ม"
+            if (!/PublishVideoActivity/i.test(afterAddAct)) {
+              const retryNodes = await dumpUiNodes(adb, req.serial);
+              const stillOnLink = retryNodes.some((n) => /กรอกลิงก์สินค้า/i.test(n.text));
+              if (stillOnLink) {
+                const selectAll = retryNodes.find((n) => /^เลือกทั้งหมด$/i.test(n.text.trim()));
+                if (selectAll) {
+                  await safeTap(adb, req.serial, selectAll.cx, selectAll.cy);
+                  await sleep(700);
+                  await tapAddBtn();
+                  afterAddAct = await getCurrentActivity(adb, req.serial);
                 }
               }
-
-              if (/PublishVideoActivity/i.test(afterAddAct)) {
-                logStep(`✓ แนบสินค้าจากลิงก์ Affiliate เรียบร้อย (${safeUrl})`);
-              } else {
-                logStep(`⚠️ กำลังยืนยันการแนบสินค้าจากลิงก์ (${safeUrl})...`);
-              }
-            } else {
-              logStep('⚠️ Shopee ไม่พบสินค้าจากลิงก์ Affiliate นี้ — กลับไปหน้าโพสต์ต่อ');
             }
+
+            // If an extra intermediate confirmation screen exists before returning to PublishVideoActivity, confirm it once
+            if (!/PublishVideoActivity/i.test(afterAddAct)) {
+              const finishNodes = await dumpUiNodes(adb, req.serial);
+              const finishBtn = finishNodes.find(
+                (n) =>
+                  n.cy > screen.h * 0.80 &&
+                  /^(เพิ่ม|ยืนยัน|เสร็จสิ้น|done|confirm)(\s*\(\d+\))?$/i.test(n.text.trim()),
+              );
+              if (finishBtn) {
+                await safeTap(adb, req.serial, finishBtn.cx, finishBtn.cy);
+                await sleep(2000);
+                afterAddAct = await getCurrentActivity(adb, req.serial);
+              }
+            }
+
+            if (/PublishVideoActivity/i.test(afterAddAct)) {
+              affiliateAttached = true;
+              logStep(`✓ แนบสินค้าจากลิงก์ Affiliate เรียบร้อย (${safeUrl})`);
+            } else {
+              affiliateFailReason = `กดเพิ่มสินค้าแล้วแต่ยังไม่กลับหน้าโพสต์ Shopee (${afterAddAct || 'unknown'})`;
+            }
+          } else {
+            affiliateFailReason = `Shopee ไม่พบ/นำเข้าสินค้าจากลิงก์ ${safeUrl} ไม่สำเร็จหลังลอง 2 รอบ`;
           }
         } else {
-          logStep('⚠️ ไม่สามารถเปิดหน้ากรอกลิงก์สินค้าได้ในรอบนี้');
-        }
-
-        // Ensure we returned to PublishVideoActivity cleanly (tap extra confirm or Back if still in ReactActivity)
-        for (let b = 0; b < 3; b++) {
-          const nowAct = await getCurrentActivity(adb, req.serial);
-          if (/PublishVideoActivity/i.test(nowAct)) break;
-          const finishNodes = await dumpUiNodes(adb, req.serial);
-          const finishBtn = finishNodes.find(
-            (n) => n.cy > screen.h * 0.80 && /^(เพิ่ม|ยืนยัน|เสร็จสิ้น|done|confirm)(\s*\(\d+\))?$/i.test(n.text.trim()),
-          );
-          if (finishBtn && b === 0) {
-            await safeTap(adb, req.serial, finishBtn.cx, finishBtn.cy);
-            await sleep(1800);
-          } else {
-            await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', 'KEYCODE_BACK']).catch(() => {});
-            await sleep(1200);
-          }
+          affiliateFailReason = 'ไม่สามารถเปิดหน้ากรอกลิงก์สินค้า (🔗) ใน Shopee ได้';
         }
       } else {
-        logStep('⚠️ เปิดหน้าเพิ่มสินค้าไม่สำเร็จใน 3 ครั้ง');
+        affiliateFailReason = 'เปิดหน้าเพิ่มสินค้าใน Shopee ไม่สำเร็จใน 3 ครั้ง';
+      }
+
+      // STRICT SAFETY GUARD: NEVER post a video without its Affiliate product basket attached!
+      // Cleanly discard/back out to Shopee Home so the phone is ready for the next clip.
+      if (!affiliateAttached) {
+        logStep(`❌ ${affiliateFailReason} — ยกเลิกการโพสต์ (ไม่โพสต์คลิปเปล่าที่ไม่มีตะกร้าสินค้า!)`);
+        for (let b = 0; b < 4; b++) {
+          const nowAct = await getCurrentActivity(adb, req.serial);
+          if (/HomeActivity/i.test(nowAct)) break;
+          await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', 'KEYCODE_BACK']).catch(() => {});
+          await sleep(1100);
+          const dlgNodes = await dumpUiNodes(adb, req.serial);
+          const discardBtn = dlgNodes.find((n) =>
+            /^(ละทิ้ง|ออก|ไม่บันทึก|ยืนยัน|discard|leave|exit)$/i.test(n.text.trim()),
+          );
+          if (discardBtn) {
+            await safeTap(adb, req.serial, discardBtn.cx, discardBtn.cy);
+            await sleep(1100);
+          }
+        }
+        throw new Error(
+          `ยกเลิกการโพสต์อัตโนมัติเพราะแนบตะกร้าสินค้าไม่สำเร็จ: ${affiliateFailReason}`,
+        );
       }
     }
 
