@@ -1273,7 +1273,8 @@ async function ensureInsideActiveMetaChat(
 interface ActiveDownloadTarget {
   destPath: string;
   minBytes: number;
-  onStarted?: () => void;
+  onStarted?: (item: Electron.DownloadItem) => void;
+  onProgress?: (receivedBytes: number, totalBytes: number) => void;
   onDone: (ok: boolean, savedPath: string) => void;
 }
 
@@ -1308,7 +1309,16 @@ export function ensureSilentMediaDownloadInterceptor(
       // Consume active target immediately so a duplicate/second download won't overwrite destPath
       activeDownloadTargets.delete(sess);
       item.setSavePath(active.destPath);
-      active.onStarted?.();
+      active.onStarted?.(item);
+      let lastBytes = 0;
+      item.on('updated', () => {
+        const rec = item.getReceivedBytes();
+        const tot = item.getTotalBytes();
+        if (rec > lastBytes) {
+          lastBytes = rec;
+          active.onProgress?.(rec, tot);
+        }
+      });
       item.once('done', (_e, state) => {
         const ok =
           state === 'completed' &&
@@ -1393,30 +1403,72 @@ async function downloadViaChromiumNative(
   sess: import('electron').Session,
   url: string,
   destPath: string,
+  opts?: {
+    isCancelled?: () => boolean;
+    onProgress?: (receivedBytes: number, totalBytes: number) => void;
+  },
 ): Promise<boolean> {
   if (!url || !/^https?:\/\//i.test(url) || win.isDestroyed()) return false;
   ensureSilentMediaDownloadInterceptor(store, sess);
   return new Promise<boolean>((resolve) => {
     let settled = false;
-    const finish = (ok: boolean) => {
+    let activeItem: Electron.DownloadItem | null = null;
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+    let hardTimer: ReturnType<typeof setTimeout> | null = null;
+    let cancelPoller: ReturnType<typeof setInterval> | null = null;
+
+    const finish = (ok: boolean, cancelItem = false) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (stallTimer) clearTimeout(stallTimer);
+      if (hardTimer) clearTimeout(hardTimer);
+      if (cancelPoller) clearInterval(cancelPoller);
+      if (cancelItem && activeItem) {
+        try {
+          activeItem.cancel();
+        } catch {
+          // ignore
+        }
+      }
       if (activeDownloadTargets.get(sess)?.destPath === destPath) {
         activeDownloadTargets.delete(sess);
       }
       resolve(ok);
     };
+
+    const armStallTimer = (ms: number) => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => finish(false, true), ms);
+    };
+
+    // Initial 28s timeout for download to START; once bytes flow, reset a 55s inactivity watchdog (up to 4 min total for slow Thai fbcdn!)
+    armStallTimer(28_000);
+    hardTimer = setTimeout(() => finish(false, true), 240_000);
+    cancelPoller = setInterval(() => {
+      if (opts?.isCancelled?.() || win.isDestroyed()) {
+        finish(false, true);
+      }
+    }, 1000);
+
     activeDownloadTargets.set(sess, {
       destPath,
       minBytes: 2000,
-      onDone: (ok) => finish(ok),
+      onStarted: (item) => {
+        activeItem = item;
+        armStallTimer(55_000);
+      },
+      onProgress: (rec, tot) => {
+        // Bytes are actively arriving -> keep download alive!
+        armStallTimer(55_000);
+        opts?.onProgress?.(rec, tot);
+      },
+      onDone: (ok) => finish(ok, false),
     });
-    const timer = setTimeout(() => finish(false), 55_000);
+
     try {
       win.webContents.downloadURL(url);
     } catch {
-      finish(false);
+      finish(false, true);
     }
   });
 }
@@ -1471,7 +1523,7 @@ async function downloadBrowserAsset(
           Accept: '*/*',
           Referer: pageRef,
         },
-        signal: AbortSignal.timeout(30_000),
+        signal: AbortSignal.timeout(150_000),
       });
       if (resp.ok) {
         const ct = (resp.headers.get('content-type') || 'application/octet-stream').toLowerCase();
@@ -1528,32 +1580,67 @@ async function tryOfficialDownloadButton(
   win: import('electron').BrowserWindow,
   sess: import('electron').Session,
   outPath: string,
+  opts?: {
+    isCancelled?: () => boolean;
+    onProgress?: (receivedBytes: number, totalBytes: number) => void;
+  },
 ): Promise<boolean> {
   if (win.isDestroyed()) return false;
   ensureSilentMediaDownloadInterceptor(store, sess);
   return new Promise<boolean>((resolve) => {
     let settled = false;
     let downloadStarted = false;
-    const finish = (ok: boolean) => {
+    let activeItem: Electron.DownloadItem | null = null;
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+    let hardTimer: ReturnType<typeof setTimeout> | null = null;
+    let cancelPoller: ReturnType<typeof setInterval> | null = null;
+
+    const finish = (ok: boolean, cancelItem = false) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (stallTimer) clearTimeout(stallTimer);
+      if (hardTimer) clearTimeout(hardTimer);
+      if (cancelPoller) clearInterval(cancelPoller);
+      if (cancelItem && activeItem) {
+        try {
+          activeItem.cancel();
+        } catch {
+          // ignore
+        }
+      }
       if (activeDownloadTargets.get(sess)?.destPath === outPath) {
         activeDownloadTargets.delete(sess);
       }
       resolve(ok);
     };
 
+    const armStallTimer = (ms: number) => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => finish(false, true), ms);
+    };
+
+    armStallTimer(42_000);
+    hardTimer = setTimeout(() => finish(false, true), 240_000);
+    cancelPoller = setInterval(() => {
+      if (opts?.isCancelled?.() || win.isDestroyed()) {
+        finish(false, true);
+      }
+    }, 1000);
+
     activeDownloadTargets.set(sess, {
       destPath: outPath,
       minBytes: 10_000,
-      onStarted: () => {
+      onStarted: (item) => {
         downloadStarted = true;
+        activeItem = item;
+        armStallTimer(55_000);
       },
-      onDone: (ok) => finish(ok),
+      onProgress: (rec, tot) => {
+        armStallTimer(55_000);
+        opts?.onProgress?.(rec, tot);
+      },
+      onDone: (ok) => finish(ok, false),
     });
-
-    const timer = setTimeout(() => finish(false), 38_000);
 
     const findDownloadControl = async (nearRect?: { left: number; right: number; top: number; bottom: number } | null) =>
       (await win.webContents
@@ -2538,19 +2625,46 @@ export async function runAiBrowserGeneration(
       ]),
     ).filter(Boolean);
 
-    // Layer 1 (Fastest & 100% Proven on fbcdn.net): Chromium native downloadURL -> permanent silent will-download interceptor (ZERO Save As dialog!)
+    // Layer 1 (Fastest & 100% Proven on fbcdn.net): Chromium native downloadURL -> permanent silent will-download interceptor
+    // with progress-aware stall watchdog (never times out mid-download on throttled Thai fbcdn!)
+    let lastDlUiTick = 0;
+    const reportDlProgress = (receivedBytes: number, totalBytes: number) => {
+      const now = Date.now();
+      if (now - lastDlUiTick < 1500) return;
+      lastDlUiTick = now;
+      const mbRec = (receivedBytes / (1024 * 1024)).toFixed(1);
+      const mbTot = totalBytes > 0 ? (totalBytes / (1024 * 1024)).toFixed(1) : '';
+      const pctStr = totalBytes > 0 ? ` • ${Math.min(99, Math.round((receivedBytes / totalBytes) * 100))}%` : '';
+      const msg = mbTot
+        ? `กำลังดาวน์โหลดวิดีโอ (${mbRec} / ${mbTot} MB${pctStr})...`
+        : `กำลังดาวน์โหลดวิดีโอ (${mbRec} MB)...`;
+      req.onProgress(4, 93, msg, generatedImagePath || undefined);
+      if (!vidWin.isDestroyed()) {
+        void vidWin.webContents
+          .executeJavaScript(makeHudScript(`ขั้นตอน 4/4: ${msg}`, 'กำลังบันทึกเข้าคลังวิดีโออัตโนมัติ (ไม่ต้องกด Save As)', 'video'), true)
+          .catch(() => {});
+      }
+    };
+
     for (const u of candidateUrls) {
+      if (req.isCancelled()) throw new Error('ผู้ใช้ยกเลิกการสร้างวิดีโอ');
       if (/^https?:\/\//i.test(u)) {
         for (let dlTry = 0; dlTry < 2; dlTry++) {
-          const okNative = await downloadViaChromiumNative(store, vidWin, vidSess, u, outPath);
-          if (okNative && fs.existsSync(outPath) && fs.statSync(outPath).size >= 15_000) {
-            savedFinalPath = outPath;
+          if (req.isCancelled()) throw new Error('ผู้ใช้ยกเลิกการสร้างวิดีโอ');
+          const attemptDest = dlTry === 0 ? outPath : outPath.replace(/\.mp4$/i, `_r${dlTry}.mp4`);
+          const okNative = await downloadViaChromiumNative(store, vidWin, vidSess, u, attemptDest, {
+            isCancelled: req.isCancelled,
+            onProgress: reportDlProgress,
+          });
+          if (okNative && fs.existsSync(attemptDest) && fs.statSync(attemptDest).size >= 15_000) {
+            savedFinalPath = attemptDest;
             break;
           }
-          if (dlTry === 0) await sleep(1200);
+          if (dlTry === 0 && !req.isCancelled()) await sleep(1200);
         }
         if (savedFinalPath) break;
       }
+      if (req.isCancelled()) throw new Error('ผู้ใช้ยกเลิกการสร้างวิดีโอ');
       // Layer 2: Authenticated session fetch / blob reader fallback
       const dlVid = await downloadBrowserAsset(vidWin, vidSess, u);
       if (dlVid && dlVid.buf.byteLength >= 15_000) {
@@ -2563,22 +2677,27 @@ export async function runAiBrowserGeneration(
     }
 
     // Layer 3: Silent will-download via Meta.ai / Google Flow official Download or "..." More -> ดาวน์โหลด menu
-    if (!savedFinalPath) {
+    if (!savedFinalPath && !req.isCancelled()) {
       req.onProgress(4, 94, 'กำลังกดเมนูดาวน์โหลด (••• → ดาวน์โหลด) จากหน้าต่างเบราว์เซอร์...', generatedImagePath || undefined);
-      const okOfficial = await tryOfficialDownloadButton(store, vidWin, vidSess, outPath);
-      if (okOfficial && fs.existsSync(outPath) && fs.statSync(outPath).size >= 15_000) {
-        savedFinalPath = outPath;
+      const btnDest = outPath.replace(/\.mp4$/i, '_btn.mp4');
+      const okOfficial = await tryOfficialDownloadButton(store, vidWin, vidSess, btnDest, {
+        isCancelled: req.isCancelled,
+        onProgress: reportDlProgress,
+      });
+      if (okOfficial && fs.existsSync(btnDest) && fs.statSync(btnDest).size >= 15_000) {
+        savedFinalPath = btnDest;
       }
     }
 
     // Layer 4: Fallback — capture playing <video> stream + remux to H.264 MP4 via FFmpeg
-    if (!savedFinalPath) {
+    if (!savedFinalPath && !req.isCancelled()) {
       req.onProgress(4, 96, 'กำลังบันทึกสตรีมวิดีโอความละเอียดสูงลงคลัง (Stream Capture)...', generatedImagePath || undefined);
       const okStream = await capturePlayingVideoViaStream(store, vidWin, outPath);
       if (okStream) {
         savedFinalPath = fs.existsSync(outPath) ? outPath : outPath.replace(/\.mp4$/i, '.webm');
       }
     }
+    if (req.isCancelled()) throw new Error('ผู้ใช้ยกเลิกการสร้างวิดีโอ');
 
     // Detach scoped network listener cleanly
     try {
