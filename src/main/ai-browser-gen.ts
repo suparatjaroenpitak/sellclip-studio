@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -12,6 +13,7 @@ const execFileAsync = promisify(execFile);
 
 export interface BrowserGenRequest {
   jobId: string;
+  productId?: string | null;
   imageEngine: ImageGenerationEngine;
   videoEngine: 'meta_ai' | 'google_flow';
   imageAccountId: string | null;
@@ -1003,9 +1005,21 @@ async function ensureInsideActiveMetaChat(
   win: import('electron').BrowserWindow,
   beforeSnap: MetaSidebarSnapshot,
   promptHint: string,
+  stayIfInChat = false,
 ): Promise<boolean> {
   if (win.isDestroyed()) return false;
   try {
+    if (stayIfInChat) {
+      const curUrl = win.webContents.getURL() || '';
+      try {
+        const curPath = new URL(curUrl).pathname || '/';
+        if (curPath.startsWith('/prompt/') || curPath.startsWith('/c/')) {
+          return false;
+        }
+      } catch {
+        // continue
+      }
+    }
     const curUrl = win.webContents.getURL() || '';
     if (!/meta\.ai/i.test(curUrl)) return false;
 
@@ -1273,6 +1287,7 @@ async function ensureInsideActiveMetaChat(
 interface ActiveDownloadTarget {
   destPath: string;
   minBytes: number;
+  expectedUrl?: string;
   onStarted?: (item: Electron.DownloadItem) => void;
   onProgress?: (receivedBytes: number, totalBytes: number) => void;
   onDone: (ok: boolean, savedPath: string) => void;
@@ -1280,12 +1295,74 @@ interface ActiveDownloadTarget {
 
 const hookedSilentDownloadSessions = new WeakSet<import('electron').Session>();
 const activeDownloadTargets = new WeakMap<import('electron').Session, ActiveDownloadTarget>();
+const activeGenerationSessionCounts = new WeakMap<import('electron').Session, number>();
+const abandonedDownloadUrls = new Map<string, number>();
+
+function normalizeMediaUrlStem(raw: string): string {
+  try {
+    const u = new URL(raw);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return raw.split('?')[0] || raw;
+  }
+}
+
+function urlsMatchMedia(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return normalizeMediaUrlStem(a) === normalizeMediaUrlStem(b);
+}
+
+function hashFileSha256(filePath: string): string {
+  const buf = fs.readFileSync(filePath);
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function isDuplicateVideoOfAnotherProduct(
+  store: StudioStore,
+  candidateFilePath: string,
+  currentProductId: string | null | undefined,
+): string | null {
+  if (!currentProductId || !fs.existsSync(candidateFilePath)) return null;
+  let candSize = 0;
+  try {
+    candSize = fs.statSync(candidateFilePath).size;
+  } catch {
+    return null;
+  }
+  if (candSize < 15_000) return null;
+
+  const recentVideos = store.getState().videos.slice(0, 40);
+  const sameSizePeers = recentVideos.filter((v) => {
+    if (!v.productId || v.productId === currentProductId || !v.filePath) return false;
+    if (path.resolve(v.filePath) === path.resolve(candidateFilePath)) return false;
+    if (!fs.existsSync(v.filePath)) return false;
+    try {
+      return fs.statSync(v.filePath).size === candSize;
+    } catch {
+      return false;
+    }
+  });
+  if (sameSizePeers.length === 0) return null;
+
+  try {
+    const candHash = hashFileSha256(candidateFilePath);
+    for (const peer of sameSizePeers) {
+      if (hashFileSha256(peer.filePath) === candHash) {
+        return peer.title || peer.id;
+      }
+    }
+  } catch {
+    // ignore read errors
+  }
+  return null;
+}
 
 /**
  * Installs a PERMANENT silent `will-download` interceptor on an Electron AI Studio session
  * (`meta_ai` / `google_flow`) so Windows "Save As" dialogs NEVER pop up — whether triggered by
  * Automation (`downloadURL` / Download button), delayed duplicate clicks, or manual user clicks!
- * Unsolicited video downloads are automatically saved & imported straight into `คลังวิดีโอ`.
+ * Unsolicited video downloads (when no automated job is active) are automatically saved & imported straight into `คลังวิดีโอ`.
  */
 export function ensureSilentMediaDownloadInterceptor(
   store: StudioStore,
@@ -1298,14 +1375,36 @@ export function ensureSilentMediaDownloadInterceptor(
 
   sess.on('will-download', (_evt, item) => {
     const dlUrl = item.getURL() || '';
+    const urlChain = typeof item.getURLChain === 'function' ? item.getURLChain() : [dlUrl];
     const origName = item.getFilename() || '';
     const mime = (item.getMimeType() || '').toLowerCase();
 
     // Never interfere with Shopee/TikTok CSV catalog pulls handled by sessions.ts
     if (/\.csv(\?|$)/i.test(dlUrl) || /\.csv$/i.test(origName)) return;
 
+    // Prune expired abandoned download markers
+    const now = Date.now();
+    for (const [k, exp] of abandonedDownloadUrls.entries()) {
+      if (exp < now) abandonedDownloadUrls.delete(k);
+    }
+
     const active = activeDownloadTargets.get(sess);
     if (active) {
+      // If active target expects a specific URL, reject late/stray downloads from earlier abandoned attempts
+      // so an old download can NEVER steal destPath and corrupt the current product's video!
+      if (active.expectedUrl) {
+        const matchesExpected =
+          urlsMatchMedia(dlUrl, active.expectedUrl) ||
+          urlChain.some((u) => urlsMatchMedia(u, active.expectedUrl!));
+        if (!matchesExpected) {
+          try {
+            item.cancel();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+      }
       // Consume active target immediately so a duplicate/second download won't overwrite destPath
       activeDownloadTargets.delete(sess);
       item.setSavePath(active.destPath);
@@ -1326,6 +1425,22 @@ export function ensureSilentMediaDownloadInterceptor(
           fs.statSync(active.destPath).size >= active.minBytes;
         active.onDone(ok, active.destPath);
       });
+      return;
+    }
+
+    // Cancel late abandoned retries OR stray duplicate downloads arriving during an active automated generation job
+    // so they never pollute คลังวิดีโอ with orphan aigen_auto_*.mp4 files!
+    const stem = normalizeMediaUrlStem(dlUrl);
+    const isAbandoned =
+      abandonedDownloadUrls.has(stem) ||
+      urlChain.some((u) => abandonedDownloadUrls.has(normalizeMediaUrlStem(u)));
+    const genActiveOnSession = (activeGenerationSessionCounts.get(sess) || 0) > 0;
+    if (isAbandoned || genActiveOnSession) {
+      try {
+        item.cancel();
+      } catch {
+        // ignore
+      }
       return;
     }
 
@@ -1423,11 +1538,17 @@ async function downloadViaChromiumNative(
       if (stallTimer) clearTimeout(stallTimer);
       if (hardTimer) clearTimeout(hardTimer);
       if (cancelPoller) clearInterval(cancelPoller);
-      if (cancelItem && activeItem) {
-        try {
-          activeItem.cancel();
-        } catch {
-          // ignore
+      if (cancelItem) {
+        if (activeItem) {
+          try {
+            activeItem.cancel();
+          } catch {
+            // ignore
+          }
+        } else {
+          // Download timed out BEFORE will-download fired -> mark stem abandoned for 3 min
+          // so a late-arriving response is immediately cancelled instead of stealing a future download!
+          abandonedDownloadUrls.set(normalizeMediaUrlStem(url), Date.now() + 180_000);
         }
       }
       if (activeDownloadTargets.get(sess)?.destPath === destPath) {
@@ -1441,8 +1562,8 @@ async function downloadViaChromiumNative(
       stallTimer = setTimeout(() => finish(false, true), ms);
     };
 
-    // Initial 28s timeout for download to START; once bytes flow, reset a 55s inactivity watchdog (up to 4 min total for slow Thai fbcdn!)
-    armStallTimer(28_000);
+    // Initial 65s timeout for slow Thai fbcdn HTTP headers -> will-download; once bytes flow, reset 55s stall timer (up to 4m total!)
+    armStallTimer(65_000);
     hardTimer = setTimeout(() => finish(false, true), 240_000);
     cancelPoller = setInterval(() => {
       if (opts?.isCancelled?.() || win.isDestroyed()) {
@@ -1450,9 +1571,12 @@ async function downloadViaChromiumNative(
       }
     }, 1000);
 
+    // Clear any prior abandoned mark for this exact URL before starting fresh
+    abandonedDownloadUrls.delete(normalizeMediaUrlStem(url));
     activeDownloadTargets.set(sess, {
       destPath,
       minBytes: 2000,
+      expectedUrl: url,
       onStarted: (item) => {
         activeItem = item;
         armStallTimer(55_000);
@@ -1721,7 +1845,11 @@ async function tryOfficialDownloadButton(
         }
         const vidRect = (await win.webContents.executeJavaScript(
           `(() => {
-            const vids = Array.from(document.querySelectorAll('video'));
+            const vids = Array.from(document.querySelectorAll('video')).filter((v) => {
+              if (v.closest?.('#sellclip-ai-hud, nav, aside, [role="navigation"]')) return false;
+              const r = v.getBoundingClientRect();
+              return r.left >= 220 && r.width >= 140 && r.height >= 140;
+            });
             const v = vids[vids.length - 1];
             if (!v) return null;
             v.scrollIntoView({ block: 'center' });
@@ -1801,7 +1929,11 @@ async function capturePlayingVideoViaStream(
   try {
     const rec = (await win.webContents.executeJavaScript(
       `(async () => {
-        const vids = Array.from(document.querySelectorAll('video')).filter((v) => v.videoWidth > 0 || v.readyState >= 1);
+        const vids = Array.from(document.querySelectorAll('video')).filter((v) => {
+          if (v.closest?.('#sellclip-ai-hud, nav, aside, [role="navigation"]')) return false;
+          const r = v.getBoundingClientRect();
+          return r.left >= 220 && r.width >= 140 && r.height >= 140 && (v.videoWidth > 0 || v.readyState >= 1);
+        });
         const v = vids[vids.length - 1];
         if (!v) return null;
         const durSec = Number.isFinite(v.duration) && v.duration > 0.5 && v.duration <= 25 ? v.duration : 6;
@@ -1908,6 +2040,7 @@ export async function runAiBrowserGeneration(
   let generatedImagePath: string | null = null;
   let activeWebRequestSession: import('electron').Session | null = null;
   let generationSucceeded = false;
+  const trackedSessions = new Set<import('electron').Session>();
   const winState: { win: import('electron').BrowserWindow | null; partition: string } = {
     win: null,
     partition: '',
@@ -2014,6 +2147,10 @@ export async function runAiBrowserGeneration(
     winState.win = win;
     winState.partition = partition;
     const sess = electron.session.fromPartition(partition);
+    if (!trackedSessions.has(sess)) {
+      trackedSessions.add(sess);
+      activeGenerationSessionCounts.set(sess, (activeGenerationSessionCounts.get(sess) || 0) + 1);
+    }
     ensureSilentMediaDownloadInterceptor(store, sess, provider, acctId);
     await loadUrlWithRetry(win, targetUrl, hostRe);
     safeFocusWindow(win);
@@ -2048,6 +2185,14 @@ export async function runAiBrowserGeneration(
       const presenterFile = await ensureLocalImageFile(store, sess, req.presenterImageRef, 'ref_pres');
       const productFile = await ensureLocalImageFile(store, sess, req.productImageRef, 'ref_prod');
       const refFiles = [presenterFile, productFile].filter((x): x is string => Boolean(x));
+      const refFileHashes = new Set<string>();
+      for (const rf of refFiles) {
+        try {
+          refFileHashes.add(hashFileSha256(rf));
+        } catch {
+          // ignore
+        }
+      }
 
       const baseline = await snapshotMediaUrls(win);
       req.onProgress(2, 34, `กำลังแนบรูปอ้างอิง (${refFiles.length} รูป) และส่ง Prompt สร้างภาพ...`);
@@ -2057,7 +2202,7 @@ export async function runAiBrowserGeneration(
       }
       // Snapshot attached thumbnail images too so we only pick Meta's newly GENERATED output image!
       const afterAttach = await snapshotMediaUrls(win);
-      const ignoredImgs = Array.from(new Set([...baseline.imgs, ...afterAttach.imgs]));
+      const ignoredImgSet = new Set<string>([...baseline.imgs, ...afterAttach.imgs]);
 
       const ratioLabel =
         req.aspectRatio === '9:16'
@@ -2069,6 +2214,7 @@ export async function runAiBrowserGeneration(
       const fullImgPrompt = cleanImgPrompt.startsWith('สร้างภาพ')
         ? cleanImgPrompt
         : `สร้างภาพ (${ratioLabel}): ${cleanImgPrompt}`;
+      const imgPromptMarker = fullImgPrompt.slice(0, 26);
 
       const beforeImgSidebar: MetaSidebarSnapshot =
         req.imageEngine === 'meta_ai'
@@ -2081,6 +2227,37 @@ export async function runAiBrowserGeneration(
         await dismissMetaPopups(win);
         await ensureInsideActiveMetaChat(win, beforeImgSidebar, fullImgPrompt);
       }
+
+      // Immediately snapshot uploaded user-attachment <img> URLs rendered inside our sent prompt bubble
+      // (Meta.ai re-hosts attached files to scontent.xx.fbcdn.net with naturalWidth=1024 — NEVER mistake them for AI output!)
+      const earlyUserUploads = (await win.webContents
+        .executeJavaScript(
+          `((marker) => {
+            const urls = [];
+            for (const img of Array.from(document.querySelectorAll('img'))) {
+              const src = img.currentSrc || img.src || '';
+              if (!src) continue;
+              const r = img.getBoundingClientRect();
+              if (r.width === 0 || r.height === 0) continue;
+              const isSmallOrRight = r.width < 220 || r.height < 220 || r.left > window.innerWidth * 0.50;
+              let inUserBubble = false;
+              let cur = img.parentElement;
+              for (let d = 0; d < 6 && cur; d++) {
+                const ar = cur.getBoundingClientRect();
+                if (ar.height < 520 && (cur.innerText || '').includes(marker)) {
+                  inUserBubble = true;
+                  break;
+                }
+                cur = cur.parentElement;
+              }
+              if (isSmallOrRight || inUserBubble) urls.push(src);
+            }
+            return urls;
+          })(${JSON.stringify(imgPromptMarker)})`,
+          true,
+        )
+        .catch(() => [])) as string[];
+      for (const u of earlyUserUploads) ignoredImgSet.add(u);
 
       req.onProgress(2, 42, `กำลังรอ ${req.imageEngine === 'meta_ai' ? 'Meta.ai' : 'Google Flow'} สร้างภาพ...`);
       manualAction = null;
@@ -2118,22 +2295,44 @@ export async function runAiBrowserGeneration(
           )
           .catch(() => {});
 
+        const ignoredImgs = Array.from(ignoredImgSet);
         const candidate = (await win.webContents
           .executeJavaScript(
-            `((baseSet) => {
+            `((baseSet, marker, isMeta, minElapsedOk) => {
+              if (!minElapsedOk) return '';
+              const path = location.pathname || '/';
+              if (isMeta && path === '/') {
+                const bodyTxt = document.body?.innerText || '';
+                if (/ฉันช่วยอะไรคุณได้บ้าง|Ask Meta AI anything/i.test(bodyTxt)) return '';
+              }
               const base = new Set(baseSet);
               const imgs = Array.from(document.querySelectorAll('img')).filter((img) => {
+                if (img.closest?.('#sellclip-ai-hud, nav, aside, [role="navigation"]')) return false;
                 const src = img.currentSrc || img.src || '';
                 if (!src || base.has(src)) return false;
                 if (src.startsWith('data:image/svg')) return false;
-                const w = Math.max(img.naturalWidth || 0, img.clientWidth || 0);
-                const h = Math.max(img.naturalHeight || 0, img.clientHeight || 0);
-                return img.complete && w >= 360 && h >= 360;
+                const r = img.getBoundingClientRect();
+                // Must be visibly rendered LARGE inside the main chat column (never tiny user-upload attachment or sidebar thumb!)
+                if (r.left < 240 || r.width < 220 || r.height < 220) return false;
+                // Exclude right-aligned square user attachment bubbles
+                if (r.left > window.innerWidth * 0.52 && r.width <= 320 && Math.abs(r.width - r.height) < 35) return false;
+                // Exclude any image sitting inside the user's own prompt bubble container
+                let cur = img.parentElement;
+                for (let d = 0; d < 6 && cur; d++) {
+                  const ar = cur.getBoundingClientRect();
+                  if (ar.height < 520 && ar.left > window.innerWidth * 0.38 && (cur.innerText || '').includes(marker)) {
+                    return false;
+                  }
+                  cur = cur.parentElement;
+                }
+                const nw = img.naturalWidth || 0;
+                const nh = img.naturalHeight || 0;
+                return img.complete && Math.max(nw, r.width) >= 360 && Math.max(nh, r.height) >= 360;
               });
               if (imgs.length === 0) return '';
               const last = imgs[imgs.length - 1];
               return last.currentSrc || last.src || '';
-            })(${JSON.stringify(ignoredImgs)})`,
+            })(${JSON.stringify(ignoredImgs)}, ${JSON.stringify(imgPromptMarker)}, ${JSON.stringify(req.imageEngine === 'meta_ai')}, ${JSON.stringify(elapsedSec >= 7 || manualAction === 'USE_LATEST_IMAGE')})`,
             true,
           )
           .catch(() => '')) as string;
@@ -2190,11 +2389,29 @@ export async function runAiBrowserGeneration(
         const dl = await downloadBrowserAsset(win, sess, foundImgUrl);
         if (dl) {
           const ext = dl.contentType.includes('png') ? 'png' : dl.contentType.includes('webp') ? 'webp' : 'jpg';
-          generatedImagePath = store.saveBufferToMedia(dl.buf, 'images', ext, 'aigen');
+          const candidateImgPath = store.saveBufferToMedia(dl.buf, 'images', ext, 'aigen');
+          // Reject if byte-identical to our own uploaded product/presenter reference photo
+          if (refFileHashes.has(hashFileSha256(candidateImgPath))) {
+            try {
+              fs.unlinkSync(candidateImgPath);
+            } catch {
+              // ignore
+            }
+          } else {
+            generatedImagePath = candidateImgPath;
+          }
         } else if (/^https?:\/\//i.test(foundImgUrl)) {
           const nativeImgDest = path.join(store.getMediaDir('images'), `aigen_${Date.now()}.jpg`);
           if (await downloadViaChromiumNative(store, win, sess, foundImgUrl, nativeImgDest)) {
-            generatedImagePath = nativeImgDest;
+            if (refFileHashes.has(hashFileSha256(nativeImgDest))) {
+              try {
+                fs.unlinkSync(nativeImgDest);
+              } catch {
+                // ignore
+              }
+            } else {
+              generatedImagePath = nativeImgDest;
+            }
           }
         }
         if (generatedImagePath) {
@@ -2431,11 +2648,14 @@ export async function runAiBrowserGeneration(
       await fillPromptAndSubmit(vidWin, fullVideoPrompt);
     }
 
+    const stayLockedInStage2Chat =
+      sameAccountAndProvider && req.videoEngine === 'meta_ai' && req.imageEngine !== 'none';
+
     if (req.videoEngine === 'meta_ai') {
       await sleep(2800);
       await dismissMetaPopups(vidWin);
       await ensurePromptSubmitted(vidWin);
-      await ensureInsideActiveMetaChat(vidWin, beforeVidSidebar, fullVideoPrompt);
+      await ensureInsideActiveMetaChat(vidWin, beforeVidSidebar, fullVideoPrompt, stayLockedInStage2Chat);
     }
 
     // Poll up to timeoutMinutes for the generated <video> element
@@ -2460,7 +2680,7 @@ export async function runAiBrowserGeneration(
           await ensurePromptSubmitted(vidWin);
         }
         if (vidPollTick === 1 || vidPollTick === 3 || vidPollTick % 5 === 0) {
-          await ensureInsideActiveMetaChat(vidWin, beforeVidSidebar, fullVideoPrompt);
+          await ensureInsideActiveMetaChat(vidWin, beforeVidSidebar, fullVideoPrompt, stayLockedInStage2Chat);
         }
         // Keep main chat container scrolled to the bottom every tick so lazy <video> mounts & plays
         await vidWin.webContents
@@ -2498,11 +2718,21 @@ export async function runAiBrowserGeneration(
 
       const candidateVideo = (await vidWin.webContents
         .executeJavaScript(
-          `((baseSet) => {
+          `((baseSet, isMeta) => {
+            const path = location.pathname || '/';
+            // Never harvest Vibes / Discover preview videos while sitting on Meta.ai Home '/'
+            if (isMeta && path === '/') {
+              const bodyTxt = document.body?.innerText || '';
+              if (/ฉันช่วยอะไรคุณได้บ้าง|Ask Meta AI anything/i.test(bodyTxt)) return '';
+            }
             const base = new Set(baseSet);
             const videos = Array.from(document.querySelectorAll('video'));
             const fresh = [];
             for (const v of videos) {
+              if (v.closest?.('#sellclip-ai-hud, nav, aside, [role="navigation"]')) continue;
+              const r = v.getBoundingClientRect();
+              // Must be visibly rendered INSIDE the active main chat column (never sidebar or hidden 0px preload!)
+              if (r.left < 220 || r.width < 140 || r.height < 140) continue;
               const src =
                 v.currentSrc ||
                 v.src ||
@@ -2510,23 +2740,25 @@ export async function runAiBrowserGeneration(
                 v.getAttribute('src') ||
                 '';
               if (!src || base.has(src)) continue;
-              // Must be a real rendered video (skip tiny spinner/loading animations < 150px!)
-              const vw = Math.max(v.videoWidth || 0, v.clientWidth || 0);
-              const vh = Math.max(v.videoHeight || 0, v.clientHeight || 0);
+              const vw = Math.max(v.videoWidth || 0, r.width || 0);
+              const vh = Math.max(v.videoHeight || 0, r.height || 0);
               if (vw < 150 || vh < 150) continue;
               if (v.readyState >= 1 || /\\.mp4|fbcdn|googleusercontent|blob:/i.test(src)) {
                 fresh.push(src);
               }
             }
             if (fresh.length > 0) return fresh[fresh.length - 1];
-            // Only accept explicit .mp4 links (never generic a[download] which can match still images!)
+            // Only accept explicit .mp4 links rendered inside the active main chat column
             const links = Array.from(document.querySelectorAll('a[href*=".mp4"]'));
             for (let i = links.length - 1; i >= 0; i--) {
+              if (links[i].closest?.('#sellclip-ai-hud, nav, aside, [role="navigation"]')) continue;
+              const r = links[i].getBoundingClientRect();
+              if (r.left < 220 || r.width < 30 || r.height < 20) continue;
               const href = links[i].href || '';
               if (href && !base.has(href)) return href;
             }
             return '';
-          })(${JSON.stringify(vidBaseline.videos)})`,
+          })(${JSON.stringify(vidBaseline.videos)}, ${JSON.stringify(req.videoEngine === 'meta_ai')})`,
           true,
         )
         .catch(() => '')) as string;
@@ -2540,16 +2772,6 @@ export async function runAiBrowserGeneration(
         await sleep(2500);
         foundVideoUrl = candidateVideo;
         break;
-      }
-
-      // Backup detection: if passive network sniffer captured a fresh full MP4 after 18s while <video> was lazy
-      if (!candidateVideo && elapsedSec >= 18) {
-        const freshCaptured = capturedMp4Urls.find((u) => !vidBaseline.videos.includes(u) && /\.mp4/i.test(u));
-        if (freshCaptured) {
-          await sleep(3500);
-          foundVideoUrl = freshCaptured;
-          break;
-        }
       }
 
       // Stage 3 self-healing on Meta.ai: detect "คำขอถูกหยุด" / failure OR 50s idle stall (no spinner, no video)!
@@ -2589,7 +2811,7 @@ export async function runAiBrowserGeneration(
           const retryPrompt = `สร้างวิดีโอสั้นแนวตั้ง ${req.aspectRatio} ความยาว ${req.durationSec} วินาที จากภาพที่สร้างด้านบน ให้ภาพเคลื่อนไหวอย่างเป็นธรรมชาติและสมจริง${noLaughClause}`;
           await fillPromptAndSubmit(vidWin, retryPrompt);
           await sleep(3000);
-          await ensureInsideActiveMetaChat(vidWin, beforeVidSidebar, retryPrompt);
+          await ensureInsideActiveMetaChat(vidWin, beforeVidSidebar, retryPrompt, stayLockedInStage2Chat);
           continue;
         }
 
@@ -2611,22 +2833,40 @@ export async function runAiBrowserGeneration(
     req.onProgress(4, 92, 'กำลังดาวน์โหลดวิดีโอและบันทึกลงคลังวิดีโอ...', generatedImagePath || undefined);
     const outPath = path.join(store.getMediaDir('videos'), `${req.jobId}_${Date.now()}.mp4`);
     let savedFinalPath = '';
+    let duplicateBlockedTitle: string | null = null;
 
-    // Collect all candidate direct HTTPS video URLs (from JSON sniffer + webRequest + <video src>)
-    const pageCapturedUrls = (await vidWin.webContents
-      .executeJavaScript(`window.__sellclipCapturedVideoUrls || []`, true)
-      .catch(() => [])) as string[];
+    const acceptIfUniqueProductVideo = (candidatePath: string): boolean => {
+      if (!fs.existsSync(candidatePath) || fs.statSync(candidatePath).size < 15_000) return false;
+      const dupTitle = isDuplicateVideoOfAnotherProduct(store, candidatePath, req.productId);
+      if (dupTitle) {
+        duplicateBlockedTitle = dupTitle;
+        try {
+          fs.unlinkSync(candidatePath);
+        } catch {
+          // ignore
+        }
+        return false;
+      }
+      return true;
+    };
 
-    const candidateUrls = Array.from(
-      new Set([
-        ...pageCapturedUrls.slice().reverse(),
-        ...capturedMp4Urls.slice().reverse(),
-        foundVideoUrl,
-      ]),
-    ).filter(Boolean);
+    // STRICTLY bind download URLs to THIS exact <video> element (foundVideoUrl)!
+    // NEVER prioritize unrelated GraphQL/fetch/webRequest URLs from other Meta.ai chats or Vibes!
+    const foundStem = normalizeMediaUrlStem(foundVideoUrl);
+    const isDirectHttpsVideo = /^https?:\/\//i.test(foundVideoUrl);
+    const matchingNetworkVariants = isDirectHttpsVideo
+      ? capturedMp4Urls
+          .slice()
+          .reverse()
+          .filter((u) => /^https?:\/\//i.test(u) && normalizeMediaUrlStem(u) === foundStem)
+      : [];
+
+    const candidateUrls = isDirectHttpsVideo
+      ? Array.from(new Set([foundVideoUrl, ...matchingNetworkVariants])).filter(Boolean)
+      : [];
 
     // Layer 1 (Fastest & 100% Proven on fbcdn.net): Chromium native downloadURL -> permanent silent will-download interceptor
-    // with progress-aware stall watchdog (never times out mid-download on throttled Thai fbcdn!)
+    // with progress-aware stall watchdog + strict expectedUrl verification!
     let lastDlUiTick = 0;
     const reportDlProgress = (receivedBytes: number, totalBytes: number) => {
       const now = Date.now();
@@ -2656,27 +2896,31 @@ export async function runAiBrowserGeneration(
             isCancelled: req.isCancelled,
             onProgress: reportDlProgress,
           });
-          if (okNative && fs.existsSync(attemptDest) && fs.statSync(attemptDest).size >= 15_000) {
+          if (okNative && acceptIfUniqueProductVideo(attemptDest)) {
             savedFinalPath = attemptDest;
             break;
           }
+          if (duplicateBlockedTitle) break;
           if (dlTry === 0 && !req.isCancelled()) await sleep(1200);
         }
-        if (savedFinalPath) break;
+        if (savedFinalPath || duplicateBlockedTitle) break;
       }
       if (req.isCancelled()) throw new Error('ผู้ใช้ยกเลิกการสร้างวิดีโอ');
-      // Layer 2: Authenticated session fetch / blob reader fallback
+      // Layer 2: Authenticated session fetch fallback for the EXACT same foundVideoUrl
       const dlVid = await downloadBrowserAsset(vidWin, vidSess, u);
       if (dlVid && dlVid.buf.byteLength >= 15_000) {
         const ext = dlVid.contentType.includes('webm') ? 'webm' : 'mp4';
         const dest = ext === 'mp4' ? outPath : outPath.replace(/\.mp4$/i, '.webm');
         fs.writeFileSync(dest, dlVid.buf);
-        savedFinalPath = dest;
-        break;
+        if (acceptIfUniqueProductVideo(dest)) {
+          savedFinalPath = dest;
+          break;
+        }
+        if (duplicateBlockedTitle) break;
       }
     }
 
-    // Layer 3: Silent will-download via Meta.ai / Google Flow official Download or "..." More -> ดาวน์โหลด menu
+    // Layer 3: Silent will-download via Meta.ai / Google Flow official Download or "..." More -> ดาวน์โหลด menu on THIS exact <video> card
     if (!savedFinalPath && !req.isCancelled()) {
       req.onProgress(4, 94, 'กำลังกดเมนูดาวน์โหลด (••• → ดาวน์โหลด) จากหน้าต่างเบราว์เซอร์...', generatedImagePath || undefined);
       const btnDest = outPath.replace(/\.mp4$/i, '_btn.mp4');
@@ -2684,17 +2928,34 @@ export async function runAiBrowserGeneration(
         isCancelled: req.isCancelled,
         onProgress: reportDlProgress,
       });
-      if (okOfficial && fs.existsSync(btnDest) && fs.statSync(btnDest).size >= 15_000) {
+      if (okOfficial && acceptIfUniqueProductVideo(btnDest)) {
         savedFinalPath = btnDest;
       }
     }
 
-    // Layer 4: Fallback — capture playing <video> stream + remux to H.264 MP4 via FFmpeg
+    // Layer 4: Fallback — capture playing <video> stream directly from THIS exact <video> element + remux to H.264 MP4 via FFmpeg
     if (!savedFinalPath && !req.isCancelled()) {
       req.onProgress(4, 96, 'กำลังบันทึกสตรีมวิดีโอความละเอียดสูงลงคลัง (Stream Capture)...', generatedImagePath || undefined);
-      const okStream = await capturePlayingVideoViaStream(store, vidWin, outPath);
+      const streamDest = outPath.replace(/\.mp4$/i, '_stream.mp4');
+      const okStream = await capturePlayingVideoViaStream(store, vidWin, streamDest);
       if (okStream) {
-        savedFinalPath = fs.existsSync(outPath) ? outPath : outPath.replace(/\.mp4$/i, '.webm');
+        const actualStreamPath = fs.existsSync(streamDest) ? streamDest : streamDest.replace(/\.mp4$/i, '.webm');
+        if (acceptIfUniqueProductVideo(actualStreamPath)) {
+          savedFinalPath = actualStreamPath;
+        }
+      }
+    }
+
+    // Final blob fallback if foundVideoUrl is a blob: URL and Layer 3 & 4 didn't succeed
+    if (!savedFinalPath && !req.isCancelled() && foundVideoUrl.startsWith('blob:')) {
+      const dlBlob = await downloadBrowserAsset(vidWin, vidSess, foundVideoUrl);
+      if (dlBlob && dlBlob.buf.byteLength >= 15_000) {
+        const ext = dlBlob.contentType.includes('webm') ? 'webm' : 'mp4';
+        const dest = ext === 'mp4' ? outPath : outPath.replace(/\.mp4$/i, '.webm');
+        fs.writeFileSync(dest, dlBlob.buf);
+        if (acceptIfUniqueProductVideo(dest)) {
+          savedFinalPath = dest;
+        }
       }
     }
     if (req.isCancelled()) throw new Error('ผู้ใช้ยกเลิกการสร้างวิดีโอ');
@@ -2707,6 +2968,11 @@ export async function runAiBrowserGeneration(
     }
 
     if (!savedFinalPath || !fs.existsSync(savedFinalPath)) {
+      if (duplicateBlockedTitle) {
+        throw new Error(
+          `ตรวจพบวิดีโอซ้ำกับสินค้าอื่น ("${String(duplicateBlockedTitle).slice(0, 42)}") — ระบบปฏิเสธเพื่อป้องกันการโพสต์คลิปผิดสินค้าและจะสร้างใหม่ให้อัตโนมัติ`,
+        );
+      }
       throw new Error(
         `ไม่สามารถดาวน์โหลดไฟล์วิดีโออัตโนมัติได้ (พบลิงก์ ${candidateUrls.length} รายการ: ${foundVideoUrl.slice(0, 48)}) — กรุณากดดาวน์โหลดในหน้าต่าง Meta.ai แล้วนำเข้าที่หน้า คลังวิดีโอ`,
       );
@@ -2726,6 +2992,12 @@ export async function runAiBrowserGeneration(
     };
   } finally {
     activeBrowserJobClosers.delete(req.jobId);
+    for (const s of trackedSessions) {
+      const nextCnt = Math.max(0, (activeGenerationSessionCounts.get(s) || 1) - 1);
+      if (nextCnt === 0) activeGenerationSessionCounts.delete(s);
+      else activeGenerationSessionCounts.set(s, nextCnt);
+    }
+    trackedSessions.clear();
     // Always detach scoped network listener (even on error/cancel) so consecutive Automation clips never leak hooks!
     if (activeWebRequestSession) {
       try {

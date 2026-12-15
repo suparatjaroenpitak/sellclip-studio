@@ -1525,6 +1525,7 @@ export class StudioRpcRouter {
 
                 runAiBrowserGeneration(this.store, {
                   jobId: job.id,
+                  productId: job.productId,
                   imageEngine,
                   videoEngine: browserEngine,
                   imageAccountId,

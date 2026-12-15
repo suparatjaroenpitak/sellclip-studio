@@ -355,7 +355,12 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
 
     if ((idVal || nameVal) && imgVal) {
       let priceVal = node.price ?? node.priceMin ?? node.price_min ?? node.minPrice ?? 0;
-      if (typeof priceVal === 'string') priceVal = Number(priceVal.replace(/[^\\d.]/g, '')) || 0;
+      if (typeof priceVal === 'string') {
+        const pm = priceVal.match(/([\\d,]+(?:\\.\\d+)?)\\s*(k|พัน|หมื่น)?/i);
+        const n = pm ? Number(pm[1].replace(/,/g, '')) : Number(priceVal.replace(/[^\\d.]/g, '')) || 0;
+        const unit = pm && pm[2] ? pm[2].toLowerCase() : '';
+        priceVal = unit === 'หมื่น' ? Math.round(n * 10000) : (unit === 'k' || unit === 'พัน') ? Math.round(n * 1000) : n;
+      }
       // Shopee raw API prices sometimes arrive scaled by 100000
       if (priceVal > 5000000) priceVal = Math.round(priceVal / 100000);
       let commVal = node.commissionRate ?? node.commission_rate ?? node.sellerCommissionRate ?? 0;
@@ -467,7 +472,10 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
       );
       if (!titleLine) continue;
 
-      const priceMatch = text.match(/(?:฿|THB)\\s*([\\d,]+(?:\\.\\d+)?)/i);
+      const priceMatch = text.match(/(?:฿|THB)\\s*([\\d,]+(?:\\.\\d+)?)\\s*(k|พัน|หมื่น)?/i);
+      const rawPriceNum = priceMatch ? Number(priceMatch[1].replace(/,/g, '')) : 0;
+      const priceUnit = priceMatch && priceMatch[2] ? priceMatch[2].toLowerCase() : '';
+      const parsedPrice = priceUnit === 'หมื่น' ? Math.round(rawPriceNum * 10000) : (priceUnit === 'k' || priceUnit === 'พัน') ? Math.round(rawPriceNum * 1000) : rawPriceNum;
       const comMatch = text.match(/(?:Comm\\s*Rate|ค่าคอม|คอม)\\s*[:\\s]*([\\d.]+)\\s*%/i) || text.match(/([\\d.]+)\\s*%/);
       const soldMatch = text.match(/([\\d.,]+\\s*(?:พัน|หมื่น|k)?\\+?\\s*sold|ขายแล้ว\\s*[\\d.,]+\\s*(?:พัน|หมื่น|k)?\\+?)/i);
       const href = el.querySelector('a[href]')?.href || '';
@@ -491,7 +499,7 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
         itemId: idMatch,
         name: titleLine.slice(0, 140),
         imageUrl: img,
-        price: priceMatch ? Number(priceMatch[1].replace(/,/g, '')) : 0,
+        price: parsedPrice,
         commissionRate: comMatch ? Number(comMatch[1]) : 8,
         soldLabel: soldMatch ? soldMatch[1] : '',
         affiliateUrl: cleanHref,
