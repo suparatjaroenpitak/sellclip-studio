@@ -1849,7 +1849,7 @@ async function tryOfficialDownloadButton(
             const vids = Array.from(document.querySelectorAll('video')).filter((v) => {
               if (v.closest?.('#sellclip-ai-hud, nav, aside, [role="navigation"]')) return false;
               const r = v.getBoundingClientRect();
-              return r.left >= 220 && r.width >= 140 && r.height >= 140;
+              return r.left >= 220 && Math.min(r.width, r.height) >= 120 && Math.max(r.width, r.height) >= 180;
             });
             const v = vids[vids.length - 1];
             if (!v) return null;
@@ -1933,7 +1933,7 @@ async function capturePlayingVideoViaStream(
         const vids = Array.from(document.querySelectorAll('video')).filter((v) => {
           if (v.closest?.('#sellclip-ai-hud, nav, aside, [role="navigation"]')) return false;
           const r = v.getBoundingClientRect();
-          return r.left >= 220 && r.width >= 140 && r.height >= 140 && (v.videoWidth > 0 || v.readyState >= 1);
+          return r.left >= 220 && Math.min(r.width, r.height) >= 120 && Math.max(r.width, r.height) >= 180 && (v.videoWidth > 0 || v.readyState >= 1);
         });
         const v = vids[vids.length - 1];
         if (!v) return null;
@@ -2231,7 +2231,7 @@ export async function runAiBrowserGeneration(
       }
 
       // Immediately snapshot uploaded user-attachment <img> URLs rendered inside our sent prompt bubble
-      // (Meta.ai re-hosts attached files to scontent.xx.fbcdn.net with naturalWidth=1024 — NEVER mistake them for AI output!)
+      // (Meta.ai renders user uploads as 40x40..120x120 chips with alt="ref_..." / "ไฟล์แนบ" on cdn.fbsbx.com — NEVER ignore 170x301 AI outputs!)
       const earlyUserUploads = (await win.webContents
         .executeJavaScript(
           `((marker) => {
@@ -2239,20 +2239,23 @@ export async function runAiBrowserGeneration(
             for (const img of Array.from(document.querySelectorAll('img'))) {
               const src = img.currentSrc || img.src || '';
               if (!src) continue;
+              const alt = img.alt || '';
+              if (/^gallery\\//i.test(alt)) continue;
               const r = img.getBoundingClientRect();
               if (r.width === 0 || r.height === 0) continue;
-              const isSmallOrRight = r.width < 220 || r.height < 220 || r.left > window.innerWidth * 0.50;
+              const isUserUploadAttr = /cdn\\.fbsbx\\.com/i.test(src) || /^(ref_|aigen_|ไฟล์แนบ|วิดีโอแนบ|attachment)/i.test(alt);
+              const isSmallChip = Math.max(r.width, r.height) <= 145;
               let inUserBubble = false;
               let cur = img.parentElement;
               for (let d = 0; d < 6 && cur; d++) {
                 const ar = cur.getBoundingClientRect();
-                if (ar.height < 520 && (cur.innerText || '').includes(marker)) {
+                if (ar.height < 420 && ar.left > window.innerWidth * 0.42 && (cur.innerText || '').includes(marker)) {
                   inUserBubble = true;
                   break;
                 }
                 cur = cur.parentElement;
               }
-              if (isSmallOrRight || inUserBubble) urls.push(src);
+              if (isUserUploadAttr || isSmallChip || inUserBubble) urls.push(src);
             }
             return urls;
           })(${JSON.stringify(imgPromptMarker)})`,
@@ -2313,16 +2316,19 @@ export async function runAiBrowserGeneration(
                 const src = img.currentSrc || img.src || '';
                 if (!src || base.has(src)) return false;
                 if (src.startsWith('data:image/svg')) return false;
+                const alt = img.alt || '';
+                // Explicitly exclude user-uploaded attachment chips (40x40..120x120, cdn.fbsbx.com, alt="ref_..." / "ไฟล์แนบ")
+                if (/cdn\\.fbsbx\\.com/i.test(src) || /^(ref_|aigen_|ไฟล์แนบ|วิดีโอแนบ|attachment)/i.test(alt)) return false;
                 const r = img.getBoundingClientRect();
-                // Must be visibly rendered LARGE inside the main chat column (never tiny user-upload attachment or sidebar thumb!)
-                if (r.left < 240 || r.width < 220 || r.height < 220) return false;
+                // Meta.ai 9:16 portrait outputs render around 170x301px inside the chat column — allow min>=130 & max>=200!
+                if (r.left < 240 || Math.min(r.width, r.height) < 130 || Math.max(r.width, r.height) < 200) return false;
                 // Exclude right-aligned square user attachment bubbles
-                if (r.left > window.innerWidth * 0.52 && r.width <= 320 && Math.abs(r.width - r.height) < 35) return false;
+                if (r.left > window.innerWidth * 0.52 && r.width <= 160 && Math.abs(r.width - r.height) < 25) return false;
                 // Exclude any image sitting inside the user's own prompt bubble container
                 let cur = img.parentElement;
                 for (let d = 0; d < 6 && cur; d++) {
                   const ar = cur.getBoundingClientRect();
-                  if (ar.height < 520 && ar.left > window.innerWidth * 0.38 && (cur.innerText || '').includes(marker)) {
+                  if (ar.height < 420 && ar.left > window.innerWidth * 0.42 && (cur.innerText || '').includes(marker)) {
                     return false;
                   }
                   cur = cur.parentElement;
@@ -2565,90 +2571,28 @@ export async function runAiBrowserGeneration(
       await dismissMetaPopups(vidWin);
     }
 
-    let triggeredInPlaceAnimate = false;
-    if (sameAccountAndProvider && req.videoEngine === 'meta_ai') {
-      // First try clicking Meta.ai's short "Animate" / "สร้างวิดีโอ" button right on the newly generated image
-      // (strictly skip long suggestion chips or anything inside a "ต้องการคำแนะนำไหม" card!)
-      const animCoords = (await vidWin.webContents
-        .executeJavaScript(
-          `(() => {
-            const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter((b) => {
-              if (b.id === 'sellclip-hud-action' || b.closest?.('#sellclip-ai-hud')) return false;
-              const r = b.getBoundingClientRect();
-              if (r.left < 240 || r.width < 16 || r.height < 16 || r.top < 0 || r.bottom > window.innerHeight) return false;
-              const parentTxt = (b.parentElement?.innerText || '').slice(0, 260);
-              if (/ต้องการคำแนะนำ|คำแนะนำเพิ่มเติม|need suggestions/i.test(parentTxt)) return false;
-              const rawTxt = (b.innerText || '').trim();
-              if (rawTxt.length > 26) return false;
-              const txt = (rawTxt + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase();
-              return /^animate$|animate image|สร้างวิดีโอ|ทำเป็นวิดีโอ|เคลื่อนไหว/i.test(txt);
-            });
-            if (btns.length > 0) {
-              const r = btns[btns.length - 1].getBoundingClientRect();
-              return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-            }
-            return null;
-          })()`,
-          true,
-        )
-        .catch(() => null)) as { x: number; y: number } | null;
-
-      if (animCoords) {
-        await trustedClickAt(vidWin, animCoords.x, animCoords.y);
-        await sleep(3600);
-        // Verify that clicking Animate ACTUALLY started video generation (Stop/Generating/Video appeared)!
-        // If not (e.g. button only opened a sub-panel or was ignored), fall back to submitting fullVideoPrompt!
-        const animateActuallyStarted = Boolean(
-          await vidWin.webContents
-            .executeJavaScript(
-              `((baseVids) => {
-                const base = new Set(baseVids);
-                const hasNewVid = Array.from(document.querySelectorAll('video')).some((v) => {
-                  const s = v.currentSrc || v.src || v.querySelector('source')?.src || '';
-                  return s && !base.has(s);
-                });
-                if (hasNewVid) return true;
-                const stopBtn = Array.from(document.querySelectorAll('button, [role="button"]')).some((b) => {
-                  if (b.closest?.('#sellclip-ai-hud')) return false;
-                  const r = b.getBoundingClientRect();
-                  return r.width >= 12 && r.height >= 12 && /stop|หยุด/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || ''));
-                });
-                if (stopBtn) return true;
-                const txt = document.body?.innerText || '';
-                return /กำลังสร้างวิดีโอ|generating video|animating/i.test(txt.slice(-1600));
-              })(${JSON.stringify(vidBaseline.videos)})`,
-              true,
-            )
-            .catch(() => false),
-        );
-        triggeredInPlaceAnimate = animateActuallyStarted;
-      }
-    }
-
     const beforeVidSidebar: MetaSidebarSnapshot =
       req.videoEngine === 'meta_ai'
         ? await snapshotMetaSidebarChats(vidWin)
         : { count: 0, topHref: '', hrefs: [], keys: [] };
-    if (!triggeredInPlaceAnimate) {
-      // If we are ALREADY in the same Meta.ai chat right after Stage 2 created the hero image,
-      // DO NOT re-upload the product image — ask Meta.ai to animate the hero image directly above!
-      if (!(sameAccountAndProvider && req.videoEngine === 'meta_ai' && req.imageEngine !== 'none')) {
-        const filesForVideo: string[] = [];
-        if (generatedImagePath && fs.existsSync(generatedImagePath)) {
-          filesForVideo.push(generatedImagePath);
-        } else {
-          const pFile = await ensureLocalImageFile(store, vidSess, req.presenterImageRef, 'ref_pres');
-          const prodFile = await ensureLocalImageFile(store, vidSess, req.productImageRef, 'ref_prod');
-          if (pFile) filesForVideo.push(pFile);
-          if (prodFile) filesForVideo.push(prodFile);
-        }
 
-        if (filesForVideo.length > 0) {
-          await attachImagesToComposer(vidWin, filesForVideo);
-        }
+    // Always submit our full realistic video prompt into the composer (never click a blind "Animate" button that skips our speech/camera/no-text brief!)
+    if (!(sameAccountAndProvider && req.videoEngine === 'meta_ai' && req.imageEngine !== 'none')) {
+      const filesForVideo: string[] = [];
+      if (generatedImagePath && fs.existsSync(generatedImagePath)) {
+        filesForVideo.push(generatedImagePath);
+      } else {
+        const pFile = await ensureLocalImageFile(store, vidSess, req.presenterImageRef, 'ref_pres');
+        const prodFile = await ensureLocalImageFile(store, vidSess, req.productImageRef, 'ref_prod');
+        if (pFile) filesForVideo.push(pFile);
+        if (prodFile) filesForVideo.push(prodFile);
       }
-      await fillPromptAndSubmit(vidWin, fullVideoPrompt);
+
+      if (filesForVideo.length > 0) {
+        await attachImagesToComposer(vidWin, filesForVideo);
+      }
     }
+    await fillPromptAndSubmit(vidWin, fullVideoPrompt);
 
     const stayLockedInStage2Chat =
       sameAccountAndProvider && req.videoEngine === 'meta_ai' && req.imageEngine !== 'none';
@@ -2733,8 +2677,8 @@ export async function runAiBrowserGeneration(
             for (const v of videos) {
               if (v.closest?.('#sellclip-ai-hud, nav, aside, [role="navigation"]')) continue;
               const r = v.getBoundingClientRect();
-              // Must be visibly rendered INSIDE the active main chat column (never sidebar or hidden 0px preload!)
-              if (r.left < 220 || r.width < 140 || r.height < 140) continue;
+              // Must be visibly rendered INSIDE the active main chat column (supports 9:16 portrait cards like 170x301!)
+              if (r.left < 220 || Math.min(r.width, r.height) < 120 || Math.max(r.width, r.height) < 180) continue;
               const src =
                 v.currentSrc ||
                 v.src ||
