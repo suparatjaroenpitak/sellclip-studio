@@ -7,6 +7,7 @@ import type {
   WatermarkPreset,
 } from './types';
 import { inferRealSellingPointsFromProduct, sanitizeForAiMediaPrompt } from './prompt-templates';
+import { inferThaiCategory } from './product-pull';
 
 export const THAI_FONT_CATALOG = [
   { id: 'IBM Plex Sans Thai', label: 'IBM Plex Sans Thai (Clean Modern)' },
@@ -938,22 +939,34 @@ export function migrateStudioDatabase(
         prod.affiliateUrl !== 'https://www.lazada.co.th' &&
         prod.affiliateUrl !== 'https://www.facebook.com' &&
         !prod.affiliateUrl.includes('example.com');
-      // Strip legacy internal marketplace boilerplate ("ดึงตรงจากคลัง SHOPEE", "ค่าคอม ... • พร้อมลิงก์ Affiliate")
-      // out of existing products' sellingPoints so prompts & scripts stay 100% realistic!
+      // Strip legacy internal marketplace/file boilerplate AND v4 mismatched home-appliance fallback points
+      // out of existing products so every product has genuinely matching selling points & accurate category!
+      const isLegacyWrongPoint = (sp: string) =>
+        sp.length < 6 ||
+        /^(นำเข้า|จากคลัง|จากไฟล์|ค่าคอม|affiliate|ดึงตรง|ส่งตรง|ใช้งานง่ายในบ้าน\s*ช่วยให้กิจวัตร|ดีไซน์มินิมอลสะอาดตา\s*จัดวางเข้ากับทุกมุมห้อง|วัสดุคุณภาพดี\s*ทนทาน\s*คุ้มค่ากับการใช้งานระยะยาว)/i.test(
+          sp,
+        );
       const cleanedPoints = (Array.isArray(prod.sellingPoints) ? prod.sellingPoints : [])
         .map((sp) => sanitizeForAiMediaPrompt(sp))
-        .filter((sp) => sp.length >= 6);
+        .filter((sp) => !isLegacyWrongPoint(sp));
       const finalPoints =
         cleanedPoints.length > 0
           ? cleanedPoints
-          : inferRealSellingPointsFromProduct(prod.name || '', prod.category || '').slice(0, 2);
+          : inferRealSellingPointsFromProduct(prod.name || '').slice(0, 2);
       const rawDesc = prod.description || matched?.description || '';
-      const cleanDesc = /^(นำเข้าอัตโนมัติจาก|imported from)/i.test(rawDesc.trim())
-        ? finalPoints[0] || ''
-        : rawDesc;
+      const cleanDesc =
+        /^(นำเข้า|imported from|ใช้งานง่ายในบ้าน\s*ช่วยให้กิจวัตร|ดีไซน์มินิมอลสะอาดตา\s*จัดวางเข้ากับทุกมุมห้อง)/i.test(
+          rawDesc.trim(),
+        )
+          ? finalPoints[0] || ''
+          : rawDesc;
+      const prevVersion = Number(parsed.version || 0);
+      const refreshedCategory =
+        prevVersion < 5 && !prod.aiCategorized ? inferThaiCategory(prod.name || '') : prod.category;
 
       return {
         ...prod,
+        category: refreshedCategory || inferThaiCategory(prod.name || ''),
         externalProductId: prod.externalProductId || matched?.externalProductId || prod.id,
         description: cleanDesc,
         sellingPoints: finalPoints,
@@ -992,7 +1005,7 @@ export function migrateStudioDatabase(
   return {
     ...defaults,
     ...parsed,
-    version: 4,
+    version: 5,
     styles: mergedStyles,
     market: mergedMarket,
     products: mergedProducts,

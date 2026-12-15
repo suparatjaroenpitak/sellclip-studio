@@ -7,6 +7,7 @@ import type {
   StylePreset,
 } from '@shared/types';
 import {
+  classifyProductDomain,
   cleanDisplayTextForVideo,
   extractCleanSellingPoint,
   resolveStylePrompts,
@@ -211,22 +212,24 @@ export async function generateCreativePromptAndScript(
 
   const fallbackHook = resolved.displayText || (
     language === 'th'
-      ? `ใช้จริงแล้วชอบ • ${trimAtWordBoundary(productName, 24)}`
-      : `Real Pick • ${trimAtWordBoundary(productName, 24)}`
+      ? `รีวิวของจริง • ${trimAtWordBoundary(productName, 24)}`
+      : `Real Look • ${trimAtWordBoundary(productName, 24)}`
   );
 
-  const scriptOpenersTh = [
-    `[0-2วิ Hook] ${fallbackHook}\n[2-5วิ จุดเด่น] ลองใช้จริงแล้วชอบตรงที่${points}\n[5-8วิ สรุป] ใครกำลังหาอยู่ ลองดูตัวนี้เป็นตัวเลือกได้เลยครับ`,
-    `[0-2วิ Hook] พามาดูของจริง ${trimAtWordBoundary(productName, 26)}\n[2-5วิ จุดเด่น] ดีเทลสวยและ${points}\n[5-8วิ สรุป] หยิบใช้จริงในชีวิตประจำวันคือตอบโจทย์มาก`,
-    `[0-2วิ Hook] ตัวนี้คืออีกชิ้นที่ใช้บ่อยมาก\n[2-5วิ จุดเด่น] จุดที่ประทับใจเลยคือ${points}\n[5-8วิ สรุป] คุ้มค่า น่าลองหามาติดไว้ใช้งานครับ`,
-  ];
+  const dom = classifyProductDomain(product?.name || '');
+  const particle = presenter?.gender === 'female' ? 'ค่ะ' : 'ครับ';
+  const domainLine = dom.speechLines[Math.floor(Math.random() * dom.speechLines.length)].replace(/\{p\}/g, particle);
   const fallbackScript =
     language === 'th'
-      ? scriptOpenersTh[Math.floor(Math.random() * scriptOpenersTh.length)]
+      ? [
+          `[0-2วิ Hook] ${fallbackHook}`,
+          `[2-5วิ จุดเด่น] ${domainLine}`,
+          `[5-8วิ สรุป] ${points}`,
+        ].join('\n')
       : [
           `[0-2s Hook] ${fallbackHook}`,
           `[2-5s Value] ${points}`,
-          `[5-8s Wrap] Clean everyday upgrade worth checking out.`,
+          `[5-8s Wrap] Real hands-on look worth checking out.`,
         ].join('\n');
 
   try {

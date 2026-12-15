@@ -6,6 +6,7 @@ import {
   parseImportedCatalogText,
 } from '@shared/product-pull';
 import {
+  classifyProductDomain,
   inferRealSellingPointsFromProduct,
   resolveStylePrompts,
   stripBakedTextInstructionsForAiModel,
@@ -3079,11 +3080,18 @@ export class StudioRpcRouter {
                 ? latestDb.presenters[Math.floor(Math.random() * latestDb.presenters.length)]
                 : null;
 
+        const prodDomain = classifyProductDomain(prod.name).domain;
+        const suitableStyles = latestDb.styles.filter((st) => {
+          // Never assign fashion try-on mirror style to non-fashion products (e.g. treadmill, gold bar, food!)
+          if (st.category === 'fashion' && prodDomain !== 'fashion_sportswear') return false;
+          return true;
+        });
+        const stylePool = suitableStyles.length > 0 ? suitableStyles : latestDb.styles;
         const chosenStyle =
           cfg.styleMode === 'pick' && cfg.styleId
-            ? latestDb.styles.find((st) => st.id === cfg.styleId) || latestDb.styles[0] || null
-            : latestDb.styles.length > 0
-              ? latestDb.styles[Math.floor(Math.random() * latestDb.styles.length)]
+            ? latestDb.styles.find((st) => st.id === cfg.styleId) || stylePool[0] || null
+            : stylePool.length > 0
+              ? stylePool[Math.floor(Math.random() * stylePool.length)]
               : null;
 
         const aiVideoAcct =
