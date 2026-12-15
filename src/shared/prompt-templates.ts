@@ -537,21 +537,20 @@ const CAMERA_MOTION_VARIATIONS = [
 
 export function buildVariedSpeechCue(
   style: StylePreset | null,
-  product: ProductItem | null,
+  _product: ProductItem | null,
   presenter: PresenterProfile | null,
-  seedIdx?: number,
+  _seedIdx?: number,
 ): string {
   if (style?.audioMode === 'silent') {
-    return 'Natural crisp ambient room sound and subtle tactile foley only — NO speech, NO narrator, NO music jingle.';
+    return 'Natural crisp ambient sound and realistic tactile foley matching the scene only — no speaking, no voiceover, no music jingle.';
   }
-  const dom = classifyProductDomain(product?.name || '');
-  const particle = presenter?.gender === 'female' ? 'ค่ะ' : 'ครับ';
-  const idx =
-    seedIdx !== undefined
-      ? Math.abs(seedIdx) % dom.speechLines.length
-      : Math.floor(Math.random() * dom.speechLines.length);
-  const line = dom.speechLines[idx].replace(/\{p\}/g, particle);
-  return `Relaxed natural Thai creator voiceover: "${line}"`;
+  const voiceTone =
+    presenter?.gender === 'female'
+      ? 'friendly natural Thai female creator voice'
+      : presenter?.gender === 'male'
+        ? 'friendly natural Thai male creator voice'
+        : 'friendly natural Thai creator voice';
+  return `ให้คุณคิดและกำหนดคำพูดของตัวละครหรือเสียงพากย์ภาษาไทยขึ้นเองโดยอัตโนมัติ ให้เข้ากับตัวสินค้าและบรรยากาศในฉากอย่างเป็นธรรมชาติเหมือนคนไทยรีวิวใช้จริง น้ำเสียงเป็นกันเอง ไม่ต้องพูดแบบโฆษณา (${voiceTone}, spontaneously improvise fresh authentic conversational Thai dialogue matching the exact product and scene atmosphere, relaxed everyday human delivery).`;
 }
 
 export function resolveDisplayText(
