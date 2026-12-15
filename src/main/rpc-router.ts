@@ -2267,16 +2267,39 @@ export class StudioRpcRouter {
             'กำลังรันคิวทยอยโพสต์อัตโนมัติอยู่ — ระบบป้องกันไม่ให้โพสต์แย่งกัน กรุณารอคิวจบหรือกด "หยุดคิว" ก่อน',
           );
         }
-        return this.executeSinglePostPublish(id, {
-          autoSubmit: p.autoSubmit !== false,
-          disableWhatsappShare:
-            p.disableWhatsappShare !== undefined
-              ? Boolean(p.disableWhatsappShare)
-              : state.settings.disableShopeeWhatsappShare !== false,
-          adbDeviceSerial:
-            typeof p.adbDeviceSerial === 'string' && p.adbDeviceSerial ? p.adbDeviceSerial : undefined,
-          revealFile: p.revealFile !== false,
-        });
+        const autoSubmit = p.autoSubmit !== false;
+        const maxPostRetries = autoSubmit ? 10 : 0;
+        const maxAttempts = 1 + maxPostRetries;
+        let lastRes: PostItem | undefined;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          if (!this.store.getState().posts.some((x) => x.id === id)) break;
+          lastRes = await this.executeSinglePostPublish(id, {
+            autoSubmit,
+            disableWhatsappShare:
+              p.disableWhatsappShare !== undefined
+                ? Boolean(p.disableWhatsappShare)
+                : state.settings.disableShopeeWhatsappShare !== false,
+            adbDeviceSerial:
+              typeof p.adbDeviceSerial === 'string' && p.adbDeviceSerial ? p.adbDeviceSerial : undefined,
+            revealFile: p.revealFile !== false,
+          });
+          if (lastRes?.status === 'published') break;
+          if (/ไม่พบไฟล์วิดีโอในเครื่อง/.test(lastRes?.resultNote || '')) break;
+          if (attempt < maxAttempts) {
+            const retryIdx = attempt;
+            const waitSec = retryIdx >= 5 ? 10 : 6;
+            this.store.update((d) => {
+              const target = d.posts.find((x) => x.id === id);
+              if (target) {
+                target.status = 'publishing';
+                target.resultNote = `โพสต์ยังไม่สำเร็จ — พัก ${waitSec} วิ แล้วลองโพสต์ซ้ำอัตโนมัติ (ครั้งที่ ${retryIdx}/${maxPostRetries})...`;
+                target.updatedAt = new Date().toISOString();
+              }
+            });
+            await new Promise((r) => setTimeout(r, waitSec * 1000));
+          }
+        }
+        return lastRes;
       }
 
       case 'links.refreshStatus':
@@ -2841,19 +2864,47 @@ export class StudioRpcRouter {
         this.postQueue.statusMessage = `🚀 กำลังทยอยโพสต์คิว ${stepNum}/${this.postQueue.total}: ${post.title}`;
         this.emitQueue();
 
-        try {
-          const result = await this.executeSinglePostPublish(nextId, {
-            autoSubmit: opts.autoSubmit,
-            disableWhatsappShare: opts.disableWhatsappShare,
-            adbDeviceSerial: opts.adbDeviceSerial,
-            revealFile: false,
-          });
-          if (result?.status === 'published') {
-            this.postQueue.completed += 1;
-          } else {
-            this.postQueue.failed += 1;
+        const maxPostRetries = 10;
+        const maxPostAttempts = 1 + maxPostRetries;
+        let publishedOk = false;
+
+        for (let postTry = 1; postTry <= maxPostAttempts && !this.postQueue.cancelRequested; postTry++) {
+          if (postTry > 1) {
+            this.postQueue.statusMessage = `🔄 ลองโพสต์ซ้ำอัตโนมัติ (ครั้งที่ ${postTry - 1}/${maxPostRetries}) คิว ${stepNum}/${this.postQueue.total}: ${post.title}`;
+            this.emitQueue();
           }
-        } catch {
+          let result: PostItem | undefined;
+          try {
+            result = await this.executeSinglePostPublish(nextId, {
+              autoSubmit: opts.autoSubmit,
+              disableWhatsappShare: opts.disableWhatsappShare,
+              adbDeviceSerial: opts.adbDeviceSerial,
+              revealFile: false,
+            });
+          } catch {
+            result = undefined;
+          }
+
+          if (result?.status === 'published') {
+            publishedOk = true;
+            break;
+          }
+          if (/ไม่พบไฟล์วิดีโอในเครื่อง/.test(result?.resultNote || '')) {
+            break;
+          }
+          if (postTry < maxPostAttempts && !this.postQueue.cancelRequested) {
+            const waitSec = postTry >= 5 ? 10 : 6;
+            for (let s = waitSec; s > 0 && !this.postQueue.cancelRequested; s--) {
+              this.postQueue.statusMessage = `⏳ โพสต์ยังไม่สำเร็จ — พัก ${s} วิ ก่อนลองซ้ำครั้งที่ ${postTry}/${maxPostRetries}: ${post.title}`;
+              this.emitQueue();
+              await new Promise((r) => setTimeout(r, 1000));
+            }
+          }
+        }
+
+        if (publishedOk) {
+          this.postQueue.completed += 1;
+        } else {
           this.postQueue.failed += 1;
         }
 
@@ -3193,7 +3244,8 @@ export class StudioRpcRouter {
           this.automationState.phase = 'posting';
           let postPublished = false;
           let lastPostNote = '';
-          const maxPostAttempts = 2;
+          const maxPostRetries = 10;
+          const maxPostAttempts = 1 + maxPostRetries;
 
           for (let postTry = 1; postTry <= maxPostAttempts; postTry++) {
             if (this.automationState.stopRequested) break;
@@ -3203,7 +3255,7 @@ export class StudioRpcRouter {
               );
             } else {
               this.pushAutomationLog(
-                `🔄 [${i + 1}/${pickedProducts.length}] ลองโพสต์ขึ้น ${plat.toUpperCase()} ใหม่อัตโนมัติ (ครั้งที่ ${postTry}/${maxPostAttempts})...`,
+                `🔄 [${i + 1}/${pickedProducts.length}] ลองโพสต์ขึ้น ${plat.toUpperCase()} ซ้ำอัตโนมัติ (ครั้งที่ ${postTry - 1}/${maxPostRetries})...`,
               );
             }
 
@@ -3218,17 +3270,23 @@ export class StudioRpcRouter {
               postPublished = true;
               postedAnyPlatform = true;
               this.pushAutomationLog(
-                `✅ [${i + 1}/${pickedProducts.length}] โพสต์ลง ${plat.toUpperCase()} สำเร็จ!`,
+                postTry === 1
+                  ? `✅ [${i + 1}/${pickedProducts.length}] โพสต์ลง ${plat.toUpperCase()} สำเร็จ!`
+                  : `✅ [${i + 1}/${pickedProducts.length}] โพสต์ลง ${plat.toUpperCase()} สำเร็จในรอบลองซ้ำครั้งที่ ${postTry - 1}/${maxPostRetries}!`,
               );
               break;
             }
             lastPostNote = pubRes?.resultNote || 'ไม่ทราบสาเหตุ';
+            if (/ไม่พบไฟล์วิดีโอในเครื่อง/.test(lastPostNote)) break;
+
             if (postTry < maxPostAttempts && !this.automationState.stopRequested) {
+              const retryNum = postTry;
+              const waitSec = retryNum >= 5 ? 10 : 6;
               this.pushAutomationLog(
-                `⚠️ [${i + 1}/${pickedProducts.length}] โพสต์ครั้งที่ ${postTry} ไม่สำเร็จ (${lastPostNote}) — พัก 6 วิ แล้วลองใหม่...`,
+                `⚠️ [${i + 1}/${pickedProducts.length}] โพสต์ไม่สำเร็จ (${lastPostNote}) — พัก ${waitSec} วิ แล้วลองซ้ำครั้งที่ ${retryNum}/${maxPostRetries}...`,
               );
-              for (let s = 6; s > 0 && !this.automationState.stopRequested; s--) {
-                this.automationState.statusMessage = `⏳ พัก ${s} วิ ก่อนลองโพสต์คลิป #${i + 1} ใหม่...`;
+              for (let s = waitSec; s > 0 && !this.automationState.stopRequested; s--) {
+                this.automationState.statusMessage = `⏳ พัก ${s} วิ ก่อนลองโพสต์คลิป #${i + 1} ซ้ำ (ครั้งที่ ${retryNum}/${maxPostRetries})...`;
                 this.emitAutomation();
                 await new Promise((r) => setTimeout(r, 1000));
               }
@@ -3237,7 +3295,7 @@ export class StudioRpcRouter {
 
           if (!postPublished && !this.automationState.stopRequested) {
             this.pushAutomationLog(
-              `⚠️ [${i + 1}/${pickedProducts.length}] โพสต์ลง ${plat.toUpperCase()} ไม่สำเร็จ: ${lastPostNote}`,
+              `❌ [${i + 1}/${pickedProducts.length}] โพสต์ลง ${plat.toUpperCase()} ไม่สำเร็จหลังลองซ้ำครบ ${maxPostRetries} ครั้ง: ${lastPostNote}`,
             );
           }
         }
