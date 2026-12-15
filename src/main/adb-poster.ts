@@ -250,6 +250,45 @@ async function safeTap(adbPath: string, serial: string, x: number, y: number): P
   }
 }
 
+async function clearFocusedEditText(
+  adbPath: string,
+  serial: string,
+  hasAdbKeyboard: boolean,
+): Promise<void> {
+  if (hasAdbKeyboard) {
+    await runAdb(adbPath, serial, ['shell', 'am', 'broadcast', '-a', 'ADB_CLEAR_TEXT']).catch(() => {});
+    await sleep(250);
+  }
+  // Reinforce with native Select-All (Ctrl+A) + Delete so any leftover/spaced text is 100% gone
+  await runAdb(adbPath, serial, ['shell', 'input', 'keyevent', 'KEYCODE_MOVE_END']).catch(() => {});
+  await runAdb(adbPath, serial, ['shell', 'input', 'keycombination', '113', '29']).catch(() => {});
+  await sleep(120);
+  await runAdb(adbPath, serial, ['shell', 'input', 'keyevent', '67']).catch(() => {});
+  await sleep(250);
+}
+
+async function resolveShopeeCanonicalUrl(url: string): Promise<string | null> {
+  if (!/^https?:\/\/(?:s\.shopee\.co\.th|shp\.ee)\//i.test(url)) return null;
+  try {
+    const resp = await fetch(url, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(8_000),
+    });
+    const loc = resp.headers.get('location') || '';
+    const m =
+      loc.match(/\/(?:opaanlp|product)\/(\d{4,15})\/(\d{7,19})/i) ||
+      loc.match(/-i\.(\d{4,15})\.(\d{7,19})/);
+    if (m) {
+      return `https://shopee.co.th/product/${m[1]}/${m[2]}`;
+    }
+  } catch {
+    // ignore network errors
+  }
+  return null;
+}
+
 async function inputUnicodeTextOnPhone(
   adbPath: string,
   serial: string,
@@ -1034,7 +1073,7 @@ export async function publishShopeeVideoViaAdb(
       logStep('🛒 เปิดหน้าเพิ่มสินค้า → แนบลิงก์ Affiliate...');
       let affiliateAttached = false;
       let affiliateFailReason = 'เปิดหน้าเพิ่มสินค้าไม่สำเร็จ';
-      const rawAffUrl = req.affiliateLink.trim().replace(/\s+/g, '');
+      const rawAffUrl = req.affiliateLink.replace(/[\s\u200B-\u200D\uFEFF]+/g, '');
       const offerPortalMatch = rawAffUrl.match(/affiliate\.shopee\.co\.th\/offer\/product_offer\/(\d{7,19})/i);
       const safeUrl = offerPortalMatch ? `https://shopee.co.th/product/0/${offerPortalMatch[1]}` : rawAffUrl;
 
@@ -1077,13 +1116,23 @@ export async function publishShopeeVideoViaAdb(
         }
 
         if (onLinkPage) {
-          const isPureAscii = /^[\x20-\x7E]+$/.test(safeUrl);
           let importedNodes: UiNode[] = [];
           let hasProduct = false;
+          let activeUrlForLog = safeUrl;
 
-          // Up to 2 full import cycles (Attempt 1: native Android `input text` which reliably fires React Native onChangeText;
-          // Attempt 2: clear via "ลบทั้งหมด" + alternate input method in case first import didn't activate "นำเข้า")!
+          // Up to 2 full import cycles:
+          // Cycle 0: paste exact `safeUrl` atomically via ADB_INPUT_B64 / Clipboard Paste (ZERO spaces, exact case!)
+          // Cycle 1: if short link (s.shopee.co.th) didn't import, resolve canonical shopee.co.th/product/<shop>/<item> and retry cleanly!
           for (let importCycle = 0; importCycle < 2 && !hasProduct; importCycle++) {
+            let urlToPaste = safeUrl;
+            if (importCycle === 1) {
+              const canonical = await resolveShopeeCanonicalUrl(safeUrl);
+              if (canonical && canonical !== safeUrl) {
+                urlToPaste = canonical;
+              }
+            }
+            activeUrlForLog = urlToPaste;
+
             linkPageNodes = await dumpUiNodes(adb, req.serial);
             const clearAllBtn = linkPageNodes.find((n) => /^ลบทั้งหมด$/i.test(n.text.trim()));
             if (clearAllBtn) {
@@ -1104,34 +1153,77 @@ export async function publishShopeeVideoViaAdb(
               } else {
                 await safeTap(adb, req.serial, screen.w * 0.50, screen.h * 0.22);
               }
-              await sleep(700);
+              await sleep(650);
             };
 
-            // Verify URL ACTUALLY appears inside the EditText
+            // Atomic paste + STRICT exact-match verification (NO internal spaces, NO dropped chars, EXACT case!)
             let urlPastedOk = false;
             for (let pasteTry = 0; pasteTry < 3 && !urlPastedOk; pasteTry++) {
               await tapUrlBox();
-              const useNativeAscii =
-                (importCycle === 0 && pasteTry === 0 && isPureAscii) ||
-                (importCycle === 1 && pasteTry === 1 && isPureAscii) ||
-                !diag.adbKeyboardInstalled;
+              await clearFocusedEditText(adb, req.serial, diag.adbKeyboardInstalled);
 
-              if (useNativeAscii) {
-                // Native Android key injection reliably updates React Native TextInput JS state so "นำเข้า" activates!
-                const quotedUrl = `'${safeUrl.replace(/'/g, "'\\''")}'`;
-                await runAdb(adb, req.serial, ['shell', `input text ${quotedUrl}`]).catch(() => {});
+              if (pasteTry === 0 && diag.adbKeyboardInstalled) {
+                // Method 1 (Primary): Atomic UTF-8 commit via ADBKeyboard (physically cannot insert spaces or drop Shift!)
+                // Followed by SPACE + BACKSPACE to guarantee React Native TextInput fires onChangeText so "นำเข้า" activates!
+                await inputUnicodeTextOnPhone(adb, req.serial, urlToPaste, true);
+                await sleep(250);
+                await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', '62']).catch(() => {});
+                await sleep(160);
+                await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', '67']).catch(() => {});
+              } else if (pasteTry === 1 || !diag.adbKeyboardInstalled) {
+                // Method 2: Native Android clipboard set-text + KEYCODE_PASTE (atomic, zero spaces!)
+                const safeEsc = urlToPaste.replace(/'/g, "'\\''");
+                await runAdb(adb, req.serial, ['shell', `cmd clipboard set-text '${safeEsc}'`]).catch(() => {});
+                await sleep(300);
+                await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', '279']).catch(() => {});
+                await sleep(250);
+                await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', '62']).catch(() => {});
+                await sleep(160);
+                await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', '67']).catch(() => {});
               } else {
-                await inputUnicodeTextOnPhone(adb, req.serial, safeUrl, true);
+                // Method 3 (Last resort): Slow chunked ASCII input (6 chars/chunk) so Android 15 never drops or spaces keys
+                for (let ci = 0; ci < urlToPaste.length; ci += 6) {
+                  const chunk = urlToPaste.slice(ci, ci + 6);
+                  const quotedChunk = `'${chunk.replace(/'/g, "'\\''")}'`;
+                  await runAdb(adb, req.serial, ['shell', `input text ${quotedChunk}`]).catch(() => {});
+                  await sleep(180);
+                }
               }
-              await sleep(900);
+
+              await sleep(750);
               const postInputNodes = await dumpUiNodes(adb, req.serial);
-              urlPastedOk = postInputNodes.some((n) => /https?:\/\/|s\.shopee|shopee\.co/i.test(n.text));
+              const boxNode =
+                postInputNodes.find(
+                  (n) => /EditText/i.test(n.className) && n.y2 - n.y1 > 60 && n.text.trim().length > 0,
+                ) || postInputNodes.find((n) => /https?:\/\//i.test(n.text));
+              const actualText = (boxNode?.text || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+              // Must match exact URL with ZERO internal spaces or missing characters!
+              urlPastedOk = actualText === urlToPaste && !/\s/.test(actualText);
+              if (!urlPastedOk && actualText) {
+                // Clear malformed/spaced text immediately before next retry
+                const clearBtnNow = postInputNodes.find((n) => /^ลบทั้งหมด$/i.test(n.text.trim()));
+                if (clearBtnNow) {
+                  await safeTap(adb, req.serial, clearBtnNow.cx, clearBtnNow.cy);
+                  await sleep(450);
+                }
+              }
             }
             await hideKeyboardSafely(adb, req.serial);
             await sleep(500);
 
+            if (!urlPastedOk) {
+              if (importCycle === 0) {
+                logStep('⚠️ ลิงก์ในช่องไม่ตรง/มีเว้นวรรค — กำลังล้างช่องแล้ววางใหม่ให้เป๊ะ...');
+              }
+              continue;
+            }
+
             if (importCycle > 0) {
-              logStep('🔄 ลองวางลิงก์และกด "นำเข้า" สินค้าซ้ำอีกครั้ง...');
+              logStep(
+                urlToPaste !== safeUrl
+                  ? `🔄 ลองนำเข้าสินค้าด้วยลิงก์เต็ม (${urlToPaste})...`
+                  : '🔄 ลองวางลิงก์และกด "นำเข้า" สินค้าซ้ำอีกครั้ง...',
+              );
             }
 
             // Tap "นำเข้า"
@@ -1227,12 +1319,12 @@ export async function publishShopeeVideoViaAdb(
 
             if (/PublishVideoActivity/i.test(afterAddAct)) {
               affiliateAttached = true;
-              logStep(`✓ แนบสินค้าจากลิงก์ Affiliate เรียบร้อย (${safeUrl})`);
+              logStep(`✓ แนบสินค้าจากลิงก์ Affiliate เรียบร้อย (${activeUrlForLog})`);
             } else {
               affiliateFailReason = `กดเพิ่มสินค้าแล้วแต่ยังไม่กลับหน้าโพสต์ Shopee (${afterAddAct || 'unknown'})`;
             }
           } else {
-            affiliateFailReason = `Shopee ไม่พบ/นำเข้าสินค้าจากลิงก์ ${safeUrl} ไม่สำเร็จหลังลอง 2 รอบ`;
+            affiliateFailReason = `Shopee ไม่พบ/นำเข้าสินค้าจากลิงก์ ${activeUrlForLog} ไม่สำเร็จหลังลอง 2 รอบ`;
           }
         } else {
           affiliateFailReason = 'ไม่สามารถเปิดหน้ากรอกลิงก์สินค้า (🔗) ใน Shopee ได้';
