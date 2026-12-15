@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Check,
@@ -28,12 +28,12 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { ProductItem, ProductSourcePlatform } from '@shared/types';
+import type { LinkRefreshState, ProductItem, ProductSourcePlatform } from '@shared/types';
 import {
   BROWSER_WAREHOUSE_EXTRACTOR_SNIPPET,
   exportProductsToCsv,
 } from '@shared/product-pull';
-import { fileToDataUrl, isElectronEnv, resolveMediaUrl, rpc } from '@renderer/lib/api';
+import { fileToDataUrl, isElectronEnv, resolveMediaUrl, rpc, subscribeEvents } from '@renderer/lib/api';
 import { useStudio } from '@renderer/lib/store';
 import {
   Badge,
@@ -94,6 +94,25 @@ export const ProductsPage: React.FC = () => {
   const [pulling, setPulling] = useState(false);
   const [batchBusy, setBatchBusy] = useState<string | null>(null);
   const [enhancingId, setEnhancingId] = useState<string | null>(null);
+  const [linkRefreshStatus, setLinkRefreshStatus] = useState<LinkRefreshState | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void rpc<LinkRefreshState>('links.refreshStatus')
+      .then((st) => {
+        if (active && st) setLinkRefreshStatus(st);
+      })
+      .catch(() => {});
+    const unsub = subscribeEvents((evt) => {
+      if (evt.type === 'links-refreshed' && evt.payload) {
+        setLinkRefreshStatus(evt.payload as LinkRefreshState);
+      }
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
 
   // Modals
   const [showAddModal, setShowAddModal] = useState(false);
@@ -464,13 +483,17 @@ export const ProductsPage: React.FC = () => {
         <Button
           size="sm"
           variant="secondary"
-          disabled={batchBusy === 'links'}
+          disabled={batchBusy === 'links' || Boolean(linkRefreshStatus?.running)}
           onClick={async () => {
             setBatchBusy('links');
             try {
-              const res = await rpc<{ message: string; expiredLinks?: number }>('links.refreshNow');
+              const res = await rpc<LinkRefreshState>('links.refreshNow');
+              setLinkRefreshStatus(res);
               await refresh();
-              notify(res.message || 'อัปเดตลิงก์ปักตะกร้าเรียบร้อย!', res.expiredLinks ? 'error' : 'ok');
+              notify(
+                res.message || 'ตรวจสต็อกและอัปเดตลิงก์ปักตะกร้าเรียบร้อย!',
+                res.removedOutOfStock ? 'info' : 'ok',
+              );
             } catch (err) {
               notify(err instanceof Error ? err.message : String(err), 'error');
             } finally {
@@ -478,8 +501,10 @@ export const ProductsPage: React.FC = () => {
             }
           }}
         >
-          <RefreshCw className={`h-3.5 w-3.5 text-emerald-500 ${batchBusy === 'links' ? 'animate-spin' : ''}`} />
-          {isTh ? 'อัปเดตลิงก์ปักตะกร้า' : 'Refresh Basket Links'}
+          <RefreshCw
+            className={`h-3.5 w-3.5 text-emerald-500 ${batchBusy === 'links' || linkRefreshStatus?.running ? 'animate-spin' : ''}`}
+          />
+          {isTh ? 'ตรวจสต็อก & ลบของหมด' : 'Check Stock & Clean'}
         </Button>
 
         <Button
@@ -504,6 +529,31 @@ export const ProductsPage: React.FC = () => {
           {isTh ? 'เพิ่มสินค้าเอง' : 'Add Product'}
         </Button>
       </div>
+
+      {/* Live Background Stock Auto-Cleanup Status Strip */}
+      {linkRefreshStatus && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-3.5 py-2 text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className={`inline-block h-2 w-2 shrink-0 rounded-full ${
+                linkRefreshStatus.running
+                  ? 'animate-ping bg-amber-500'
+                  : linkRefreshStatus.enabled
+                    ? 'bg-emerald-500'
+                    : 'bg-slate-400'
+              }`}
+            />
+            <span className="font-semibold text-[var(--studio-ink)] truncate">
+              {isTh
+                ? `ตรวจสต็อกและลบสินค้าหมดสต็อกอัตโนมัติทุก ${linkRefreshStatus.intervalMin} นาทีขณะเปิดโปรแกรม`
+                : `Auto stock-check & out-of-stock cleanup every ${linkRefreshStatus.intervalMin}m while open`}
+            </span>
+          </div>
+          <span className="text-[11px] text-[var(--studio-muted)] truncate max-w-full">
+            {linkRefreshStatus.message}
+          </span>
+        </div>
+      )}
 
       {/* Platform Warehouse Tabs */}
       <div className="flex flex-wrap gap-2">

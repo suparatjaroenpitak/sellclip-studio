@@ -432,6 +432,8 @@ export interface LinkRefreshState {
   syncedPosts: number;
   checkedLinks: number;
   expiredLinks: number;
+  removedOutOfStock?: number;
+  removedProductNames?: string[];
   message: string;
 }
 

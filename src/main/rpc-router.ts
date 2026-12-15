@@ -121,7 +121,9 @@ export class StudioRpcRouter {
     syncedPosts: 0,
     checkedLinks: 0,
     expiredLinks: 0,
-    message: 'พร้อมอัปเดตลิงก์ปักตะกร้าอัตโนมัติขณะเปิดโปรแกรม',
+    removedOutOfStock: 0,
+    removedProductNames: [],
+    message: 'พร้อมตรวจสต็อก & ลบสินค้าหมดสต็อกอัตโนมัติขณะเปิดโปรแกรม',
   };
   private linkRefreshBootTimer: ReturnType<typeof setTimeout> | null = null;
   private linkRefreshIntervalTimer: ReturnType<typeof setInterval> | null = null;
@@ -356,7 +358,7 @@ export class StudioRpcRouter {
     }
 
     this.linkRefreshState.running = true;
-    this.linkRefreshState.message = '🔄 กำลังอัปเดตและตรวจสอบลิงก์ปักตะกร้าทั้งหมด...';
+    this.linkRefreshState.message = '🔄 กำลังตรวจสต็อกสินค้า (ลบของหมดอัตโนมัติ) และอัปเดตลิงก์ปักตะกร้า...';
     this.emitLinkRefresh();
 
     try {
@@ -366,9 +368,20 @@ export class StudioRpcRouter {
       this.linkRefreshState.syncedPosts = res.syncedPosts;
       this.linkRefreshState.checkedLinks = res.checkedLinks;
       this.linkRefreshState.expiredLinks = res.expiredLinks;
+      this.linkRefreshState.removedOutOfStock = res.removedOutOfStock;
+      this.linkRefreshState.removedProductNames = res.removedProductNames;
       this.linkRefreshState.message = res.message;
+      if (res.removedOutOfStock > 0) {
+        this.emit({
+          type: 'toast',
+          payload: {
+            message: `🗑️ ลบสินค้าหมดสต็อกออกจากคลังอัตโนมัติ ${res.removedOutOfStock} ชิ้น: ${res.removedProductNames.slice(0, 2).join(', ')}`,
+            tone: 'info',
+          },
+        });
+      }
     } catch (err) {
-      this.linkRefreshState.message = `อัปเดตลิงก์ไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`;
+      this.linkRefreshState.message = `ตรวจสต็อก/อัปเดตลิงก์ไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`;
     } finally {
       this.linkRefreshState.running = false;
       this.linkRefreshState.nextRunAt = this.linkRefreshState.enabled
@@ -377,6 +390,34 @@ export class StudioRpcRouter {
       this.emitLinkRefresh();
     }
     return { ...this.linkRefreshState };
+  }
+
+  /**
+   * Immediately removes a verified out-of-stock / unavailable product from the Product Library,
+   * records it in History, and notifies the UI via toast so the warehouse stays 100% live & clean.
+   */
+  private removeOutOfStockProduct(productId: string | null | undefined, reason: string): string | null {
+    if (!productId) return null;
+    const prod = this.store.getState().products.find((x) => x.id === productId);
+    if (!prod) return null;
+    const label = prod.shortName || prod.name.slice(0, 42);
+    this.store.update((d) => {
+      d.products = d.products.filter((x) => x.id !== productId);
+    });
+    this.store.logHistory(
+      'system',
+      `ลบสินค้าหมดสต็อกออกจากคลังอัตโนมัติ: ${label}`,
+      reason,
+      'ok',
+    );
+    this.emit({
+      type: 'toast',
+      payload: {
+        message: `🗑️ ลบสินค้าหมดสต็อกออกจากคลังแล้ว: ${label}`,
+        tone: 'info',
+      },
+    });
+    return label;
   }
 
   constructor(
@@ -2288,12 +2329,7 @@ export class StudioRpcRouter {
           const failTxt = lastRes?.resultNote || '';
           if (/ไม่พบไฟล์วิดีโอในเครื่อง/.test(failTxt)) break;
           if (attempt >= 2 && /\[UNAVAILABLE_ON_SHOPEE\]/.test(failTxt)) {
-            if (post.productId) {
-              this.store.update((d) => {
-                const pr = d.products.find((x) => x.id === post.productId);
-                if (pr) pr.linkStatus = 'expired';
-              });
-            }
+            this.removeOutOfStockProduct(post.productId, 'สินค้าหมดสต็อก/ไม่พร้อมจำหน่ายบน Shopee Video');
             break;
           }
           if (attempt < maxAttempts) {
@@ -2905,12 +2941,7 @@ export class StudioRpcRouter {
             break;
           }
           if (postTry >= 2 && /\[UNAVAILABLE_ON_SHOPEE\]/.test(qFailTxt)) {
-            if (post.productId) {
-              this.store.update((d) => {
-                const pr = d.products.find((x) => x.id === post.productId);
-                if (pr) pr.linkStatus = 'expired';
-              });
-            }
+            this.removeOutOfStockProduct(post.productId, 'สินค้าหมดสต็อก/ไม่พร้อมจำหน่ายบน Shopee Video (คิวโพสต์)');
             break;
           }
           if (postTry < maxPostAttempts && !this.postQueue.cancelRequested) {
@@ -3319,12 +3350,12 @@ export class StudioRpcRouter {
             lastPostNote = pubRes?.resultNote || 'ไม่ทราบสาเหตุ';
             if (/ไม่พบไฟล์วิดีโอในเครื่อง/.test(lastPostNote)) break;
             if (postTry >= 2 && /\[UNAVAILABLE_ON_SHOPEE\]/.test(lastPostNote)) {
-              this.store.update((d) => {
-                const pr = d.products.find((x) => x.id === freshProd.id);
-                if (pr) pr.linkStatus = 'expired';
-              });
+              const removedLabel = this.removeOutOfStockProduct(
+                freshProd.id,
+                'สินค้าหมดสต็อก/ไม่พร้อมจำหน่ายบน Shopee Video (Automation)',
+              );
               this.pushAutomationLog(
-                `⚠️ [${i + 1}/${pickedProducts.length}] ลิงก์สินค้านี้หมดสต็อก/ไม่รองรับบน Shopee Video — มาร์กข้ามอัตโนมัติเพื่อไม่ให้วนซ้ำ`,
+                `🗑️ [${i + 1}/${pickedProducts.length}] ลบสินค้าหมดสต็อกออกจากคลังอัตโนมัติแล้ว${removedLabel ? ` (${removedLabel})` : ''} — ข้ามไปสินค้าถัดไป`,
               );
               break;
             }
