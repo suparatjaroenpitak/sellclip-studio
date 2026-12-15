@@ -49,6 +49,7 @@ export function trimAtWordBoundary(raw: string, maxLen: number): string {
  */
 export function sanitizeForAiMediaPrompt(raw: string): string {
   const cleaned = String(raw || '')
+    .replace(/[\uFFFD\uD800-\uDFFF]/g, ' ')
     .replace(/【[^】]*】/g, ' ')
     .replace(/\[[^\]]*\]/g, ' ')
     .replace(
@@ -448,6 +449,24 @@ export function classifyProductDomain(name: string): ProductDomainProfile {
       speechLines: [
         'งานช่างหรืองานซ่อมในบ้านจบง่ายเลย{p} ตัวเครื่องจับถนัดมือ แรงดี วัสดุดูแข็งแรงมาก',
         'มีติดบ้านไว้ใช้งานได้สารพัดเลย{p} ใช้งานคล่องตัว ช่วยทุ่นแรงได้เยอะมาก',
+      ],
+    };
+  }
+
+  // 17b. Farming, poultry & pet supplies
+  if (/รังไก่|ไก่ไข่|ฟักไข่|สัตว์เลี้ยง|อาหารแมว|อาหารหมา|สุนัข|ทรายแมว|กรงสัตว์|ปุ๋ย|เมล็ดพันธุ์|เกษตร/.test(hay)) {
+    return {
+      domain: 'farming_pets',
+      isLargeItem: false,
+      scene: 'bright clean sunlit home backyard or tidy farm/pet area in warm natural daylight',
+      action: 'practical real-life close-up showing sturdy material, smart layout, and everyday usability',
+      sellingPoints: [
+        'วัสดุแข็งแรงทนทาน ทำความสะอาดง่าย ใช้งานได้ยาวนาน',
+        'ออกแบบใช้งานจริงได้สะดวก ตอบโจทย์คนเลี้ยงสัตว์และงานเกษตร',
+        'โครงสร้างแน่นหนา จัดวางใช้งานง่ายคุ้มค่ามาก',
+      ],
+      speechLines: [
+        'ตัวนี้ใช้งานจริงสะดวกมาก{p} วัสดุแข็งแรง ทำความสะอาดง่าย คุ้มค่าเลย',
       ],
     };
   }

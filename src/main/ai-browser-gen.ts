@@ -2563,13 +2563,15 @@ export async function runAiBrowserGeneration(
       sanitizeForAiMediaPrompt(stripBakedTextInstructionsForAiModel(req.videoPrompt)) ||
       'Authentic realistic vertical lifestyle showcase video with smooth natural motion, true daylight, crisp focus, strictly no baked-in text, no captions, no store signs, no watermark.';
     const isSilentStyle = /no speech|no speaking|no voiceover|ambient.*only/i.test(cleanVidPrompt);
+    const hasAutoSpeechAlready = /ให้คุณคิดและกำหนดคำพูด|spontaneously improvise/i.test(cleanVidPrompt);
     const autoSpeechClause = isSilentStyle
       ? ' ใช้เสียงบรรยากาศและเสียงสัมผัสจริงเท่านั้น ไม่มีเสียงพูด'
       : ' โดยให้คุณคิดและกำหนดคำพูดของตัวละครหรือเสียงพากย์ภาษาไทยขึ้นเองโดยอัตโนมัติ ให้เข้ากับสินค้าและบรรยากาศในฉากอย่างเป็นธรรมชาติเหมือนคนใช้จริง';
+    const headerSpeechClause = hasAutoSpeechAlready ? '' : autoSpeechClause;
     const fullVideoPrompt =
       sameAccountAndProvider && req.videoEngine === 'meta_ai' && req.imageEngine !== 'none'
-        ? `สร้างวิดีโอสมจริงจากภาพที่เพิ่งสร้างด้านบน (ใช้ภาพนั้นเป็นเฟรมแรก ไม่ต้องสร้างภาพใหม่ รักษาสัดส่วนและหน้าตาสินค้าให้เหมือนจริง ห้ามสร้างตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือโลโก้ใดๆ ในภาพ)${autoSpeechClause} ความยาว ${req.durationSec} วินาที: ${cleanVidPrompt}${noLaughClause}`.trim()
-        : `สร้างวิดีโอสมจริงสัดส่วน ${req.aspectRatio} ความยาว ${req.durationSec} วินาที แบบถ่ายไลฟ์สไตล์ธรรมชาติ รักษาหน้าตาสินค้าตามรูปอ้างอิง ห้ามมีตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือลายน้ำใดๆ ในภาพ${autoSpeechClause}: ${cleanVidPrompt}${noLaughClause}`.trim();
+        ? `สร้างวิดีโอสมจริงจากภาพที่เพิ่งสร้างด้านบน (ใช้ภาพนั้นเป็นเฟรมแรก ไม่ต้องสร้างภาพใหม่ รักษาสัดส่วนและหน้าตาสินค้าให้เหมือนจริง ห้ามสร้างตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือโลโก้ใดๆ ในภาพ)${headerSpeechClause} ความยาว ${req.durationSec} วินาที: ${cleanVidPrompt}${noLaughClause}`.trim()
+        : `สร้างวิดีโอสมจริงสัดส่วน ${req.aspectRatio} ความยาว ${req.durationSec} วินาที แบบถ่ายไลฟ์สไตล์ธรรมชาติ รักษาหน้าตาสินค้าตามรูปอ้างอิง ห้ามมีตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือลายน้ำใดๆ ในภาพ${headerSpeechClause}: ${cleanVidPrompt}${noLaughClause}`.trim();
 
     if (req.videoEngine === 'meta_ai') {
       await dismissMetaPopups(vidWin);

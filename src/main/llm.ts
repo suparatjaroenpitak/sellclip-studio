@@ -216,21 +216,15 @@ export async function generateCreativePromptAndScript(
       : `Real Look • ${trimAtWordBoundary(productName, 24)}`
   );
 
-  const dom = classifyProductDomain(product?.name || '');
-  const particle = presenter?.gender === 'female' ? 'ค่ะ' : 'ครับ';
-  const domainLine = dom.speechLines[Math.floor(Math.random() * dom.speechLines.length)].replace(/\{p\}/g, particle);
+  const isSilent = style?.audioMode === 'silent';
   const fallbackScript =
     language === 'th'
-      ? [
-          `[0-2วิ Hook] ${fallbackHook}`,
-          `[2-5วิ จุดเด่น] ${domainLine}`,
-          `[5-8วิ สรุป] ${points}`,
-        ].join('\n')
-      : [
-          `[0-2s Hook] ${fallbackHook}`,
-          `[2-5s Value] ${points}`,
-          `[5-8s Wrap] Real hands-on look worth checking out.`,
-        ].join('\n');
+      ? isSilent
+        ? `[เสียง] ใช้เสียงบรรยากาศและเสียงสัมผัสจริง (ASMR) ไม่มีเสียงพูด\n[ข้อความหัวข้อ] ${fallbackHook}`
+        : `[บทพูด] ให้ Meta.ai คิดคำพูดของตัวละคร/เสียงพากย์ภาษาไทยให้เข้ากับสินค้าและฉากโดยอัตโนมัติ\n[ข้อความหัวข้อ] ${fallbackHook}`
+      : isSilent
+        ? `[Audio] Ambient natural sound & tactile foley only (no voiceover)\n[Headline] ${fallbackHook}`
+        : `[Dialogue] Auto-improvised by Meta.ai to match the product and scene atmosphere\n[Headline] ${fallbackHook}`;
 
   try {
     const raw = await callLlmText(
