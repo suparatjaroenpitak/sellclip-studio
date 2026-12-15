@@ -2285,7 +2285,17 @@ export class StudioRpcRouter {
             revealFile: p.revealFile !== false,
           });
           if (lastRes?.status === 'published') break;
-          if (/ไม่พบไฟล์วิดีโอในเครื่อง/.test(lastRes?.resultNote || '')) break;
+          const failTxt = lastRes?.resultNote || '';
+          if (/ไม่พบไฟล์วิดีโอในเครื่อง/.test(failTxt)) break;
+          if (attempt >= 2 && /\[UNAVAILABLE_ON_SHOPEE\]/.test(failTxt)) {
+            if (post.productId) {
+              this.store.update((d) => {
+                const pr = d.products.find((x) => x.id === post.productId);
+                if (pr) pr.linkStatus = 'expired';
+              });
+            }
+            break;
+          }
           if (attempt < maxAttempts) {
             const retryIdx = attempt;
             const waitSec = retryIdx >= 5 ? 10 : 6;
@@ -2890,7 +2900,17 @@ export class StudioRpcRouter {
             publishedOk = true;
             break;
           }
-          if (/ไม่พบไฟล์วิดีโอในเครื่อง/.test(result?.resultNote || '')) {
+          const qFailTxt = result?.resultNote || '';
+          if (/ไม่พบไฟล์วิดีโอในเครื่อง/.test(qFailTxt)) {
+            break;
+          }
+          if (postTry >= 2 && /\[UNAVAILABLE_ON_SHOPEE\]/.test(qFailTxt)) {
+            if (post.productId) {
+              this.store.update((d) => {
+                const pr = d.products.find((x) => x.id === post.productId);
+                if (pr) pr.linkStatus = 'expired';
+              });
+            }
             break;
           }
           if (postTry < maxPostAttempts && !this.postQueue.cancelRequested) {
@@ -3012,6 +3032,18 @@ export class StudioRpcRouter {
       // Fallback to all products if strict filter had zero matches
       if (pool.length === 0) {
         pool = [...db.products];
+      }
+
+      // Exclude demo Unsplash seed products & links already marked expired/unimportable whenever real products exist!
+      const isDemoSeedProduct = (pr: ProductItem) =>
+        /^prod-demo/i.test(pr.id) ||
+        (Array.isArray(pr.images) && pr.images.some((u) => /images\.unsplash\.com/i.test(u)));
+      const realActivePool = pool.filter((pr) => !isDemoSeedProduct(pr) && pr.linkStatus !== 'expired');
+      if (realActivePool.length > 0) {
+        pool = realActivePool;
+      } else {
+        const nonExpired = pool.filter((pr) => pr.linkStatus !== 'expired');
+        if (nonExpired.length > 0) pool = nonExpired;
       }
 
       // Strongly prefer products with a verified short Affiliate link (s.shopee.co.th / vt.tiktok.com)
@@ -3286,6 +3318,16 @@ export class StudioRpcRouter {
             }
             lastPostNote = pubRes?.resultNote || 'ไม่ทราบสาเหตุ';
             if (/ไม่พบไฟล์วิดีโอในเครื่อง/.test(lastPostNote)) break;
+            if (postTry >= 2 && /\[UNAVAILABLE_ON_SHOPEE\]/.test(lastPostNote)) {
+              this.store.update((d) => {
+                const pr = d.products.find((x) => x.id === freshProd.id);
+                if (pr) pr.linkStatus = 'expired';
+              });
+              this.pushAutomationLog(
+                `⚠️ [${i + 1}/${pickedProducts.length}] ลิงก์สินค้านี้หมดสต็อก/ไม่รองรับบน Shopee Video — มาร์กข้ามอัตโนมัติเพื่อไม่ให้วนซ้ำ`,
+              );
+              break;
+            }
 
             if (postTry < maxPostAttempts && !this.automationState.stopRequested) {
               const retryNum = postTry;

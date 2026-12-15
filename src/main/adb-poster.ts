@@ -1119,6 +1119,8 @@ export async function publishShopeeVideoViaAdb(
           let importedNodes: UiNode[] = [];
           let hasProduct = false;
           let activeUrlForLog = safeUrl;
+          let verifiedImportAttempts = 0;
+          let shopeeRejectReason = '';
 
           // Up to 2 full import cycles:
           // Cycle 0: paste exact `safeUrl` atomically via ADB_INPUT_B64 / Clipboard Paste (ZERO spaces, exact case!)
@@ -1230,11 +1232,12 @@ export async function publishShopeeVideoViaAdb(
             const importBtn = await tapMatchingNode(
               adb,
               req.serial,
-              (n) => /^(นำเข้า|import)$/i.test(n.text.trim()),
+              (n) => /^(นำเข้า|import)(\s*\(\d+\))?$/i.test(n.text.trim()),
               3,
               2500,
             );
             if (importBtn) {
+              verifiedImportAttempts++;
               // Poll up to 9s for Shopee server to resolve the Affiliate link into a product card
               for (let waitImp = 0; waitImp < 6; waitImp++) {
                 importedNodes = await dumpUiNodes(adb, req.serial);
@@ -1243,6 +1246,14 @@ export async function publishShopeeVideoViaAdb(
                   !importedNodes.some((n) => /ไม่มีสินค้า/i.test(n.text)) &&
                   importedNodes.some((n) => /฿|ค่าคอม|ขายแล้ว/i.test(n.text));
                 if (hasProduct) break;
+                const errNode = importedNodes.find((n) =>
+                  /ลิงก์ไม่ถูกต้อง|ไม่พบสินค้า|สินค้าหมด|ไม่รองรับ|ไม่มีค่าคอม|ไม่สามารถเพิ่ม|ไม่สามารถนำเข้า|invalid|not eligible|out of stock|ไม่มีสินค้า/i.test(
+                    n.text,
+                  ),
+                );
+                if (errNode) {
+                  shopeeRejectReason = errNode.text.trim().slice(0, 72);
+                }
                 await sleep(1500);
               }
             }
@@ -1324,7 +1335,9 @@ export async function publishShopeeVideoViaAdb(
               affiliateFailReason = `กดเพิ่มสินค้าแล้วแต่ยังไม่กลับหน้าโพสต์ Shopee (${afterAddAct || 'unknown'})`;
             }
           } else {
-            affiliateFailReason = `Shopee ไม่พบ/นำเข้าสินค้าจากลิงก์ ${activeUrlForLog} ไม่สำเร็จหลังลอง 2 รอบ`;
+            const detail = shopeeRejectReason ? ` (${shopeeRejectReason})` : '';
+            const tag = verifiedImportAttempts >= 2 ? ' [UNAVAILABLE_ON_SHOPEE]' : '';
+            affiliateFailReason = `Shopee ไม่พบ/นำเข้าสินค้าจากลิงก์ ${activeUrlForLog} ไม่สำเร็จหลังลอง 2 รอบ${detail}${tag}`;
           }
         } else {
           affiliateFailReason = 'ไม่สามารถเปิดหน้ากรอกลิงก์สินค้า (🔗) ใน Shopee ได้';
