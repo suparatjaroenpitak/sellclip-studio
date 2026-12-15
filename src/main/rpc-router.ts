@@ -5,7 +5,12 @@ import {
   inferThaiCategory,
   parseImportedCatalogText,
 } from '@shared/product-pull';
-import { resolveStylePrompts } from '@shared/prompt-templates';
+import {
+  inferRealSellingPointsFromProduct,
+  resolveStylePrompts,
+  stripBakedTextInstructionsForAiModel,
+  trimAtWordBoundary,
+} from '@shared/prompt-templates';
 import type {
   AutomationConfig,
   AutomationRunSummary,
@@ -43,6 +48,7 @@ import {
   testLlmConnection,
 } from './llm';
 import {
+  burnDisplayTextOverlay,
   burnWatermarkOnVideo,
   extractPosterFrame,
   inspectSystemTools,
@@ -698,12 +704,14 @@ export class StudioRpcRouter {
                       exists.updatedAt = stamp;
                       incUpdated++;
                     } else {
+                      const inferredCat = inferThaiCategory(raw.name);
+                      const realPoints = inferRealSellingPointsFromProduct(raw.name, inferredCat).slice(0, 2);
                       d.products.unshift({
                         id: newId('prod'),
                         externalProductId: raw.externalProductId,
                         name: raw.name,
-                        shortName: raw.name.slice(0, 48),
-                        category: inferThaiCategory(raw.name),
+                        shortName: trimAtWordBoundary(raw.name, 46),
+                        category: inferredCat,
                         price: raw.price || 199,
                         commissionRate: raw.commissionRate || 8,
                         monthlySales: raw.monthlySales || 0,
@@ -711,11 +719,8 @@ export class StudioRpcRouter {
                         affiliateUrl: raw.affiliateUrl,
                         sourcePlatform: srcPlat,
                         accountId: acctId,
-                        description: `นำเข้าอัตโนมัติจากบัญชี ${acct.label} (${srcPlat.toUpperCase()})`,
-                        sellingPoints: [
-                          `ค่าคอม ${raw.commissionRate || 8}% • พร้อมลิงก์ Affiliate`,
-                          `ดึงตรงจากคลัง ${srcPlat.toUpperCase()}`,
-                        ],
+                        description: realPoints[0] || '',
+                        sellingPoints: realPoints,
                         images: raw.image ? [raw.image] : [],
                         mainImageIndex: 0,
                         favorite: false,
@@ -1011,17 +1016,19 @@ export class StudioRpcRouter {
           title = `${source.toUpperCase()} Product (${new URL(url).hostname})`;
         }
         const now = new Date().toISOString();
+        const inferredCat = inferThaiCategory(title);
+        const inferredPoints = inferRealSellingPointsFromProduct(title, inferredCat).slice(0, 2);
         const prod: ProductItem = {
           id: newId('prod'),
           name: title,
-          shortName: title.slice(0, 36),
-          category: 'Gadgets',
+          shortName: trimAtWordBoundary(title, 36),
+          category: inferredCat,
           price: Number(p.price || 199),
           commissionRate: Number(p.commissionRate || 12),
           affiliateUrl: url,
           sourcePlatform: source,
-          description: description || 'Imported from affiliate product link.',
-          sellingPoints: ['สินค้าคัดสรรพร้อมลิงก์ป้ายยา', 'เหมาะสำหรับทำคลิปสั้นรีวิว'],
+          description: description || inferredPoints[0] || '',
+          sellingPoints: inferredPoints,
           images: [],
           mainImageIndex: 0,
           favorite: false,
@@ -1344,6 +1351,7 @@ export class StudioRpcRouter {
               : null;
         const timeoutMinutes = Math.max(2, Math.min(20, Number(p.timeoutMinutes || 10)));
 
+        const explicitHookText = typeof p.hookText === 'string' && p.hookText.trim() ? p.hookText.trim() : '';
         const job: GenerationJob = {
           id: newId('gen'),
           productId: product?.id ?? null,
@@ -1368,7 +1376,7 @@ export class StudioRpcRouter {
           imagePrompt: typeof p.imagePrompt === 'string' ? p.imagePrompt : undefined,
           prompt: String(p.prompt || ''),
           script: String(p.script || ''),
-          hookText: String(p.hookText || product?.shortName || 'SellClip Promo'),
+          hookText: explicitHookText || (product?.shortName ? trimAtWordBoundary(product.shortName, 36) : 'SellClip Studio'),
           status: 'running',
           progress: 10,
           stageMessage: 'กำลังวิเคราะห์สินค้าและเขียน Prompt...',
@@ -1449,20 +1457,23 @@ export class StudioRpcRouter {
                 presenter,
                 aspectRatio: job.aspectRatio,
                 durationSec: job.durationSec,
-                customDisplayText: job.hookText || undefined,
+                customDisplayText: explicitHookText || undefined,
                 language: this.store.getState().settings.language,
               });
+              let finalDisplayText = resolvedBundle.displayText;
 
               // Expand any {{product}} / {{selling_point}} / {{display_text}} / {{presenter}} placeholders in custom prompts too!
               const interpolateCustom = (raw: string): string =>
                 sanitizeForAiMediaPrompt(
-                  raw
-                    .replaceAll('{{product}}', resolvedBundle.productName)
-                    .replaceAll('{{selling_point}}', resolvedBundle.sellingPoint)
-                    .replaceAll('{{display_text}}', resolvedBundle.displayText || resolvedBundle.productName.slice(0, 28))
-                    .replaceAll('{{presenter}}', presenter ? `${presenter.name} (${presenter.promptDescriptor})` : 'clean tabletop composition')
-                    .replaceAll('{{aspect_ratio}}', job.aspectRatio)
-                    .replaceAll('{{duration}}', String(job.durationSec)),
+                  stripBakedTextInstructionsForAiModel(
+                    raw
+                      .replaceAll('{{product}}', resolvedBundle.productName)
+                      .replaceAll('{{selling_point}}', resolvedBundle.sellingPoint)
+                      .replaceAll('{{display_text}}', resolvedBundle.displayText || trimAtWordBoundary(resolvedBundle.productName, 24))
+                      .replaceAll('{{presenter}}', presenter ? `${presenter.name} (${presenter.promptDescriptor})` : 'clean tabletop composition')
+                      .replaceAll('{{aspect_ratio}}', job.aspectRatio)
+                      .replaceAll('{{duration}}', String(job.durationSec)),
+                  ),
                 );
 
               if (imgPrompt) imgPrompt = interpolateCustom(imgPrompt);
@@ -1475,15 +1486,16 @@ export class StudioRpcRouter {
                   presenter,
                   style,
                   this.store.getState().settings.language,
-                  job.hookText || undefined,
+                  explicitHookText || undefined,
                 );
                 if (!vidPrompt) vidPrompt = drafted.prompt;
                 if (!imgPrompt) imgPrompt = drafted.imagePrompt || resolvedBundle.imagePrompt;
+                if (drafted.displayText) finalDisplayText = drafted.displayText;
                 updateJob({
                   imagePrompt: imgPrompt,
                   prompt: vidPrompt,
                   script: drafted.script,
-                  hookText: job.hookText || drafted.hookText,
+                  hookText: explicitHookText || drafted.hookText,
                 });
               }
 
@@ -1571,11 +1583,34 @@ export class StudioRpcRouter {
               const originalPath = result.videoFilePath;
               let appliedWmId: string | null = null;
 
+              // Overlay crisp, typo-free Thai headline via FFmpeg libass (HarfBuzz) instead of letting Meta.ai garble Thai text!
+              if (resolvedBundle.hasDisplayText && finalDisplayText) {
+                updateJob({
+                  currentStep: 4,
+                  progress: 96,
+                  stageMessage: `ขั้นตอน 4/4: กำลังวางข้อความหัวข้อคมชัดบนคลิป ("${finalDisplayText.slice(0, 28)}")...`,
+                  generatedImagePath: result.generatedImagePath,
+                });
+                try {
+                  const withHeadline = await burnDisplayTextOverlay(
+                    this.store,
+                    finalPath,
+                    finalDisplayText,
+                    vidId,
+                  );
+                  if (withHeadline?.filePath) {
+                    finalPath = withHeadline.filePath;
+                  }
+                } catch {
+                  // keep clean video if FFmpeg overlay unavailable
+                }
+              }
+
               if (watermark && watermarkPngPath) {
                 try {
                   const burned = await burnWatermarkOnVideo(
                     this.store,
-                    originalPath,
+                    finalPath,
                     watermark,
                     watermarkPngPath,
                     vidId,
@@ -1583,7 +1618,7 @@ export class StudioRpcRouter {
                   finalPath = burned.filePath;
                   appliedWmId = watermark.id;
                 } catch {
-                  // keep original if FFmpeg watermark fails
+                  // keep current clip if FFmpeg watermark fails
                 }
               }
 

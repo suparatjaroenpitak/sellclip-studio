@@ -6,6 +6,7 @@ import type {
   StylePreset,
   WatermarkPreset,
 } from './types';
+import { inferRealSellingPointsFromProduct, sanitizeForAiMediaPrompt } from './prompt-templates';
 
 export const THAI_FONT_CATALOG = [
   { id: 'IBM Plex Sans Thai', label: 'IBM Plex Sans Thai (Clean Modern)' },
@@ -30,13 +31,13 @@ export const DEFAULT_STYLES: StylePreset[] = [
     audioMode: 'talking',
     aspectRatio: '9:16',
     durationSec: 8,
-    description: 'มุมกล้องมือถือแบบครีเอเตอร์ใช้จริง แสงธรรมชาติอบอุ่น พร้อมข้อความหัวข้อคลีนๆ ด้านบน',
+    description: 'มุมกล้องมือถือแบบครีเอเตอร์ใช้จริง แสงธรรมชาติสมจริง ภาพคลีนไม่มีตัวหนังสือเพี้ยน + แถบข้อความคมชัด',
     displayTextTemplate: 'ใช้จริงแล้วชอบ • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} candid smartphone portrait shot on 26mm lens in a sunlit modern Thai apartment. {{presenter}} holds {{product}} naturally at chest level with exact original shape, label, and colors, warm natural window daylight, shallow depth of field, clean upper safe zone with subtle modern rounded pill headline reading "{{display_text}}", zero watermark.',
+      'Photorealistic vertical {{aspect_ratio}} candid smartphone photo shot on 26mm lens. {{presenter}} naturally showcasing {{product}} ({{scene_scale}}), genuine relaxed expression, warm natural window daylight, realistic skin and fabric textures, shallow depth of field, clean uncluttered upper negative space, strictly NO text, NO captions, NO banners, NO store signs, NO watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} authentic 2026 smartphone UGC vlog clip ({{duration}}s). Natural window light in a cozy Thai home. {{presenter}} holds {{product}} closer to lens to highlight {{selling_point}}, genuine calm smile, gentle handheld micro-movement, natural skin texture, crisp autofocus pull onto product details, clean minimal editorial floating text overlay reading "{{display_text}}" in upper safe zone.',
+      'Vertical {{aspect_ratio}} authentic realistic smartphone UGC video ({{duration}}s). {{presenter}} naturally presents {{product}} ({{scene_scale}}) highlighting {{selling_point}}, {{camera_motion}}, genuine relaxed human micro-expressions, true natural daylight and realistic physics. {{speech_cue}} Clean uncluttered upper space, strictly NO baked-in text, NO floating words, NO banners, NO watermark.',
     gradient: ['#0f766e', '#14b8a6'],
     badge: 'UGC',
     favorite: true,
@@ -51,13 +52,13 @@ export const DEFAULT_STYLES: StylePreset[] = [
     audioMode: 'voiceover',
     aspectRatio: '9:16',
     durationSec: 8,
-    description: 'มุม 45 องศาบนโต๊ะไม้ แกะกล่องโชว์ตัวสินค้าคมชัด พร้อมป้ายข้อความหัวข้อด้านบน',
-    displayTextTemplate: 'แกะกล่องดูชัดๆ ✨ {{product}}',
+    description: 'มุม 45 องศาแสงธรรมชาติ แกะโชว์ตัวสินค้าจริงคมชัดสมจริง + หัวข้อคมชัดไม่เพี้ยน',
+    displayTextTemplate: 'แกะดูของจริง • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} 45-degree tabletop unboxing frame on a clean warm oak desk. {{product}} freshly revealed from sleek packaging with exact original details and colors, soft diffused daylight, tactile shadows, crisp focus, clean upper negative space with modern minimal title reading "{{display_text}}", no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} 45-degree real-life first-look frame showcasing {{product}} ({{scene_scale}}) freshly unveiled with exact original finish and details, soft morning daylight, authentic shadows, crisp optical focus, clean upper negative space, strictly NO text, NO labels added, NO banners, NO watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} crisp tabletop unboxing showcase ({{duration}}s). Clean warm wooden desk with soft morning daylight, hands smoothly opening packaging to reveal {{product}} and turning it to highlight {{selling_point}}, fluid push-in camera glide, tactile ASMR clarity, clean minimal caption banner reading "{{display_text}}" in upper third.',
+      'Vertical {{aspect_ratio}} realistic tactile reveal showcase ({{duration}}s). Smooth natural motion unveiling {{product}} ({{scene_scale}}) and revealing key details of {{selling_point}}, {{camera_motion}}, crisp natural morning light and real material reflections. {{speech_cue}} Clean uncluttered upper space, strictly NO baked-in text, NO floating captions, NO watermark.',
     gradient: ['#0e7490', '#22d3ee'],
     badge: 'Unboxing',
     favorite: true,
@@ -72,13 +73,13 @@ export const DEFAULT_STYLES: StylePreset[] = [
     audioMode: 'talking',
     aspectRatio: '9:16',
     durationSec: 8,
-    description: 'จังหวะภาพเร็วทันสมัย ดึงดูดตั้งแต่ 3 วินาทีแรก พร้อมข้อความจุดขายบนจอแบบคลีน',
-    displayTextTemplate: 'ของมันต้องมี! {{product}}',
+    description: 'จังหวะภาพคมชัดสมจริง ดึงดูดตั้งแต่ 3 วิแรก ไร้งานภาพแข็งหรือข้อความเพี้ยน',
+    displayTextTemplate: 'ของมันต้องมี • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} high-clarity modern lifestyle hero shot. {{presenter}} presenting {{product}} prominently with exact original shape, label, and colors against a clean bright modern backdrop, crisp rim lighting, shallow bokeh, sleek bold-clean editorial display title reading "{{display_text}}" in top safe zone, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} sharp natural-light lifestyle hero shot. {{presenter}} presenting {{product}} ({{scene_scale}}) clearly with exact original shape and colors against a clean modern real-world backdrop, natural rim light, shallow bokeh, clean uncluttered upper negative space, strictly NO text, NO promotional badges, NO store signs, NO watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} fast-paced modern short-form lifestyle spotlight ({{duration}}s). Crisp studio daylight, smooth dynamic push-in and angle reveal of {{product}} showcasing {{selling_point}}. {{presenter}} demonstrates the product naturally with confident relaxed posture, sharp optical clarity, clean modern floating typography overlay reading "{{display_text}}" at top safe zone.',
+      'Vertical {{aspect_ratio}} crisp modern short-form lifestyle spotlight ({{duration}}s). Dynamic smooth reveal of {{product}} ({{scene_scale}}) showcasing {{selling_point}}. {{presenter}} demonstrates naturally with confident relaxed posture, {{camera_motion}}, true daylight clarity. {{speech_cue}} Clean upper space, strictly NO baked-in text, NO banners, NO logos, NO watermark.',
     gradient: ['#b45309', '#f59e0b'],
     badge: 'Viral Hook',
     favorite: true,
@@ -93,13 +94,13 @@ export const DEFAULT_STYLES: StylePreset[] = [
     audioMode: 'voiceover',
     aspectRatio: '9:16',
     durationSec: 8,
-    description: 'โชว์ผลลัพธ์การใช้งานจริงแบบเห็นความต่างชัด พร้อมข้อความสรุปจุดเด่นบนภาพ',
-    displayTextTemplate: 'เทียบให้เห็นชัด • {{product}}',
+    description: 'โชว์ผลลัพธ์การใช้งานจริงในชีวิตประจำวัน แสงธรรมชาติสมจริง',
+    displayTextTemplate: 'ใช้จริงเห็นชัด • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} bright lifestyle demonstration frame featuring {{product}} in real everyday use with exact original design and colors, clean natural daylight, crisp visual clarity highlighting {{selling_point}}, modern minimal top label reading "{{display_text}}", no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} bright real-life demonstration frame featuring {{product}} ({{scene_scale}}) in authentic everyday use with exact original design and colors, natural daylight, crisp clarity highlighting {{selling_point}}, clean upper space, strictly NO text, NO split labels, NO watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} clean transformation demonstration video ({{duration}}s). Smooth visual transition from everyday problem to effortless use of {{product}} highlighting {{selling_point}}, visibly neat and polished outcome, realistic natural daylight, steady handheld camera, subtle clean callout text reading "{{display_text}}" in upper safe zone.',
+      'Vertical {{aspect_ratio}} authentic real-life demonstration video ({{duration}}s). Smooth natural progression showing effortless everyday use of {{product}} ({{scene_scale}}) highlighting {{selling_point}}, neat realistic outcome, true natural daylight, {{camera_motion}}. {{speech_cue}} Clean uncluttered upper space, strictly NO baked-in text, NO floating words, NO watermark.',
     gradient: ['#047857', '#34d399'],
     badge: 'Proof',
     favorite: false,
@@ -114,13 +115,13 @@ export const DEFAULT_STYLES: StylePreset[] = [
     audioMode: 'voiceover',
     aspectRatio: '9:16',
     durationSec: 8,
-    description: 'สตูดิโอมินิมอลแสงนุ่มระดับไฮเอนด์ หมุนกล้องช้าๆ โชว์ดีไซน์ พร้อมตัวอักษรเรียบหรู',
-    displayTextTemplate: '{{product}} • ดีไซน์พรีเมียม',
+    description: 'สตูดิโอมินิมอลแสงนุ่มระดับไฮเอนด์ สัดส่วนสินค้าสมจริง หมุนกล้องช้าๆ คมกริบ',
+    displayTextTemplate: '{{product}} • งานสวยพรีเมียม',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} luxury minimalist studio product hero photo. {{product}} centered on a matte travertine stone plinth with exact original silhouette, texture, and label, soft diffused cyclorama rim lighting, subtle glass reflection, refined editorial typography in upper space reading "{{display_text}}", zero watermark.',
+      'Photorealistic vertical {{aspect_ratio}} luxury minimalist editorial showcase of {{product}} ({{scene_scale}}) with exact original silhouette, materials, and natural proportions, soft architectural sunlight and gentle rim glow, clean neutral modern backdrop, generous uncluttered upper space, strictly NO text, NO graphic overlays, NO watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} cinematic minimalist studio showcase ({{duration}}s). {{product}} resting on matte stone pedestal, soft architectural sunlight and gentle rim glow, smooth slow orbital camera glide highlighting {{selling_point}}, ultra-clean neutral studio backdrop, refined modern minimal title overlay reading "{{display_text}}" in upper safe zone.',
+      'Vertical {{aspect_ratio}} cinematic minimalist editorial film ({{duration}}s). {{product}} ({{scene_scale}}) bathed in soft architectural sunlight and gentle natural reflections, smooth slow orbital camera glide highlighting {{selling_point}}, ultra-clean realistic environment. {{speech_cue}} Clean upper space, strictly NO baked-in text, NO captions, NO logos, NO watermark.',
     gradient: ['#334155', '#64748b'],
     badge: 'Studio',
     favorite: false,
@@ -135,13 +136,13 @@ export const DEFAULT_STYLES: StylePreset[] = [
     audioMode: 'silent',
     aspectRatio: '9:16',
     durationSec: 8,
-    description: 'เลนส์มาโครโฟกัสพื้นผิว วัสดุ และดีเทลงานประกอบแบบคมกริบ พร้อมข้อความสั้นมินิมอล',
+    description: 'เลนส์มาโครโฟกัสพื้นผิว วัสดุ และงานประกอบจริงแบบคมกริบ ไร้เสียงพูดรบกวน',
     displayTextTemplate: 'ดีเทลชัดทุกมุม • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} 90mm cinema macro close-up frame of {{product}} showing authentic surface texture, fine details, and original colors, creamy shallow bokeh, natural specular highlights, crisp light falloff, subtle clean caption reading "{{display_text}}" at top margin, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} 90mm cinema macro close-up frame of {{product}} ({{scene_scale}}) showing authentic surface texture, fine craftsmanship, and original colors, creamy shallow bokeh, natural light falloff, clean upper margin, strictly NO text, NO captions, NO watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} cinema macro lens film ({{duration}}s). Silky slow horizontal glide across surface texture, edges, and fine craftsmanship of {{product}} showcasing {{selling_point}}, natural studio light reflections, creamy shallow depth of field, clean minimal floating text reading "{{display_text}}" in upper safe zone.',
+      'Vertical {{aspect_ratio}} cinema macro lens film ({{duration}}s). Silky slow glide across real surface textures, edges, and fine build quality of {{product}} ({{scene_scale}}) showcasing {{selling_point}}, natural light reflections, creamy shallow depth of field. {{speech_cue}} Clean uncluttered upper space, strictly NO baked-in text, NO floating words, NO watermark.',
     gradient: ['#1e3a8a', '#3b82f6'],
     badge: 'Macro',
     favorite: false,
@@ -151,18 +152,18 @@ export const DEFAULT_STYLES: StylePreset[] = [
     id: 'st-bedroom-minimal',
     emoji: '🛋️',
     name: 'Aesthetic Cozy Room',
-    nameTh: 'มุมห้องนอนมินิมอลคุมโทน',
+    nameTh: 'มุมห้องมินิมอลคุมโทน',
     category: 'ugc',
     audioMode: 'voiceover',
     aspectRatio: '9:16',
     durationSec: 8,
-    description: 'โทนห้องครีม-ไม้เกาหลี มินิมอลละมุนตา เหมาะกับของแต่งบ้าน บิวตี้ และแกดเจ็ต',
-    displayTextTemplate: 'มุมโปรดที่ต้องมี 🤍 {{product}}',
+    description: 'โทนอบอุ่นมินิมอลแสงแดดเช้าสมจริง สบายตา เหมาะกับของแต่งบ้าน บิวตี้ และแกดเจ็ต',
+    displayTextTemplate: 'มุมโปรดที่ต้องมี • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} sunlit Korean-minimalist Thai bedroom corner with warm cream linens and light oak furniture. {{presenter}} gently holds or places {{product}} with exact original colors and shape, golden morning window shadows, cozy aesthetic color grading, clean soft typography reading "{{display_text}}" in upper safe zone, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} sunlit minimalist contemporary Thai home interior with warm cream tones and natural oak accents. {{presenter}} naturally showcasing {{product}} ({{scene_scale}}) with exact original colors and shape, golden morning window shadows, cozy filmic color grading, clean uncluttered upper space, strictly NO text, NO banners, NO watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} serene sunlit minimalist room clip ({{duration}}s). Cream linen textures, warm oak table, soft morning sunbeams, {{presenter}} gently picks up and demonstrates {{product}} highlighting {{selling_point}}, calm natural movement, soft cinematic color grading, clean aesthetic display text reading "{{display_text}}" at top.',
+      'Vertical {{aspect_ratio}} serene sunlit minimalist interior clip ({{duration}}s). Warm natural textures, soft morning sunbeams, {{presenter}} naturally demonstrates {{product}} ({{scene_scale}}) highlighting {{selling_point}}, calm authentic movement, {{camera_motion}}. {{speech_cue}} Clean upper space, strictly NO baked-in text, NO captions, NO watermark.',
     gradient: ['#92400e', '#d97706'],
     badge: 'Aesthetic',
     favorite: false,
@@ -177,13 +178,13 @@ export const DEFAULT_STYLES: StylePreset[] = [
     audioMode: 'talking',
     aspectRatio: '9:16',
     durationSec: 8,
-    description: 'ลุคบุ๊กลองชุด/ไอเทมแฟชั่นหน้ากระจก เห็นทรงผ้าและสัดส่วนชัด พร้อมหัวข้อแฟชั่นคลีนๆ',
-    displayTextTemplate: 'OOTD ลุควันนี้ ✨ {{product}}',
+    description: 'ลุคบุ๊กลองชุด/ไอเทมแฟชั่นหน้ากระจก แสงธรรมชาติเห็นทรงผ้าและสัดส่วนชัด',
+    displayTextTemplate: 'ลุควันนี้ • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} modern full-body lookbook frame in a bright minimalist dressing room with tall arched mirror. {{presenter}} wearing or styling {{product}} with exact original cut, fabric texture, and colors, crisp natural daylight, clean editorial fashion title reading "{{display_text}}" in upper negative space, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} modern full-body lookbook frame in a bright airy dressing room with tall mirror. {{presenter}} wearing or styling {{product}} ({{scene_scale}}) with exact original cut, fabric texture, and colors, crisp natural daylight, clean upper space, strictly NO text, NO fashion labels, NO watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} effortless fashion lookbook video ({{duration}}s). Bright airy dressing corner, {{presenter}} wears and styles {{product}}, turns smoothly to showcase fabric drape, fit, and {{selling_point}}, realistic fabric motion, crisp daylight clarity, clean modern fashion label reading "{{display_text}}" at upper safe zone.',
+      'Vertical {{aspect_ratio}} effortless realistic fashion lookbook video ({{duration}}s). Bright airy room, {{presenter}} wears and styles {{product}} ({{scene_scale}}), turns smoothly to showcase real fabric drape, fit, and {{selling_point}}, natural movement, crisp daylight clarity. {{speech_cue}} Clean uncluttered upper space, strictly NO baked-in text, NO watermark.',
     gradient: ['#831843', '#ec4899'],
     badge: 'Fashion',
     favorite: false,
@@ -193,18 +194,18 @@ export const DEFAULT_STYLES: StylePreset[] = [
     id: 'st-silent-hands',
     emoji: '🤲',
     name: 'Silent ASMR Hands Demo',
-    nameTh: 'มือสาธิตไร้เสียงพูด (ASMR)',
+    nameTh: 'สาธิตไร้เสียงพูด (ASMR)',
     category: 'silent',
     audioMode: 'silent',
     aspectRatio: '9:16',
     durationSec: 8,
-    description: 'โฟกัสมือสาธิตการใช้งานจริงแบบไม่เห็นหน้า คมชัดสบายตา พร้อมป้ายข้อความสรุปจุดเด่น',
+    description: 'โฟกัสการใช้งานจริงแบบ ASMR ไม่เห็นหน้า ไม่พูดขายของ คมชัดสบายตา',
     displayTextTemplate: 'ใช้งานง่ายมาก • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} faceless hands-only tabletop frame on a clean neutral linen desk mat. Graceful creator hands holding and demonstrating {{product}} with exact original shape, label, and colors, bright soft natural side lighting, crisp focus, clean minimal callout text reading "{{display_text}}" in top safe zone, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} faceless close-up real-life frame demonstrating {{product}} ({{scene_scale}}) with exact original shape, details, and colors, natural graceful human hands interacting realistically, bright soft natural side lighting, crisp focus, clean upper space, strictly NO text, NO captions, NO watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} faceless ASMR hands-only product demonstration ({{duration}}s). Clean neutral tabletop mat, calm deliberate hands operating and rotating {{product}} to show {{selling_point}}, satisfying tactile motion, bright diffused natural lighting, steady crisp focus, clean minimal floating text reading "{{display_text}}" in upper safe zone.',
+      'Vertical {{aspect_ratio}} faceless ASMR realistic demonstration ({{duration}}s). Calm natural hands interacting with {{product}} ({{scene_scale}}) to show {{selling_point}}, satisfying realistic motion, bright diffused natural daylight, steady crisp focus. {{speech_cue}} Clean upper space, strictly NO baked-in text, NO floating words, NO watermark.',
     gradient: ['#115e59', '#2dd4bf'],
     badge: 'Faceless',
     favorite: true,
@@ -219,13 +220,13 @@ export const DEFAULT_STYLES: StylePreset[] = [
     audioMode: 'silent',
     aspectRatio: '9:16',
     durationSec: 8,
-    description: 'มุมท็อป 90 องศาจัดองค์ประกอบพร็อพมินิมอล ซูมเข้าช้าๆ พร้อมข้อความหัวข้อเรียบสวย',
-    displayTextTemplate: 'ไอเทมคู่โต๊ะ • {{product}}',
+    description: 'มุมท็อปจัดพร็อพมินิมอลสมจริง ซูมเข้าช้าๆ แสงแดดธรรมชาติไร้เสียงพูด',
+    displayTextTemplate: 'ไอเทมน่าใช้ • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} overhead 90-degree flatlay composition of {{product}} with exact original colors and details, neatly arranged on a warm stone desk with subtle botanical shadows and minimal everyday props, clean upper area with crisp editorial text reading "{{display_text}}", no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} refined editorial showcase of {{product}} ({{scene_scale}}) with exact original colors and details, styled with minimal real everyday props and subtle natural botanical shadows, clean uncluttered upper space, strictly NO text, NO banners, NO watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} overhead 90-degree flatlay film ({{duration}}s). {{product}} styled with curated minimal everyday props, soft shifting morning window shadows, silky slow push-in zoom highlighting {{selling_point}}, crisp focus across the frame, clean modern display text reading "{{display_text}}" at top safe zone.',
+      'Vertical {{aspect_ratio}} serene editorial showcase film ({{duration}}s). {{product}} ({{scene_scale}}) styled with curated minimal everyday props, soft shifting morning window shadows, silky slow push-in zoom highlighting {{selling_point}}, crisp natural focus. {{speech_cue}} Clean uncluttered upper space, strictly NO baked-in text, NO watermark.',
     gradient: ['#3f6212', '#84cc16'],
     badge: 'Flatlay',
     favorite: false,
@@ -240,13 +241,13 @@ export const DEFAULT_STYLES: StylePreset[] = [
     audioMode: 'talking',
     aspectRatio: '9:16',
     durationSec: 8,
-    description: 'บรรยากาศไลฟ์สไตล์นอกบ้าน/คาเฟ่/ตลาดยุคใหม่ แสงสวยเป็นธรรมชาติ เหมาะกับอาหารและของใช้พกพา',
-    displayTextTemplate: 'พกติดตัวทุกวัน • {{product}}',
+    description: 'บรรยากาศนอกบ้าน/คาเฟ่/ถนนเมืองไทยแสงธรรมชาติสมจริง ไม่ดูขายของ',
+    displayTextTemplate: 'พกใช้ได้ทุกวัน • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} vibrant Thai daytime outdoor lifestyle scene. {{presenter}} holds up {{product}} clearly with exact original shape, packaging, and colors against a softly blurred lively street cafe backdrop, warm natural sunlight, crisp front fill, clean floating headline reading "{{display_text}}" in top safe zone, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} candid daytime Thai outdoor lifestyle photo. {{presenter}} naturally showcasing {{product}} ({{scene_scale}}) with exact original shape and colors against a softly blurred modern Thai street cafe backdrop, warm natural sunlight, clean upper space, strictly NO text, NO shop signs with readable letters, NO store logos, NO watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} lively daytime Thai lifestyle vlog clip ({{duration}}s). {{presenter}} naturally showcases {{product}} outdoors while highlighting {{selling_point}}, shallow background bokeh of modern street cafe, warm natural sunlight, smooth handheld framing, clean modern overlay text reading "{{display_text}}" at top safe zone.',
+      'Vertical {{aspect_ratio}} lively authentic daytime Thai lifestyle vlog clip ({{duration}}s). {{presenter}} naturally showcases {{product}} ({{scene_scale}}) outdoors while highlighting {{selling_point}}, soft background bokeh of modern cafe street, warm natural sunlight, {{camera_motion}}. {{speech_cue}} Clean uncluttered upper space, strictly NO baked-in text, NO store banners, NO watermark.',
     gradient: ['#9a3412', '#fb923c'],
     badge: 'Lifestyle',
     favorite: false,
@@ -254,20 +255,20 @@ export const DEFAULT_STYLES: StylePreset[] = [
   },
   {
     id: 'st-factory-direct',
-    emoji: '🏭',
+    emoji: '🔍',
     name: 'Quality Check Showcase',
     nameTh: 'เช็กงานจริง คัดคุณภาพชัดๆ',
     category: 'promo',
     audioMode: 'talking',
     aspectRatio: '9:16',
     durationSec: 8,
-    description: 'โชว์งานประกอบและเช็กคุณภาพสินค้าแบบโปร่งใส น่าเชื่อถือ พร้อมข้อความเน้นคุณภาพบนคลิป',
-    displayTextTemplate: 'เช็กงานจริง คุ้มมาก • {{product}}',
+    description: 'ซูมเช็กงานประกอบและคุณภาพวัสดุจริงอย่างเป็นธรรมชาติ น่าเชื่อถือ (ไม่พูดเรื่องคลังสินค้า)',
+    displayTextTemplate: 'เช็กงานจริง • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} bright modern studio workshop frame. {{presenter}} carefully inspecting {{product}} with exact original design, finish, and colors beside neat organized shelves, clean overhead daylight, trustworthy editorial tone, crisp top display badge reading "{{display_text}}", no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} crisp bright natural-light close inspection frame. {{presenter}} carefully checking the real build quality and finish of {{product}} ({{scene_scale}}) with exact original design and colors, clean modern studio space, honest editorial tone, clean upper space, strictly NO text, NO signs, NO banners, NO watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} trustworthy quality-inspection showcase ({{duration}}s). Bright clean studio stockroom, {{presenter}} checks build details and demonstrates {{product}} highlighting {{selling_point}}, steady crisp focus, authentic reassuring delivery, clean minimal floating text reading "{{display_text}}" in upper safe zone.',
+      'Vertical {{aspect_ratio}} trustworthy real-world quality check clip ({{duration}}s). Bright clean modern setting, {{presenter}} inspects build details and demonstrates {{product}} ({{scene_scale}}) highlighting {{selling_point}}, steady crisp focus, relaxed authentic human delivery. {{speech_cue}} Clean uncluttered upper space, strictly NO baked-in text, NO banners, NO watermark.',
     gradient: ['#1e293b', '#475569'],
     badge: 'Quality',
     favorite: false,
@@ -282,13 +283,13 @@ export const DEFAULT_STYLES: StylePreset[] = [
     audioMode: 'talking',
     aspectRatio: '9:16',
     durationSec: 8,
-    description: 'POV นั่งโต๊ะคาเฟ่คุยกับเพื่อนแบบเป็นธรรมชาติ ไม่ดูขายของ พร้อมข้อความชวนดูสั้นๆ',
-    displayTextTemplate: 'เพื่อนถามเยอะมาก! {{product}}',
+    description: 'POV คุยกับเพื่อนแบบเป็นธรรมชาติ ไม่ดูโฆษณา เสียงพูดเป็นกันเองสมจริง',
+    displayTextTemplate: 'เพื่อนถามเยอะมาก • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} cozy Thai specialty cafe table POV. {{presenter}} sits naturally across a warm wooden table holding {{product}} with exact original details and colors beside an iced latte, soft window daylight, genuine relaxed expression, clean top caption reading "{{display_text}}", no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} candid warm Thai lifestyle POV frame. {{presenter}} naturally sharing {{product}} ({{scene_scale}}) with exact original details and colors in soft afternoon window light, genuine relaxed expression, organic color tones, clean upper space, strictly NO text, NO captions, NO watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} warm casual Thai cafe table POV clip ({{duration}}s). {{presenter}} leans in naturally across the table while demonstrating {{product}} and highlighting {{selling_point}}, soft afternoon window light, organic friendly vibe, subtle handheld camera sway, clean minimal display text reading "{{display_text}}" in upper safe zone.',
+      'Vertical {{aspect_ratio}} warm casual Thai friend-chat POV clip ({{duration}}s). {{presenter}} naturally shares and demonstrates {{product}} ({{scene_scale}}) highlighting {{selling_point}}, soft afternoon window light, organic friendly vibe, {{camera_motion}}. {{speech_cue}} Clean uncluttered upper space, strictly NO baked-in text, NO floating words, NO watermark.',
     gradient: ['#065f46', '#10b981'],
     badge: 'Friendly',
     favorite: false,
@@ -303,13 +304,13 @@ export const DEFAULT_STYLES: StylePreset[] = [
     audioMode: 'talking',
     aspectRatio: '9:16',
     durationSec: 8,
-    description: 'จัดเฟรมเว้นพื้นที่บน-ล่างชัดเป๊ะ ออกแบบมาเพื่อโชว์ข้อความหัวข้อและจุดเด่นให้อ่านง่ายที่สุด',
-    displayTextTemplate: '{{product}} • จุดเด่นครบ!',
+    description: 'จัดเฟรมเว้นพื้นที่ด้านบนเป๊ะสำหรับวางแถบข้อความหัวข้อภาษาไทยคมชัดด้วย FFmpeg ไม่เพี้ยน 100%',
+    displayTextTemplate: '{{product}} • จุดเด่นครบ',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} crisp studio creator portrait composed with generous clean upper and lower typography safe zones. {{presenter}} showcases {{product}} centered at chest height with exact original shape, label, and colors, clean bright softbox lighting, prominent crisp modern Thai/English headline reading "{{display_text}}" in upper safe zone, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} crisp modern creator portrait composed with generous clean unobstructed upper negative space. {{presenter}} showcases {{product}} ({{scene_scale}}) clearly with exact original shape and colors, clean bright soft daylight, strictly NO text, NO words, NO logos, NO watermark anywhere in the frame.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} modern high-clarity vertical showcase ({{duration}}s) framed specifically with clean upper and lower safe zones for readable display typography. {{presenter}} presents {{product}} steadily at chest height demonstrating {{selling_point}}, crisp studio daylight, prominent clean modern title overlay reading "{{display_text}}" at top safe zone.',
+      'Vertical {{aspect_ratio}} clean high-clarity vertical showcase ({{duration}}s) framed with generous uncluttered upper negative space. {{presenter}} presents {{product}} ({{scene_scale}}) steadily demonstrating {{selling_point}}, crisp natural daylight, {{camera_motion}}. {{speech_cue}} Strictly NO baked-in text, NO floating letters, NO banners, NO watermark.',
     gradient: ['#4c1d95', '#8b5cf6'],
     badge: 'Headline',
     favorite: true,
@@ -937,10 +938,25 @@ export function migrateStudioDatabase(
         prod.affiliateUrl !== 'https://www.lazada.co.th' &&
         prod.affiliateUrl !== 'https://www.facebook.com' &&
         !prod.affiliateUrl.includes('example.com');
+      // Strip legacy internal marketplace boilerplate ("ดึงตรงจากคลัง SHOPEE", "ค่าคอม ... • พร้อมลิงก์ Affiliate")
+      // out of existing products' sellingPoints so prompts & scripts stay 100% realistic!
+      const cleanedPoints = (Array.isArray(prod.sellingPoints) ? prod.sellingPoints : [])
+        .map((sp) => sanitizeForAiMediaPrompt(sp))
+        .filter((sp) => sp.length >= 6);
+      const finalPoints =
+        cleanedPoints.length > 0
+          ? cleanedPoints
+          : inferRealSellingPointsFromProduct(prod.name || '', prod.category || '').slice(0, 2);
+      const rawDesc = prod.description || matched?.description || '';
+      const cleanDesc = /^(นำเข้าอัตโนมัติจาก|imported from)/i.test(rawDesc.trim())
+        ? finalPoints[0] || ''
+        : rawDesc;
+
       return {
         ...prod,
         externalProductId: prod.externalProductId || matched?.externalProductId || prod.id,
-        description: prod.description || matched?.description || '',
+        description: cleanDesc,
+        sellingPoints: finalPoints,
         soldLabel: prod.soldLabel || matched?.soldLabel || '',
         monthlySales: prod.monthlySales ?? matched?.monthlySales ?? 0,
         affiliateUrl: hasValidLink
@@ -956,7 +972,7 @@ export function migrateStudioDatabase(
     },
   );
 
-  // Auto-upgrade built-in style presets to latest 2026 prompt & display-text templates
+  // Auto-upgrade built-in style presets to latest realistic 2026 prompt & display-text templates
   // while preserving user's favorite toggles and all custom user-created styles!
   const oldStyles = Array.isArray(parsed.styles) ? parsed.styles : [];
   const oldStylesById = new Map(oldStyles.map((s) => [s.id, s]));
@@ -976,7 +992,7 @@ export function migrateStudioDatabase(
   return {
     ...defaults,
     ...parsed,
-    version: 3,
+    version: 4,
     styles: mergedStyles,
     market: mergedMarket,
     products: mergedProducts,

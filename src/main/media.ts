@@ -447,6 +447,153 @@ export async function burnWatermarkOnVideo(
   return { filePath: outPath, posterPath, info };
 }
 
+function formatAssTime(sec: number): string {
+  const safe = Math.max(0, sec);
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = Math.floor(safe % 60);
+  const cs = Math.floor((safe - Math.floor(safe)) * 100);
+  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
+
+function escapeAssText(raw: string): string {
+  return String(raw || '')
+    .replace(/\\/g, '')
+    .replace(/\{/g, '(')
+    .replace(/\}/g, ')')
+    .replace(/\r?\n/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function wrapDisplayHeadlineForAss(text: string): string {
+  const clean = escapeAssText(text);
+  if (clean.length <= 22) return clean;
+  // Split neatly on bullet "•" or space near the middle so 2 balanced lines sit centered in the safe zone
+  const bulletIdx = clean.indexOf('•');
+  if (bulletIdx >= 4 && bulletIdx <= clean.length - 5) {
+    const left = clean.slice(0, bulletIdx).trim();
+    const right = clean.slice(bulletIdx + 1).trim();
+    if (left && right) return `${left}\\N${right}`;
+  }
+  const mid = Math.floor(clean.length / 2);
+  let bestSpace = -1;
+  let bestDist = 999;
+  for (let i = 0; i < clean.length; i++) {
+    if (clean[i] === ' ') {
+      const dist = Math.abs(i - mid);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestSpace = i;
+      }
+    }
+  }
+  if (bestSpace >= 6 && bestSpace <= clean.length - 6) {
+    return `${clean.slice(0, bestSpace).trim()}\\N${clean.slice(bestSpace + 1).trim()}`;
+  }
+  return clean;
+}
+
+/**
+ * Burns crisp, typo-free, HarfBuzz-shaped Thai/English headline typography onto a finished video
+ * using FFmpeg `libass` (`Leelawadee UI` bold in upper safe zone with subtle dark translucent pill)
+ * so Meta.ai never has to bake garbled Thai text into video pixels!
+ */
+export async function burnDisplayTextOverlay(
+  store: StudioStore,
+  sourceVideoPath: string,
+  displayText: string,
+  outputId: string,
+): Promise<{ filePath: string; info: VideoProbeInfo } | null> {
+  const cleanText = escapeAssText(displayText);
+  if (!cleanText || !fs.existsSync(sourceVideoPath)) return null;
+
+  const tools = await inspectSystemTools(store);
+  if (!tools.ffmpegPath) return null;
+
+  const probe = await probeVideo(store, sourceVideoPath);
+  const w = probe.width || 720;
+  const h = probe.height || 1280;
+  const dur = Math.max(2, probe.durationSec || 8);
+
+  const isPortrait = h >= w;
+  const playResX = isPortrait ? 720 : 1280;
+  const playResY = isPortrait ? 1280 : 720;
+  const fontSize = isPortrait ? 36 : 40;
+  const marginV = isPortrait ? 78 : 48;
+  const marginH = isPortrait ? 44 : 84;
+  const wrapped = wrapDisplayHeadlineForAss(cleanText);
+
+  const assLines = [
+    '[Script Info]',
+    'ScriptType: v4.00+',
+    `PlayResX: ${playResX}`,
+    `PlayResY: ${playResY}`,
+    'ScaledBorderAndShadow: yes',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    `Style: Headline,Leelawadee UI,${fontSize},&H00FFFFFF,&H00FFFFFF,&H5A0F172A,&H5A0F172A,-1,0,0,0,100,100,0.4,0,3,10,0,8,${marginH},${marginH},${marginV},1`,
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+    `Dialogue: 0,${formatAssTime(0.2)},${formatAssTime(Math.max(1.5, dur - 0.15))},Headline,,0,0,0,,{\\fad(260,220)}${wrapped}`,
+    '',
+  ].join('\r\n');
+
+  const tempDir = store.getMediaDir('temp');
+  const assFileName = `headline_${outputId.replace(/[^a-zA-Z0-9_-]/g, '')}_${Date.now()}.ass`;
+  const assFullPath = path.join(tempDir, assFileName);
+  const outPath = path.join(store.getMediaDir('videos'), `${outputId}_txt_${Date.now()}.mp4`);
+
+  fs.writeFileSync(assFullPath, `\uFEFF${assLines}`, 'utf-8');
+  try {
+    // Run FFmpeg with cwd=tempDir + bare ASCII filename so libass never trips on Windows drive colons or non-ASCII paths!
+    await execFileAsync(
+      tools.ffmpegPath,
+      [
+        '-y',
+        '-i',
+        sourceVideoPath,
+        '-vf',
+        `ass=${assFileName}`,
+        '-map',
+        '0:v:0',
+        '-map',
+        '0:a?',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '20',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'copy',
+        '-movflags',
+        '+faststart',
+        outPath,
+      ],
+      { cwd: tempDir, windowsHide: true, timeout: 120_000, maxBuffer: 16 * 1024 * 1024 },
+    );
+
+    if (fs.existsSync(outPath) && fs.statSync(outPath).size >= 15_000) {
+      const info = await probeVideo(store, outPath);
+      return { filePath: outPath, info };
+    }
+  } catch (err) {
+    console.warn('[SellClip Media] burnDisplayTextOverlay skipped:', err instanceof Error ? err.message : String(err));
+  } finally {
+    try {
+      if (fs.existsSync(assFullPath)) fs.unlinkSync(assFullPath);
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
 /**
  * Renders an edited video with trim, speed, optional Canvas-rendered subtitle/hook PNG overlays,
  * and mixed synthesized SFX cues via pure FFmpeg (no proprietary Remotion license required!).

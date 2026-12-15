@@ -8,8 +8,11 @@ import type {
 } from '@shared/types';
 import {
   cleanDisplayTextForVideo,
+  extractCleanSellingPoint,
   resolveStylePrompts,
   sanitizeForAiMediaPrompt,
+  stripBakedTextInstructionsForAiModel,
+  trimAtWordBoundary,
 } from '@shared/prompt-templates';
 
 export { sanitizeForAiMediaPrompt };
@@ -208,27 +211,28 @@ export async function generateCreativePromptAndScript(
 
   const fallbackHook = resolved.displayText || (
     language === 'th'
-      ? `ของมันต้องมี! ${productName.slice(0, 28)}`
-      : `Must-Have Find: ${productName.slice(0, 28)}`
+      ? `ใช้จริงแล้วชอบ • ${trimAtWordBoundary(productName, 24)}`
+      : `Real Pick • ${trimAtWordBoundary(productName, 24)}`
   );
 
+  const scriptOpenersTh = [
+    `[0-2วิ Hook] ${fallbackHook}\n[2-5วิ จุดเด่น] ลองใช้จริงแล้วชอบตรงที่${points}\n[5-8วิ สรุป] ใครกำลังหาอยู่ ลองดูตัวนี้เป็นตัวเลือกได้เลยครับ`,
+    `[0-2วิ Hook] พามาดูของจริง ${trimAtWordBoundary(productName, 26)}\n[2-5วิ จุดเด่น] ดีเทลสวยและ${points}\n[5-8วิ สรุป] หยิบใช้จริงในชีวิตประจำวันคือตอบโจทย์มาก`,
+    `[0-2วิ Hook] ตัวนี้คืออีกชิ้นที่ใช้บ่อยมาก\n[2-5วิ จุดเด่น] จุดที่ประทับใจเลยคือ${points}\n[5-8วิ สรุป] คุ้มค่า น่าลองหามาติดไว้ใช้งานครับ`,
+  ];
   const fallbackScript =
     language === 'th'
-      ? [
-          `[0-2วิ Hook] ${fallbackHook}`,
-          `[2-5วิ จุดเด่น] ${points} ใช้งานจริงคือตอบโจทย์มาก`,
-          `[5-8วิ CTA] ราคาแค่ ${product?.price ? `${product.price} บาท` : 'หลักร้อย'} กดดูรายละเอียดเพิ่มเติมที่ตะกร้าซ้ายล่างได้เลย!`,
-        ].join('\n')
+      ? scriptOpenersTh[Math.floor(Math.random() * scriptOpenersTh.length)]
       : [
           `[0-2s Hook] ${fallbackHook}`,
           `[2-5s Value] ${points}`,
-          `[5-8s CTA] Tap below to check out the full details!`,
+          `[5-8s Wrap] Clean everyday upgrade worth checking out.`,
         ].join('\n');
 
   try {
     const raw = await callLlmText(
       config,
-      'You are an expert 2026 short-form vertical lifestyle video director. Return strictly valid JSON with keys: "hookText" (short clean on-screen display title <= 36 chars, NO commission/affiliate/clickbait words), "imagePrompt" (photorealistic 9:16 still frame prompt with clean upper typography safe zone showing the display title), "prompt" (cinematic English video prompt for Meta.ai / Veo with natural motion and clean minimal floating typography overlay reading the display title, strictly NO affiliate/commission/commercial ad phrasing), and "script" (short 8-second voiceover script with timing cues).',
+      'You are an expert 2026 short-form vertical lifestyle video director. Return strictly valid JSON with keys: "hookText" (short natural word-safe display headline <= 30 chars, NO marketplace/warehouse/commission/affiliate words), "imagePrompt" (hyper-realistic 9:16 photo prompt keeping true physical scale of the product with uncluttered upper negative space and strictly NO baked-in text, NO captions, NO banners, NO store logos), "prompt" (realistic cinematic English video prompt for Meta.ai / Veo with authentic natural motion, true product scale, fresh conversational Thai voiceover or ambient audio matching the style, strictly NO baked-in text, NO floating words, NO marketplace/warehouse/affiliate phrasing), and "script" (short natural 8-second everyday voiceover script with timing cues).',
       `Product: ${productName}\nHighlights: ${points}\nStyle: ${styleDesc}\nDisplay Text Suggestion: ${fallbackHook}\nPresenter: ${presenterDesc}\nOutput language for hookText & script: ${language === 'th' ? 'Thai' : 'English'}.`,
     );
     if (raw) {
@@ -246,9 +250,9 @@ export async function generateCreativePromptAndScript(
             hookText: cleanHook,
             displayText: cleanHook,
             imagePrompt: parsed.imagePrompt
-              ? sanitizeForAiMediaPrompt(parsed.imagePrompt)
+              ? sanitizeForAiMediaPrompt(stripBakedTextInstructionsForAiModel(parsed.imagePrompt))
               : resolved.imagePrompt,
-            prompt: sanitizeForAiMediaPrompt(parsed.prompt),
+            prompt: sanitizeForAiMediaPrompt(stripBakedTextInstructionsForAiModel(parsed.prompt)),
             script: parsed.script,
             usedLlm: true,
           };
@@ -343,10 +347,10 @@ export async function generatePlatformCaption(
   videoTitle: string,
 ): Promise<{ caption: string; hashtags: string[]; firstComment: string; usedLlm: boolean }> {
   const rawName = (product?.shortName || product?.name || videoTitle).replace(/\s+/g, ' ').trim();
-  const shortShopeeName = rawName.length > 34 ? `${rawName.slice(0, 33).trim()}…` : rawName;
-  const priceText = product?.price ? `${product.price}฿` : 'ราคาคุ้มมาก';
-  const point1 = (product?.sellingPoints?.[0] || 'ใช้ดีจริงจนต้องบอกต่อ').trim();
-  const point2 = (product?.sellingPoints?.[1] || 'คุ้มเกินราคา').trim();
+  const shortShopeeName = trimAtWordBoundary(sanitizeForAiMediaPrompt(rawName) || rawName, 34);
+  const priceText = product?.price ? `${product.price.toLocaleString('th-TH')}฿` : 'ราคาคุ้มมาก';
+  const point1 = extractCleanSellingPoint(product, 0);
+  const point2 = extractCleanSellingPoint(product, 1);
   const catTag = inferCategoryHashtag(product, videoTitle);
 
   const platformTagMap: Record<PostPlatform, string[]> = {
@@ -355,12 +359,18 @@ export async function generatePlatformCaption(
     shopee: ['#ShopeeVideo', '#ป้ายยาShopee', catTag, '#ของดีบอกต่อ'],
   };
 
+  const shopeeHooks = [
+    `ลองใช้จริงแล้วชอบมาก! ${shortShopeeName} ราคา ${priceText} ✨ ดูพิกัดตะกร้าส้มด้านล่างได้เลย`,
+    `ป้ายยาไอเทมน่าใช้ ${shortShopeeName} (${priceText}) 🔥 กดตะกร้าส้มเช็กโปรล่าสุดได้เลย`,
+    `ใครกำลังหา ${shortShopeeName} อยู่ แนะนำตัวนี้เลย ${priceText} 💛 แปะตะกร้าส้มไว้ให้ด้านล่าง`,
+    `รีวิวของจริง ${shortShopeeName} คุ้มเกินราคา ${priceText} 👍 กดดูรายละเอียดที่ตะกร้าส้มได้เลย`,
+  ];
   const fallbackCaption =
     platform === 'tiktok'
-      ? `ป้ายยาแรงมาก! ${rawName} แค่ ${priceText} ✨ ${point1} + ${point2} กดตะกร้าเหลืองซ้ายล่างได้เลยก่อนของหมด!`
+      ? `ป้ายยาของจริง! ${shortShopeeName} ราคา ${priceText} ✨ ${point1} กดตะกร้าเหลืองซ้ายล่างได้เลย!`
       : platform === 'shopee'
-        ? `ใช้จริงชอบมาก! ${shortShopeeName} แค่ ${priceText} 🔥 กดตะกร้าส้มด้านล่างเก็บโค้ดส่งฟรีได้เลย!`
-        : `รีวิวตรงไปตรงมา ${rawName} ราคา ${priceText} 💡 ${point1} และ ${point2} ใครกำลังหาอยู่แปะพิกัดไว้ในคอมเมนต์แรกนะครับ`;
+        ? shopeeHooks[Math.floor(Math.random() * shopeeHooks.length)]
+        : `รีวิวตรงไปตรงมา ${shortShopeeName} ราคา ${priceText} 💡 ${point1} ใครกำลังหาอยู่แปะพิกัดไว้ในคอมเมนต์แรกนะครับ`;
 
   const fallbackComment = product?.affiliateUrl
     ? `พิกัดสินค้าอยู่ตรงนี้ครับ 👉 ${product.affiliateUrl}`

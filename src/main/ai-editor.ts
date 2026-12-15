@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { EditSpec, ProductItem, SfxCue, SubtitleCue, VideoItem } from '@shared/types';
+import { extractCleanProductName, extractCleanSellingPoint } from '@shared/prompt-templates';
 import type { StudioStore } from './store';
 import { inspectSystemTools } from './media';
 
@@ -134,9 +135,9 @@ function buildSmartFallbackPlan(
 ): AiEditPlan {
   const dur = Math.max(4, video.durationSec || 8);
   const seg = Math.max(1.4, Number((dur / 3).toFixed(1)));
-  const titleShort = (product?.shortName || video.title || 'ของดีต้องมี').slice(0, 26);
-  const pt1 = (product?.sellingPoints?.[0] || 'ใช้งานง่าย คุ้มเกินราคา').slice(0, 26);
-  const pt2 = (product?.sellingPoints?.[1] || 'คุณภาพเกินราคา ส่งไว').slice(0, 26);
+  const titleShort = product ? extractCleanProductName(product, 24) : (video.title || 'ของดีต้องมี').slice(0, 24);
+  const pt1 = extractCleanSellingPoint(product, 0).slice(0, 28);
+  const pt2 = extractCleanSellingPoint(product, 1).slice(0, 28);
 
   const font = preferredFont && preferredFont !== 'auto' ? preferredFont : 'Kanit';
   const subtitles: SubtitleCue[] = [

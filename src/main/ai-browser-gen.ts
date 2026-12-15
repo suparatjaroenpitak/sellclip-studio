@@ -7,6 +7,7 @@ import type { ImageGenerationEngine, PlatformId, VideoItem } from '@shared/types
 import { newId, type StudioStore } from './store';
 import { inspectSystemTools, extractPosterFrame, probeVideo } from './media';
 import { sanitizeForAiMediaPrompt } from './llm';
+import { stripBakedTextInstructionsForAiModel } from '@shared/prompt-templates';
 import { PLATFORM_LOGIN_URLS } from './sessions';
 
 const execFileAsync = promisify(execFile);
@@ -2210,10 +2211,11 @@ export async function runAiBrowserGeneration(
           : req.aspectRatio === '16:9'
             ? 'สัดส่วน 16:9 แนวนอน'
             : 'สัดส่วน 1:1 จัตุรัส';
-      const cleanImgPrompt = sanitizeForAiMediaPrompt(req.imagePrompt) || req.imagePrompt;
+      const cleanImgPrompt =
+        sanitizeForAiMediaPrompt(stripBakedTextInstructionsForAiModel(req.imagePrompt)) || req.imagePrompt;
       const fullImgPrompt = cleanImgPrompt.startsWith('สร้างภาพ')
         ? cleanImgPrompt
-        : `สร้างภาพ (${ratioLabel}): ${cleanImgPrompt}`;
+        : `สร้างภาพสมจริง (${ratioLabel}) เหมือนถ่ายด้วยกล้องจริง รักษาสัดส่วนและหน้าตาสินค้าตามรูปอ้างอิง ห้ามมีตัวหนังสือ ข้อความลอย ป้ายโฆษณา โลโก้ร้าน หรือลายน้ำใดๆ บนภาพ: ${cleanImgPrompt}`;
       const imgPromptMarker = fullImgPrompt.slice(0, 26);
 
       const beforeImgSidebar: MetaSidebarSnapshot =
@@ -2552,12 +2554,12 @@ export async function runAiBrowserGeneration(
       ? ' ห้ามคนในวิดีโอหัวเราะ ให้สีหน้าเป็นธรรมชาติและสงบ (no laughing, calm natural expression).'
       : '';
     const cleanVidPrompt =
-      sanitizeForAiMediaPrompt(req.videoPrompt) ||
-      'Authentic vertical lifestyle product review video with smooth natural motion, clean focus, minimal editorial typography in upper safe zone.';
+      sanitizeForAiMediaPrompt(stripBakedTextInstructionsForAiModel(req.videoPrompt)) ||
+      'Authentic realistic vertical lifestyle showcase video with smooth natural motion, true daylight, crisp focus, strictly no baked-in text, no captions, no store signs, no watermark.';
     const fullVideoPrompt =
       sameAccountAndProvider && req.videoEngine === 'meta_ai' && req.imageEngine !== 'none'
-        ? `สร้างวิดีโอจากภาพที่เพิ่งสร้างด้านบน (ใช้ภาพนั้นเป็นเฟรมแรก ไม่ต้องสร้างภาพใหม่ ห้ามใส่ข้อความค่าคอม ลิงก์ Affiliate หรือโลโก้ลายน้ำ หากพรอมต์ระบุข้อความหัวข้อแสดงบนคลิปให้วางแบบเรียบคลีนอ่านง่าย) ความยาว ${req.durationSec} วินาที: ${cleanVidPrompt}${noLaughClause}`.trim()
-        : `สร้างวิดีโอ ${req.aspectRatio} ความยาว ${req.durationSec} วินาที แบบรีวิวไลฟ์สไตล์ธรรมชาติ ห้ามใส่ข้อความค่าคอม ลิงก์ Affiliate หรือโลโก้ลายน้ำ (หากพรอมต์ระบุข้อความหัวข้อแสดงบนคลิปให้วางแบบเรียบคลีนอ่านง่าย): ${cleanVidPrompt}${noLaughClause}`.trim();
+        ? `สร้างวิดีโอสมจริงจากภาพที่เพิ่งสร้างด้านบน (ใช้ภาพนั้นเป็นเฟรมแรก ไม่ต้องสร้างภาพใหม่ รักษาสัดส่วนและหน้าตาสินค้าให้เหมือนจริง ห้ามสร้างตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือโลโก้ใดๆ ในภาพ) ความยาว ${req.durationSec} วินาที: ${cleanVidPrompt}${noLaughClause}`.trim()
+        : `สร้างวิดีโอสมจริงสัดส่วน ${req.aspectRatio} ความยาว ${req.durationSec} วินาที แบบถ่ายไลฟ์สไตล์ธรรมชาติ รักษาหน้าตาสินค้าตามรูปอ้างอิง ห้ามมีตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือลายน้ำใดๆ ในภาพ: ${cleanVidPrompt}${noLaughClause}`.trim();
 
     if (req.videoEngine === 'meta_ai') {
       await dismissMetaPopups(vidWin);
@@ -2808,7 +2810,7 @@ export async function runAiBrowserGeneration(
             generatedImagePath || undefined,
           );
           await dismissMetaPopups(vidWin);
-          const retryPrompt = `สร้างวิดีโอสั้นแนวตั้ง ${req.aspectRatio} ความยาว ${req.durationSec} วินาที จากภาพที่สร้างด้านบน ให้ภาพเคลื่อนไหวอย่างเป็นธรรมชาติและสมจริง${noLaughClause}`;
+          const retryPrompt = `สร้างวิดีโอสั้นแนวตั้ง ${req.aspectRatio} ความยาว ${req.durationSec} วินาที จากภาพที่สร้างด้านบน ให้ภาพเคลื่อนไหวสมจริงเป็นธรรมชาติ ห้ามมีตัวหนังสือหรือป้ายข้อความในภาพ${noLaughClause}`;
           await fillPromptAndSubmit(vidWin, retryPrompt);
           await sleep(3000);
           await ensureInsideActiveMetaChat(vidWin, beforeVidSidebar, retryPrompt, stayLockedInStage2Chat);

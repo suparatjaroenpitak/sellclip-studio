@@ -1,4 +1,5 @@
 import type { ProductItem, ProductSourcePlatform } from './types';
+import { inferRealSellingPointsFromProduct, trimAtWordBoundary } from './prompt-templates';
 
 export interface ParsedCatalogRow {
   externalProductId: string;
@@ -273,26 +274,22 @@ export function parseImportedCatalogText(
             (rawId && rawId.replace(/[^\dA-Za-z._-]/g, '')) ||
             extractExternalProductId(productUrl || url || String(i));
 
+          const inferredCat = inferThaiCategory(name);
+          const realPoints = inferRealSellingPointsFromProduct(name, inferredCat).slice(0, 2);
           return {
             externalProductId,
             name,
-            shortName: name.slice(0, 48),
-            category: inferThaiCategory(name),
+            shortName: trimAtWordBoundary(name, 46),
+            category: inferredCat,
             price,
             commissionRate: com,
             monthlySales: sold,
             soldLabel: soldRaw && /sold|พัน|k/i.test(soldRaw) ? soldRaw : formatSoldLabel(sold),
             affiliateUrl: url,
             sourcePlatform: platform,
-            description:
-              productUrl && productUrl !== url
-                ? `นำเข้าอัตโนมัติจาก ${platform.toUpperCase()} (ID ${externalProductId})`
-                : `นำเข้าอัตโนมัติจาก ${platform.toUpperCase()}`,
+            description: realPoints[0] || '',
             images: img && /^https?:\/\//i.test(img) ? [img] : [],
-            sellingPoints: [
-              `ค่าคอม ${com}% • พร้อมลิงก์ Affiliate`,
-              `ดึงตรงจากคลัง ${platform.toUpperCase()}`,
-            ],
+            sellingPoints: realPoints,
           };
         });
       }
