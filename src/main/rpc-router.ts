@@ -51,6 +51,7 @@ import {
 import {
   burnDisplayTextOverlay,
   burnWatermarkOnVideo,
+  concatVideoClips,
   extractPosterFrame,
   inspectSystemTools,
   probeVideo,
@@ -168,7 +169,9 @@ export class StudioRpcRouter {
       styleId: null,
       watermarkId: null,
       aspectRatio: '9:16',
-      durationSec: 10,
+      durationSec: 20,
+      sceneCount: 2,
+      sceneDurationSec: 10,
       noLaugh: true,
       timeoutMinutes: 8,
       delayBetweenPostsSec: 40,
@@ -1393,6 +1396,21 @@ export class StudioRpcRouter {
               : null;
         const timeoutMinutes = Math.max(2, Math.min(20, Number(p.timeoutMinutes || 10)));
 
+        const sceneCount = Math.max(1, Math.min(4, Math.round(Number(p.sceneCount ?? 2))));
+        const sceneDurationSec = Math.max(
+          5,
+          Math.min(
+            15,
+            Math.round(
+              Number(
+                p.sceneDurationSec ??
+                  (p.durationSec && Number(p.durationSec) <= 15 ? p.durationSec : 10),
+              ),
+            ),
+          ),
+        );
+        const totalDurationSec = sceneCount * sceneDurationSec;
+
         const explicitHookText = typeof p.hookText === 'string' && p.hookText.trim() ? p.hookText.trim() : '';
         const job: GenerationJob = {
           id: newId('gen'),
@@ -1409,9 +1427,9 @@ export class StudioRpcRouter {
           generatedImagePath: null,
           engine,
           aspectRatio: (p.aspectRatio as GenerationJob['aspectRatio']) || state.settings.defaultAspectRatio,
-          durationSec: Number(p.durationSec || state.settings.defaultDurationSec || 8),
-          sceneDurationSec: Number(p.sceneDurationSec || 8),
-          sceneCount: Number(p.sceneCount || 1),
+          durationSec: totalDurationSec,
+          sceneDurationSec,
+          sceneCount,
           noLaugh: Boolean(p.noLaugh),
           autoEdit: Boolean(p.autoEdit),
           count: Math.max(1, Math.min(4, Number(p.count || 1))),
@@ -1553,8 +1571,11 @@ export class StudioRpcRouter {
               const presenterImg = presenter?.avatarUrl || null;
 
               // Stages 2 & 3: Browser Automation (Meta.ai / Google Flow) guarded by a hard outer watchdog
-              // so a hung renderer, closed window, or cancel can NEVER deadlock `browserGenChain`!
-              const hardWatchdogMs = (Math.max(2, Math.min(20, timeoutMinutes)) + 4) * 60_000;
+              // scaled by `sceneCount` so continuous 2x10s stitched jobs NEVER get prematurely killed!
+              const clipSegs = Math.max(1, job.sceneCount || 2);
+              const perClipSec = Math.max(5, job.sceneDurationSec || 10);
+              const watchdogMins = Math.max(2, Math.min(20, timeoutMinutes)) * clipSegs + 4;
+              const hardWatchdogMs = watchdogMins * 60_000;
               const result = await new Promise<Awaited<ReturnType<typeof runAiBrowserGeneration>>>((resolve, reject) => {
                 let settled = false;
                 const finishJob = (fn: () => void) => {
@@ -1567,7 +1588,7 @@ export class StudioRpcRouter {
                 const hardTimer = setTimeout(() => {
                   abortAiBrowserJob(job.id);
                   finishJob(() =>
-                    reject(new Error(`งานสร้างวิดีโอค้างเกินกำหนด (${timeoutMinutes + 4} นาที) — ระบบรีเซ็ตคิวให้อัตโนมัติแล้ว`)),
+                    reject(new Error(`งานสร้างวิดีโอค้างเกินกำหนด (${watchdogMins} นาที) — ระบบรีเซ็ตคิวให้อัตโนมัติแล้ว`)),
                   );
                 }, hardWatchdogMs);
                 const cancelPoller = setInterval(() => {
@@ -1585,7 +1606,9 @@ export class StudioRpcRouter {
                   imageAccountId,
                   videoAccountId,
                   aspectRatio: job.aspectRatio,
-                  durationSec: job.durationSec,
+                  durationSec: perClipSec,
+                  sceneCount: clipSegs,
+                  sceneDurationSec: perClipSec,
                   timeoutMinutes,
                   noLaugh: Boolean(job.noLaugh),
                   imagePrompt: imgPrompt,
@@ -1693,23 +1716,28 @@ export class StudioRpcRouter {
                 d.videos.unshift(videoItem);
               });
 
+              const mergedLabel =
+                (result.mergedClipCount || 1) >= 2
+                  ? `รวม ${result.mergedClipCount} คลิปต่อเนื่องเป็นวิดีโอเดียว (${Math.round(videoItem.durationSec)} วิ)`
+                  : `สร้างวิดีโอด้วย ${browserEngine === 'meta_ai' ? 'Meta.ai' : 'Google Flow'}`;
+
               updateJob({
                 status: 'completed',
                 currentStep: 4,
                 progress: 100,
                 outputVideoIds: [vidId],
-                stageMessage: `สร้างวิดีโอด้วย ${browserEngine === 'meta_ai' ? 'Meta.ai' : 'Google Flow'} และบันทึกลงคลังเรียบร้อย!`,
+                stageMessage: `${mergedLabel} และบันทึกลงคลังเรียบร้อย!`,
               });
               this.store.logHistory(
                 'generation',
-                `Generated AI video (${browserEngine === 'meta_ai' ? 'Meta.ai' : 'Google Flow'})`,
+                `Generated AI video (${browserEngine === 'meta_ai' ? 'Meta.ai' : 'Google Flow'}${(result.mergedClipCount || 1) >= 2 ? ` • ${result.mergedClipCount}x${job.sceneDurationSec || 10}s merged` : ''})`,
                 videoItem.title,
                 'ok',
               );
               this.emit({
                 type: 'toast',
                 payload: {
-                  message: `✅ สร้างวิดีโอ "${videoItem.title.slice(0, 36)}" เสร็จและเก็บลงคลังแล้ว!`,
+                  message: `✅ ${mergedLabel} "${videoItem.title.slice(0, 34)}" เก็บลงคลังแล้ว!`,
                   tone: 'ok',
                 },
               });
@@ -1738,34 +1766,98 @@ export class StudioRpcRouter {
           return this.store.getState().generations.find((g) => g.id === job.id);
         }
 
-        // Real Local FFmpeg Motion Showcase Video Synthesis
+        // Real Local FFmpeg Motion Showcase Video Synthesis (supports multi-clip continuous stitching too!)
         try {
           const producedIds: string[] = [];
-          const primaryImage =
-            product && product.images.length
-              ? product.images[product.mainImageIndex] || product.images[0]
-              : null;
+          const prodImgs = product?.images?.length ? product.images : [];
+          const primaryImage = prodImgs.length ? prodImgs[product?.mainImageIndex || 0] || prodImgs[0] : null;
+          const localSceneCount = Math.max(1, Math.min(4, job.sceneCount || 2));
+          const localSceneDur = Math.max(5, Math.min(15, job.sceneDurationSec || 10));
 
           for (let idx = 0; idx < job.count; idx++) {
-            this.emit({
-              type: 'job-progress',
-              payload: {
-                id: job.id,
-                progress: Math.round(((idx + 0.3) / job.count) * 90),
-                stageMessage: `Rendering clip ${idx + 1}/${job.count} with FFmpeg...`,
-              },
-            });
-
             const vidId = newId('vid');
-            const rendered = await synthesizeLocalShowcaseVideo(this.store, {
-              outputId: vidId,
-              aspectRatio: job.aspectRatio,
-              durationSec: job.durationSec,
-              imagePath: primaryImage,
-              overlayPngPath,
-              watermark,
-              watermarkPngPath,
-            });
+            let finalFilePath = '';
+            let finalPosterPath: string | null = null;
+            let finalInfo = { durationSec: job.durationSec, width: 720, height: 1280, fileSizeBytes: 0 };
+
+            if (localSceneCount >= 2) {
+              const partPaths: string[] = [];
+              try {
+                for (let sIdx = 0; sIdx < localSceneCount; sIdx++) {
+                  this.emit({
+                    type: 'job-progress',
+                    payload: {
+                      id: job.id,
+                      progress: Math.round(((sIdx + 0.4) / (localSceneCount + 0.5)) * 88),
+                      stageMessage: `กำลังเรนเดอร์คลิปต่อเนื่อง ${sIdx + 1}/${localSceneCount} (${localSceneDur} วิ) ด้วย FFmpeg...`,
+                    },
+                  });
+                  const sceneImg = prodImgs.length > 0 ? prodImgs[( (product?.mainImageIndex || 0) + sIdx ) % prodImgs.length] : primaryImage;
+                  const partRender = await synthesizeLocalShowcaseVideo(this.store, {
+                    outputId: `${vidId}_part${sIdx + 1}`,
+                    aspectRatio: job.aspectRatio,
+                    durationSec: localSceneDur,
+                    imagePath: sceneImg,
+                    overlayPngPath: sIdx === 0 ? overlayPngPath : null,
+                    watermark: null,
+                    watermarkPngPath: null,
+                  });
+                  partPaths.push(partRender.filePath);
+                }
+
+                this.emit({
+                  type: 'job-progress',
+                  payload: {
+                    id: job.id,
+                    progress: 92,
+                    stageMessage: `กำลังรวม ${localSceneCount} คลิปต่อเนื่องเข้าเป็นวิดีโอเดียวด้วย FFmpeg...`,
+                  },
+                });
+                const merged = await concatVideoClips(this.store, partPaths, vidId);
+                finalFilePath = merged.filePath;
+                finalInfo = merged.info;
+
+                if (watermark && watermarkPngPath) {
+                  try {
+                    const burned = await burnWatermarkOnVideo(this.store, finalFilePath, watermark, watermarkPngPath, vidId);
+                    finalFilePath = burned.filePath;
+                    finalInfo = burned.info;
+                  } catch {
+                    // keep merged clip if watermark burn fails
+                  }
+                }
+                finalPosterPath = await extractPosterFrame(this.store, finalFilePath, vidId);
+              } finally {
+                for (const pFile of partPaths) {
+                  try {
+                    if (pFile && pFile !== finalFilePath && fs.existsSync(pFile)) fs.unlinkSync(pFile);
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
+            } else {
+              this.emit({
+                type: 'job-progress',
+                payload: {
+                  id: job.id,
+                  progress: Math.round(((idx + 0.3) / job.count) * 90),
+                  stageMessage: `Rendering clip ${idx + 1}/${job.count} with FFmpeg...`,
+                },
+              });
+              const rendered = await synthesizeLocalShowcaseVideo(this.store, {
+                outputId: vidId,
+                aspectRatio: job.aspectRatio,
+                durationSec: localSceneDur,
+                imagePath: primaryImage,
+                overlayPngPath,
+                watermark,
+                watermarkPngPath,
+              });
+              finalFilePath = rendered.filePath;
+              finalPosterPath = rendered.posterPath;
+              finalInfo = rendered.info;
+            }
 
             const videoItem: VideoItem = {
               id: vidId,
@@ -1777,13 +1869,13 @@ export class StudioRpcRouter {
               generationId: job.id,
               accountId: videoAccountId || null,
               provider: 'local_motion',
-              filePath: rendered.filePath,
-              originalFilePath: rendered.filePath,
-              posterPath: rendered.posterPath,
-              durationSec: rendered.info.durationSec,
-              width: rendered.info.width,
-              height: rendered.info.height,
-              fileSizeBytes: rendered.info.fileSizeBytes,
+              filePath: finalFilePath,
+              originalFilePath: finalFilePath,
+              posterPath: finalPosterPath,
+              durationSec: finalInfo.durationSec,
+              width: finalInfo.width,
+              height: finalInfo.height,
+              fileSizeBytes: finalInfo.fileSizeBytes,
               status: 'ready',
               watermarkAppliedId: watermark?.id ?? null,
               editSpec: null,
@@ -2401,6 +2493,8 @@ export class StudioRpcRouter {
           dailyTimes: nextDaily.length > 0 ? nextDaily : ['09:00', '13:00', '19:00'],
           platforms: nextPlatforms.length > 0 ? nextPlatforms : ['shopee'],
           clipsPerRun: Math.max(1, Math.min(10, Number(incoming.clipsPerRun ?? prev.clipsPerRun ?? 1))),
+          sceneCount: Math.max(1, Math.min(4, Number(incoming.sceneCount ?? prev.sceneCount ?? 2))),
+          sceneDurationSec: Math.max(5, Math.min(15, Number(incoming.sceneDurationSec ?? prev.sceneDurationSec ?? 10))),
           intervalMinutes: Math.max(15, Math.min(1440, Number(incoming.intervalMinutes ?? prev.intervalMinutes ?? 120))),
           delayBetweenPostsSec: Math.max(10, Math.min(600, Number(incoming.delayBetweenPostsSec ?? prev.delayBetweenPostsSec ?? 40))),
           timeoutMinutes: Math.max(2, Math.min(20, Number(incoming.timeoutMinutes ?? prev.timeoutMinutes ?? 8))),
@@ -3180,6 +3274,8 @@ export class StudioRpcRouter {
                 `🔄 [${i + 1}/${pickedProducts.length}] ลองสร้างวิดีโอใหม่ให้อัตโนมัติ (ครั้งที่ ${genTry}/${maxGenAttempts})...`,
               );
             }
+            const autoSceneCount = Math.max(1, Math.min(4, cfg.sceneCount ?? 2));
+            const autoSceneDur = Math.max(5, Math.min(15, cfg.sceneDurationSec ?? 10));
             const genJob = (await this.dispatch('generations.create', {
               productId: prod.id,
               presenterId: chosenPresenter?.id || null,
@@ -3191,7 +3287,9 @@ export class StudioRpcRouter {
               videoAccountId: aiVideoAcct,
               engine: cfg.videoEngine,
               aspectRatio: cfg.aspectRatio,
-              durationSec: cfg.durationSec,
+              durationSec: autoSceneCount * autoSceneDur,
+              sceneCount: autoSceneCount,
+              sceneDurationSec: autoSceneDur,
               timeoutMinutes: cfg.timeoutMinutes,
               noLaugh: cfg.noLaugh,
               autoEdit: false,
@@ -3203,8 +3301,9 @@ export class StudioRpcRouter {
             }
             this.activeAutomationJobId = genJob.id;
 
-            // Wait until generation completes (handles async Meta.ai / Google Flow cleanly!)
-            const deadline = Date.now() + (cfg.timeoutMinutes + 3) * 60_000;
+            // Wait until generation completes (scaled by sceneCount for continuous 2x10s stitched clips!)
+            const autoDeadlineMins = cfg.timeoutMinutes * autoSceneCount + 4;
+            const deadline = Date.now() + autoDeadlineMins * 60_000;
             let lastStage = '';
             let finishedJob: GenerationJob | undefined = genJob;
 
@@ -3235,7 +3334,7 @@ export class StudioRpcRouter {
             // If loop exited because of deadline while job is still queued/running, cancel & evict it immediately!
             if (finishedJob && (finishedJob.status === 'queued' || finishedJob.status === 'running')) {
               await this.dispatch('generations.cancel', { id: genJob.id }).catch(() => {});
-              throw new Error(`หมดเวลารอคิวสร้างวิดีโอ (${cfg.timeoutMinutes + 3} นาที) — ระบบล้างคิวและลองใหม่ให้`);
+              throw new Error(`หมดเวลารอคิวสร้างวิดีโอ (${autoDeadlineMins} นาที) — ระบบล้างคิวและลองใหม่ให้`);
             }
             if (!finishedJob || finishedJob.status !== 'completed' || !finishedJob.outputVideoIds?.length) {
               throw new Error(finishedJob?.errorMessage || 'สร้างวิดีโอไม่สำเร็จในรอบนี้');

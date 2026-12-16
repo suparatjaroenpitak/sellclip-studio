@@ -740,3 +740,187 @@ export async function renderEditedVideo(
   const posterPath = await extractPosterFrame(store, outPath, videoId);
   return { filePath: outPath, posterPath, info };
 }
+
+/**
+ * Extracts the final crisp frame of a generated video clip as a high-quality JPEG
+ * so the next continuous clip (Part 2/2) can seamlessly continue from the exact ending frame.
+ */
+export async function extractLastFrame(
+  store: StudioStore,
+  videoPath: string,
+  prefix = 'lastframe',
+): Promise<string | null> {
+  const tools = await inspectSystemTools(store);
+  if (!tools.ffmpegPath || !videoPath || !fs.existsSync(videoPath)) return null;
+
+  const outJpg = path.join(
+    store.getMediaDir('temp'),
+    `${prefix.replace(/[^a-zA-Z0-9_-]/g, '')}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.jpg`,
+  );
+
+  for (const offset of ['-0.12', '-0.45']) {
+    try {
+      await runFfmpeg(tools.ffmpegPath, [
+        '-y',
+        '-sseof',
+        offset,
+        '-i',
+        videoPath,
+        '-frames:v',
+        '1',
+        '-q:v',
+        '2',
+        outJpg,
+      ]);
+      if (fs.existsSync(outJpg) && fs.statSync(outJpg).size > 2000) {
+        return outJpg;
+      }
+    } catch {
+      // try slightly earlier offset
+    }
+  }
+  return null;
+}
+
+/**
+ * Seamlessly normalizes and concatenates 2+ continuous video clips (e.g. 2 × 10s -> 1 × ~20s MP4)
+ * via FFmpeg filter_complex concat, aligning resolution, 30fps, yuv420p, and 44.1kHz stereo AAC audio
+ * (automatically padding silence if any single clip lacks an audio track so concat never fails!).
+ */
+export async function concatVideoClips(
+  store: StudioStore,
+  clipPaths: string[],
+  outputId: string,
+): Promise<{ filePath: string; info: VideoProbeInfo }> {
+  const validClips = clipPaths.filter((p) => Boolean(p) && fs.existsSync(p) && fs.statSync(p).size >= 15_000);
+  if (validClips.length === 0) {
+    throw new Error('ไม่พบไฟล์คลิปวิดีโอสำหรับนำมาต่อรวมกัน');
+  }
+  if (validClips.length === 1) {
+    const info = await probeVideo(store, validClips[0]);
+    return { filePath: validClips[0], info };
+  }
+
+  const tools = await inspectSystemTools(store);
+  if (!tools.ffmpegPath) {
+    throw new Error('ไม่พบ FFmpeg สำหรับรวมคลิปวิดีโอต่อเนื่อง กรุณาตรวจสอบการตั้งค่า FFmpeg');
+  }
+
+  const probeHasAudio = async (filePath: string): Promise<boolean> => {
+    if (!tools.ffprobePath) return false;
+    try {
+      const { stdout } = await execFileAsync(
+        tools.ffprobePath,
+        ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', filePath],
+        { windowsHide: true, timeout: 15_000 },
+      );
+      return stdout.trim().length > 0;
+    } catch {
+      return false;
+    }
+  };
+
+  const clipMeta = await Promise.all(
+    validClips.map(async (filePath) => ({
+      filePath,
+      info: await probeVideo(store, filePath),
+      hasAudio: await probeHasAudio(filePath),
+    })),
+  );
+
+  const firstW = clipMeta[0].info.width || 720;
+  const firstH = clipMeta[0].info.height || 1280;
+  const targetW = Math.max(2, Math.floor(firstW / 2) * 2);
+  const targetH = Math.max(2, Math.floor(firstH / 2) * 2);
+  const anyHasAudio = clipMeta.some((m) => m.hasAudio);
+
+  const inputs: string[] = [];
+  for (const m of clipMeta) {
+    inputs.push('-i', m.filePath);
+  }
+
+  const filters: string[] = [];
+  const concatInputs: string[] = [];
+  let nextInputIdx = clipMeta.length;
+
+  for (let i = 0; i < clipMeta.length; i++) {
+    const m = clipMeta[i];
+    filters.push(
+      `[${i}:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:black,fps=30,setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v${i}]`,
+    );
+    if (anyHasAudio) {
+      if (m.hasAudio) {
+        filters.push(
+          `[${i}:a]aformat=sample_rates=44100:channel_layouts=stereo,aresample=async=1:first_pts=0,asetpts=PTS-STARTPTS[a${i}]`,
+        );
+      } else {
+        const dur = Math.max(1, m.info.durationSec || 10).toFixed(2);
+        inputs.push('-f', 'lavfi', '-t', dur, '-i', 'anullsrc=r=44100:cl=stereo');
+        filters.push(`[${nextInputIdx}:a]asetpts=PTS-STARTPTS[a${i}]`);
+        nextInputIdx++;
+      }
+      concatInputs.push(`[v${i}][a${i}]`);
+    } else {
+      concatInputs.push(`[v${i}]`);
+    }
+  }
+
+  const outPath = path.join(
+    store.getMediaDir('videos'),
+    `${outputId.replace(/[^a-zA-Z0-9_-]/g, '')}_merged_${Date.now()}.mp4`,
+  );
+
+  const args: string[] = ['-y', ...inputs];
+  if (anyHasAudio) {
+    filters.push(`${concatInputs.join('')}concat=n=${clipMeta.length}:v=1:a=1[vout][aout]`);
+    args.push(
+      '-filter_complex',
+      filters.join(';'),
+      '-map',
+      '[vout]',
+      '-map',
+      '[aout]',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '20',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '128k',
+      '-movflags',
+      '+faststart',
+      outPath,
+    );
+  } else {
+    filters.push(`${concatInputs.join('')}concat=n=${clipMeta.length}:v=1:a=0[vout]`);
+    args.push(
+      '-filter_complex',
+      filters.join(';'),
+      '-map',
+      '[vout]',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '20',
+      '-pix_fmt',
+      'yuv420p',
+      '-movflags',
+      '+faststart',
+      outPath,
+    );
+  }
+
+  await runFfmpeg(tools.ffmpegPath, args);
+  if (!fs.existsSync(outPath) || fs.statSync(outPath).size < 25_000) {
+    throw new Error('รวมคลิปวิดีโอด้วย FFmpeg ไม่สำเร็จ (ไฟล์ผลลัพธ์ว่างหรือเสียหาย)');
+  }
+  const info = await probeVideo(store, outPath);
+  return { filePath: outPath, info };
+}

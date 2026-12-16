@@ -304,6 +304,8 @@ export interface AutomationConfig {
   watermarkId: string | null;
   aspectRatio: '9:16' | '16:9' | '1:1';
   durationSec: number;
+  sceneCount?: number;
+  sceneDurationSec?: number;
   noLaugh: boolean;
   timeoutMinutes: number;
   delayBetweenPostsSec: number;

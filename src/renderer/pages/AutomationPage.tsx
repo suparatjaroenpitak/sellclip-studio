@@ -765,6 +765,26 @@ export const AutomationPage: React.FC = () => {
           </div>
 
           <div>
+            <FieldLabel>ความยาว & ต่อคลิปต่อเนื่อง</FieldLabel>
+            <Select
+              value={`${config.sceneCount ?? 2}x${config.sceneDurationSec ?? 10}`}
+              onChange={(e) => {
+                const [sc, sd] = e.target.value.split('x').map(Number);
+                void persistPatch({
+                  sceneCount: sc || 2,
+                  sceneDurationSec: sd || 10,
+                  durationSec: (sc || 2) * (sd || 10),
+                });
+              }}
+            >
+              <option value="2x10">🎬 2 คลิปต่อเนื่อง × 10 วิ (รวม ~20 วิ • แนะนำ)</option>
+              <option value="1x10">1 คลิปเดี่ยว × 10 วิ</option>
+              <option value="2x8">2 คลิปต่อเนื่อง × 8 วิ (รวม ~16 วิ)</option>
+              <option value="3x10">3 คลิปต่อเนื่อง × 10 วิ (รวม ~30 วิ)</option>
+            </Select>
+          </div>
+
+          <div>
             <FieldLabel>พักระหว่างคลิป (วินาที)</FieldLabel>
             <Select
               value={String(config.delayBetweenPostsSec)}

@@ -106,7 +106,8 @@ export const CreatePage: React.FC = () => {
   const [imageAccountId, setImageAccountId] = useState('');
   const [videoAccountId, setVideoAccountId] = useState('');
   const [aspectRatio, setAspectRatio] = useState<'9:16' | '16:9' | '1:1'>('9:16');
-  const [durationMode, setDurationMode] = useState<'style' | '5' | '8' | '10'>('style');
+  const [durationMode, setDurationMode] = useState<'style' | '5' | '8' | '10'>('10');
+  const [sceneCount, setSceneCount] = useState<number>(2);
   const [timeoutMinutes, setTimeoutMinutes] = useState(10);
   const [noLaugh, setNoLaugh] = useState(true);
   const [enableWatermark, setEnableWatermark] = useState(false);
@@ -232,7 +233,8 @@ export const CreatePage: React.FC = () => {
   const selectedWatermark = enableWatermark ? db?.watermarks.find((w) => w.id === watermarkId) || null : null;
 
   const resolvedDurationSec =
-    durationMode === 'style' ? selectedStyle?.durationSec || 10 : Number(durationMode) || 8;
+    durationMode === 'style' ? selectedStyle?.durationSec || 10 : Number(durationMode) || 10;
+  const totalMergedDurationSec = resolvedDurationSec * sceneCount;
 
   const imageProviderAccounts = accounts.filter((a) => a.platform === imageEngine);
   const videoProviderAccounts = accounts.filter((a) => a.platform === videoEngine);
@@ -264,6 +266,7 @@ export const CreatePage: React.FC = () => {
         videoAccountId,
         aspectRatio,
         durationMode,
+        sceneCount,
         timeoutMinutes,
         noLaugh,
         enableWatermark,
@@ -289,6 +292,7 @@ export const CreatePage: React.FC = () => {
       if (typeof d.videoAccountId === 'string') setVideoAccountId(d.videoAccountId);
       if (d.aspectRatio) setAspectRatio(d.aspectRatio as typeof aspectRatio);
       if (d.durationMode) setDurationMode(d.durationMode as typeof durationMode);
+      if (typeof d.sceneCount === 'number') setSceneCount(Math.max(1, Math.min(4, d.sceneCount)));
       if (typeof d.timeoutMinutes === 'number') setTimeoutMinutes(d.timeoutMinutes);
       if (typeof d.noLaugh === 'boolean') setNoLaugh(d.noLaugh);
       if (typeof d.enableWatermark === 'boolean') setEnableWatermark(d.enableWatermark);
@@ -442,7 +446,9 @@ export const CreatePage: React.FC = () => {
           videoAccountId: videoAccountId || imageAccountId || null,
           engine: videoEngine,
           aspectRatio,
-          durationSec: resolvedDurationSec,
+          durationSec: totalMergedDurationSec,
+          sceneCount,
+          sceneDurationSec: resolvedDurationSec,
           timeoutMinutes,
           noLaugh,
           autoEdit,
@@ -521,11 +527,33 @@ export const CreatePage: React.FC = () => {
             const st = styles.find((s) => s.id === job.styleId);
             const curStep = job.currentStep || (job.status === 'completed' ? 4 : job.progress >= 88 ? 4 : job.progress >= 55 ? 3 : job.progress >= 24 ? 2 : 1);
 
+            const jobSceneCount = Math.max(1, job.sceneCount || 1);
+            const jobSceneDur = Math.max(5, job.sceneDurationSec || 10);
             const stageRows = [
               { num: 1, label: isTh ? 'วิเคราะห์สินค้าและเขียน prompt' : 'Analyze product & compose prompt' },
               { num: 2, label: isTh ? 'สร้างภาพ' : 'Generate hero image' },
-              { num: 3, label: isTh ? 'สร้างวิดีโอจากภาพ' : 'Generate video from image' },
-              { num: 4, label: isTh ? 'บันทึกลงคลัง' : 'Save to Video Library' },
+              {
+                num: 3,
+                label:
+                  jobSceneCount >= 2
+                    ? isTh
+                      ? `สร้างวิดีโอต่อเนื่อง ${jobSceneCount} คลิป (คลิปละ ${jobSceneDur} วิ)`
+                      : `Generate ${jobSceneCount} continuous clips (${jobSceneDur}s each)`
+                    : isTh
+                      ? 'สร้างวิดีโอจากภาพ'
+                      : 'Generate video from image',
+              },
+              {
+                num: 4,
+                label:
+                  jobSceneCount >= 2
+                    ? isTh
+                      ? `รวม ${jobSceneCount} คลิปเป็นวิดีโอเดียว & บันทึกลงคลัง`
+                      : `Stitch ${jobSceneCount} clips & save to Library`
+                    : isTh
+                      ? 'บันทึกลงคลัง'
+                      : 'Save to Video Library',
+              },
             ];
 
             return (
@@ -1398,25 +1426,42 @@ export const CreatePage: React.FC = () => {
                     </div>
                   )}
 
-                  <div className="grid grid-cols-2 gap-3 pt-1">
+                  <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-3">
                     <div>
-                      <FieldLabel>{isTh ? 'ความยาววิดีโอ' : 'Duration'}</FieldLabel>
+                      <FieldLabel>{isTh ? 'จำนวนคลิปต่อเนื่อง' : 'Continuous Clips'}</FieldLabel>
+                      <Select
+                        value={String(sceneCount)}
+                        onChange={(e) => setSceneCount(Number(e.target.value))}
+                      >
+                        <option value="2">
+                          {isTh ? `2 คลิปต่อรวมกัน (~${resolvedDurationSec * 2} วิ • แนะนำ)` : `2 stitched (~${resolvedDurationSec * 2}s)`}
+                        </option>
+                        <option value="1">
+                          {isTh ? `1 คลิปเดี่ยว (${resolvedDurationSec} วิ)` : `1 single clip (${resolvedDurationSec}s)`}
+                        </option>
+                        <option value="3">
+                          {isTh ? `3 คลิปต่อรวมกัน (~${resolvedDurationSec * 3} วิ)` : `3 stitched (~${resolvedDurationSec * 3}s)`}
+                        </option>
+                      </Select>
+                    </div>
+                    <div>
+                      <FieldLabel>{isTh ? 'ความยาวต่อคลิป' : 'Per-Clip Duration'}</FieldLabel>
                       <Select
                         value={durationMode}
                         onChange={(e) => setDurationMode(e.target.value as typeof durationMode)}
                       >
+                        <option value="10">10 {isTh ? 'วินาที / คลิป (แนะนำ)' : 'sec / clip'}</option>
+                        <option value="8">8 {isTh ? 'วินาที / คลิป' : 'sec / clip'}</option>
+                        <option value="5">5 {isTh ? 'วินาที / คลิป' : 'sec / clip'}</option>
                         <option value="style">
                           {isTh
-                            ? `ตามสไตล์ (${selectedStyle?.durationSec || 10} วินาที)`
+                            ? `ตามสไตล์ (${selectedStyle?.durationSec || 10} วิ)`
                             : `By Style (${selectedStyle?.durationSec || 10}s)`}
                         </option>
-                        <option value="5">5 {isTh ? 'วินาที' : 'sec'}</option>
-                        <option value="8">8 {isTh ? 'วินาที' : 'sec'}</option>
-                        <option value="10">10 {isTh ? 'วินาที' : 'sec'}</option>
                       </Select>
                     </div>
                     <div>
-                      <FieldLabel>{isTh ? 'รอวิดีโอนานสุด' : 'Max Wait Timeout'}</FieldLabel>
+                      <FieldLabel>{isTh ? 'รอสูงสุดต่อคลิป' : 'Max Wait / Clip'}</FieldLabel>
                       <Select
                         value={String(timeoutMinutes)}
                         onChange={(e) => setTimeoutMinutes(Number(e.target.value))}
@@ -1427,6 +1472,13 @@ export const CreatePage: React.FC = () => {
                       </Select>
                     </div>
                   </div>
+                  {sceneCount >= 2 && (
+                    <div className="rounded-xl border border-teal-500/25 bg-teal-500/8 px-3 py-2 text-[11px] text-teal-700 dark:text-teal-300">
+                      {isTh
+                        ? `🎬 โหมดคลิปต่อเนื่อง: สร้าง ${sceneCount} คลิปต่อเนื่อง (คลิปละ ${resolvedDurationSec} วิ โดยดึงเฟรมท้ายคลิปก่อนหน้ามาต่อคลิปถัดไป) แล้วรวมด้วย FFmpeg เป็นวิดีโอเดียว (~${totalMergedDurationSec} วิ) เข้าคลังอัตโนมัติ`
+                        : `🎬 Continuous stitch mode: generates ${sceneCount} × ${resolvedDurationSec}s clips using last-frame bridging and merges into 1 (~${totalMergedDurationSec}s) video in Library.`}
+                    </div>
+                  )}
 
                   <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/50 p-3">
                     <input
@@ -1612,7 +1664,12 @@ export const CreatePage: React.FC = () => {
                   <div className="text-xs font-semibold text-[var(--studio-muted)]">🎨 สไตล์</div>
                   <div className="font-semibold sm:col-span-3">
                     {selectedStyle?.emoji || '🎬'} {selectedStyle?.nameTh || selectedStyle?.name} ·{' '}
-                    {aspectRatio} · {resolvedDurationSec} {isTh ? 'วินาที' : 'sec'}
+                    {aspectRatio} ·{' '}
+                    {sceneCount >= 2
+                      ? isTh
+                        ? `${sceneCount} คลิปต่อเนื่อง × ${resolvedDurationSec} วิ (รวม ~${totalMergedDurationSec} วิ)`
+                        : `${sceneCount} × ${resolvedDurationSec}s stitched (~${totalMergedDurationSec}s)`
+                      : `${resolvedDurationSec} ${isTh ? 'วินาที' : 'sec'}`}
                   </div>
                 </div>
 
@@ -1665,8 +1722,12 @@ export const CreatePage: React.FC = () => {
                 {isTh
                   ? `ขั้นตอน: วิเคราะห์สินค้า → ${
                       videoEngine !== 'local_motion' && imageEngine !== 'none' ? 'สร้างภาพ → ' : ''
-                    }สร้างวิดีโอจากภาพ → บันทึกลงคลังวิดีโอ`
-                  : 'Pipeline: Analyze product → Generate image → Generate video → Save to Library'}
+                    }${
+                      sceneCount >= 2
+                        ? `สร้างวิดีโอต่อเนื่อง ${sceneCount} คลิป (คลิปละ ${resolvedDurationSec} วิ) → รวมเป็นวิดีโอเดียว (~${totalMergedDurationSec} วิ)`
+                        : 'สร้างวิดีโอจากภาพ'
+                    } → บันทึกลงคลังวิดีโอ`
+                  : `Pipeline: Analyze product → Generate image → ${sceneCount >= 2 ? `Generate ${sceneCount}×${resolvedDurationSec}s continuous clips → Stitch into 1 video` : 'Generate video'} → Save to Library`}
               </div>
 
               <div className="flex justify-end gap-2 pt-2">

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { ImageGenerationEngine, PlatformId, VideoItem } from '@shared/types';
 import { newId, type StudioStore } from './store';
-import { inspectSystemTools, extractPosterFrame, probeVideo } from './media';
+import { inspectSystemTools, extractPosterFrame, extractLastFrame, concatVideoClips, probeVideo } from './media';
 import { sanitizeForAiMediaPrompt } from './llm';
 import { stripBakedTextInstructionsForAiModel } from '@shared/prompt-templates';
 import { PLATFORM_LOGIN_URLS } from './sessions';
@@ -21,6 +21,8 @@ export interface BrowserGenRequest {
   videoAccountId: string | null;
   aspectRatio: '9:16' | '16:9' | '1:1';
   durationSec: number;
+  sceneCount?: number;
+  sceneDurationSec?: number;
   timeoutMinutes: number;
   noLaugh: boolean;
   imagePrompt: string;
@@ -34,6 +36,7 @@ export interface BrowserGenRequest {
 export interface BrowserGenResult {
   videoFilePath: string;
   generatedImagePath: string | null;
+  mergedClipCount?: number;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -2454,12 +2457,19 @@ export async function runAiBrowserGeneration(
     }
 
     // =========================================================================
-    // STAGE 3: VIDEO GENERATION (Meta.ai Animate / Google Flow Veo)
+    // STAGE 3: CONTINUOUS MULTI-CLIP VIDEO GENERATION (e.g. 2 × 10s -> 1 × ~20s!)
     // =========================================================================
+    const totalClips = Math.max(1, Math.min(4, Math.round(req.sceneCount || 2)));
+    const perClipDurationSec = Math.max(
+      5,
+      Math.min(15, Math.round(req.sceneDurationSec || (totalClips > 1 ? 10 : req.durationSec || 10))),
+    );
+    const clipBadge = totalClips > 1 ? ` (${totalClips} คลิปต่อเนื่อง × ${perClipDurationSec} วิ)` : '';
+
     req.onProgress(
       3,
-      58,
-      `กำลังส่งคำสั่งสร้างวิดีโอไปยัง ${req.videoEngine === 'meta_ai' ? 'Meta.ai' : 'Google Flow (Veo)'}...`,
+      56,
+      `กำลังส่งคำสั่งสร้างวิดีโอ${clipBadge} ไปยัง ${req.videoEngine === 'meta_ai' ? 'Meta.ai' : 'Google Flow (Veo)'}...`,
       generatedImagePath || undefined,
     );
 
@@ -2480,8 +2490,6 @@ export async function runAiBrowserGeneration(
       throw new Error('ไม่พบหน้าสร้างวิดีโอในเบราว์เซอร์ (กรุณาล็อกอินบัญชีให้เรียบร้อยแล้วลองใหม่)');
     }
 
-    const vidBaseline = await snapshotMediaUrls(vidWin);
-
     // Layer 1: Passive read-only network & GraphQL MP4 URL harvester for Meta.ai / Google Flow
     const capturedMp4Urls: string[] = [];
     const onWebResp = (details: Electron.OnResponseStartedListenerDetails) => {
@@ -2493,8 +2501,6 @@ export async function runAiBrowserGeneration(
         /video\/mp4|video\/webm/i.test(ctHeader) ||
         /fbcdn\.net.*\.mp4|video.*\.fbcdn|\.mp4(\?|$)/i.test(u);
       if (isVideoResp) {
-        // Strip Facebook/Meta.ai DASH byte-range params so we obtain the clean full-file MP4 URL,
-        // AND also keep original unmodified signed URL (without tiny byteend ranges) in case CDN verifies query params!
         let cleanUrl = u;
         let hadByteRange = false;
         try {
@@ -2520,66 +2526,68 @@ export async function runAiBrowserGeneration(
       onWebResp,
     );
 
-    // Also install a passive read-only fetch JSON tap inside the page for Meta.ai playable_url / video_url fields
-    await vidWin.webContents
-      .executeJavaScript(
-        `(() => {
-          if (window.__sellclipVideoUrlTap) return;
-          window.__sellclipVideoUrlTap = true;
-          window.__sellclipCapturedVideoUrls = [];
-          const scan = (node, depth = 0) => {
-            if (!node || depth > 8) return;
-            if (typeof node === 'string') {
-              if (/^https:\\/\\/[^\\s"']+\\.mp4(\\?|$)/i.test(node) && !/bytestart=/i.test(node)) {
-                if (!window.__sellclipCapturedVideoUrls.includes(node)) {
-                  window.__sellclipCapturedVideoUrls.push(node);
+    const installVideoUrlTap = async () => {
+      await vidWin.webContents
+        .executeJavaScript(
+          `(() => {
+            if (window.__sellclipVideoUrlTap) return;
+            window.__sellclipVideoUrlTap = true;
+            window.__sellclipCapturedVideoUrls = [];
+            const scan = (node, depth = 0) => {
+              if (!node || depth > 8) return;
+              if (typeof node === 'string') {
+                if (/^https:\\/\\/[^\\s"']+\\.mp4(\\?|$)/i.test(node) && !/bytestart=/i.test(node)) {
+                  if (!window.__sellclipCapturedVideoUrls.includes(node)) {
+                    window.__sellclipCapturedVideoUrls.push(node);
+                  }
+                }
+                return;
+              }
+              if (Array.isArray(node)) {
+                for (let i = 0; i < Math.min(node.length, 60); i++) scan(node[i], depth + 1);
+                return;
+              }
+              if (typeof node === 'object') {
+                for (const k of Object.keys(node)) {
+                  if (/playable_url|video_url|video_hd|mp4|download_url/i.test(k) && typeof node[k] === 'string' && /^https?:\\/\\//i.test(node[k])) {
+                    if (!window.__sellclipCapturedVideoUrls.includes(node[k])) {
+                      window.__sellclipCapturedVideoUrls.push(node[k]);
+                    }
+                  } else if (typeof node[k] === 'object' && node[k] !== null) {
+                    scan(node[k], depth + 1);
+                  }
                 }
               }
-              return;
-            }
-            if (Array.isArray(node)) {
-              for (let i = 0; i < Math.min(node.length, 60); i++) scan(node[i], depth + 1);
-              return;
-            }
-            if (typeof node === 'object') {
-              for (const k of Object.keys(node)) {
-                if (/playable_url|video_url|video_hd|mp4|download_url/i.test(k) && typeof node[k] === 'string' && /^https?:\\/\\//i.test(node[k])) {
-                  if (!window.__sellclipCapturedVideoUrls.includes(node[k])) {
-                    window.__sellclipCapturedVideoUrls.push(node[k]);
-                  }
-                } else if (typeof node[k] === 'object' && node[k] !== null) {
-                  scan(node[k], depth + 1);
-                }
-              }
-            }
-          };
-          const origFetch = window.fetch;
-          if (typeof origFetch === 'function') {
-            window.fetch = function (...args) {
-              return origFetch.apply(this, args).then((res) => {
-                try {
-                  const ct = res.headers?.get('content-type') || '';
-                  if (ct.includes('json') || ct.includes('text')) {
-                    res.clone().text().then((txt) => {
-                      const matches = txt.match(/https:\\\\?\\/\\\\?\\/[^"'\\s<>]+\\.mp4[^"'\\s<>]*/gi) || [];
-                      for (const raw of matches) {
-                        const clean = raw.replace(/\\\\\\//g, '/').replace(/\\\\u0026/g, '&');
-                        if (!/bytestart=/i.test(clean) && !window.__sellclipCapturedVideoUrls.includes(clean)) {
-                          window.__sellclipCapturedVideoUrls.push(clean);
-                        }
-                      }
-                      try { scan(JSON.parse(txt), 0); } catch {}
-                    }).catch(() => {});
-                  }
-                } catch {}
-                return res;
-              });
             };
-          }
-        })()`,
-        true,
-      )
-      .catch(() => {});
+            const origFetch = window.fetch;
+            if (typeof origFetch === 'function') {
+              window.fetch = function (...args) {
+                return origFetch.apply(this, args).then((res) => {
+                  try {
+                    const ct = res.headers?.get('content-type') || '';
+                    if (ct.includes('json') || ct.includes('text')) {
+                      res.clone().text().then((txt) => {
+                        const matches = txt.match(/https:\\\\?\\/\\\\?\\/[^"'\\s<>]+\\.mp4[^"'\\s<>]*/gi) || [];
+                        for (const raw of matches) {
+                          const clean = raw.replace(/\\\\\\//g, '/').replace(/\\\\u0026/g, '&');
+                          if (!/bytestart=/i.test(clean) && !window.__sellclipCapturedVideoUrls.includes(clean)) {
+                            window.__sellclipCapturedVideoUrls.push(clean);
+                          }
+                        }
+                        try { scan(JSON.parse(txt), 0); } catch {}
+                      }).catch(() => {});
+                    }
+                  } catch {}
+                  return res;
+                });
+              };
+            }
+          })()`,
+          true,
+        )
+        .catch(() => {});
+    };
+    await installVideoUrlTap();
 
     const noLaughClause = req.noLaugh
       ? ' ห้ามคนในวิดีโอหัวเราะ ให้สีหน้าเป็นธรรมชาติและสงบ (no laughing, calm natural expression).'
@@ -2593,380 +2601,628 @@ export async function runAiBrowserGeneration(
       ? ' ใช้เสียงบรรยากาศและเสียงสัมผัสจริงเท่านั้น ไม่มีเสียงพูด'
       : ' โดยให้คุณคิดและกำหนดคำพูดของตัวละครหรือเสียงพากย์ภาษาไทยขึ้นเองโดยอัตโนมัติ ให้เข้ากับสินค้าและบรรยากาศในฉากอย่างเป็นธรรมชาติเหมือนคนใช้จริง';
     const headerSpeechClause = hasAutoSpeechAlready ? '' : autoSpeechClause;
-    const fullVideoPrompt =
-      sameAccountAndProvider && req.videoEngine === 'meta_ai' && req.imageEngine !== 'none'
-        ? `สร้างวิดีโอสมจริงจากภาพที่เพิ่งสร้างด้านบน (ใช้ภาพนั้นเป็นเฟรมแรก ไม่ต้องสร้างภาพใหม่ รักษาสัดส่วนและหน้าตาสินค้าให้เหมือนจริง ห้ามสร้างตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือโลโก้ใดๆ ในภาพ)${headerSpeechClause} ความยาว ${req.durationSec} วินาที: ${cleanVidPrompt}${noLaughClause}`.trim()
-        : `สร้างวิดีโอสมจริงสัดส่วน ${req.aspectRatio} ความยาว ${req.durationSec} วินาที แบบถ่ายไลฟ์สไตล์ธรรมชาติ รักษาหน้าตาสินค้าตามรูปอ้างอิง ห้ามมีตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือลายน้ำใดๆ ในภาพ${headerSpeechClause}: ${cleanVidPrompt}${noLaughClause}`.trim();
+    const continuationSpeechClause = isSilentStyle
+      ? ' ใช้เสียงบรรยากาศและเสียงสัมผัสจริงต่อเนื่องจากคลิปก่อนหน้า ไม่มีเสียงพูด'
+      : ' โดยให้คุณคิดและกำหนดคำพูดภาษาไทยต่อเนื่องจากช่วงก่อนหน้าอย่างเป็นธรรมชาติ พาโชว์จุดเด่นการใช้งานจริงและปิดท้ายชวนกดดูตะกร้าอย่างจริงใจ';
 
-    if (req.videoEngine === 'meta_ai') {
-      await dismissMetaPopups(vidWin);
-    }
-
-    const beforeVidSidebar: MetaSidebarSnapshot =
-      req.videoEngine === 'meta_ai'
-        ? await snapshotMetaSidebarChats(vidWin)
-        : { count: 0, topHref: '', hrefs: [], keys: [] };
-
-    // Always submit our full realistic video prompt into the composer (never click a blind "Animate" button that skips our speech/camera/no-text brief!)
-    if (!(sameAccountAndProvider && req.videoEngine === 'meta_ai' && req.imageEngine !== 'none')) {
-      const filesForVideo: string[] = [];
-      if (generatedImagePath && fs.existsSync(generatedImagePath)) {
-        filesForVideo.push(generatedImagePath);
-      } else {
-        const pFile = await ensureLocalImageFile(store, vidSess, req.presenterImageRef, 'ref_pres');
-        const prodFile = await ensureLocalImageFile(store, vidSess, req.productImageRef, 'ref_prod');
-        if (pFile) filesForVideo.push(pFile);
-        if (prodFile) filesForVideo.push(prodFile);
-      }
-
-      if (filesForVideo.length > 0) {
-        await attachImagesToComposer(vidWin, filesForVideo);
-      }
-    }
-    await fillPromptAndSubmit(vidWin, fullVideoPrompt);
-
-    const stayLockedInStage2Chat =
+    const maxVideoMs = Math.max(2, Math.min(20, req.timeoutMinutes || 10)) * 60_000;
+    const downloadedClipPaths: string[] = [];
+    const downloadedClipHashes = new Set<string>();
+    const seenVideoUrls = new Set<string>();
+    const seenVideoStems = new Set<string>();
+    const tempArtifactsToClean: string[] = [];
+    let prevClipLastFramePath: string | null = null;
+    let stayLockedInActiveChat =
       sameAccountAndProvider && req.videoEngine === 'meta_ai' && req.imageEngine !== 'none';
 
-    if (req.videoEngine === 'meta_ai') {
-      await sleep(2800);
-      await dismissMetaPopups(vidWin);
-      await ensurePromptSubmitted(vidWin);
-      await ensureInsideActiveMetaChat(vidWin, beforeVidSidebar, fullVideoPrompt, stayLockedInStage2Chat);
-    }
-
-    // Poll up to timeoutMinutes for the generated <video> element
-    const maxVideoMs = Math.max(2, Math.min(20, req.timeoutMinutes || 10)) * 60_000;
-    const videoStart = Date.now();
-    manualAction = null;
-    let foundVideoUrl = '';
-    let vidPollTick = 0;
-    let stage3Retried = false;
-    let stage3RetryAt = 0;
-
-    while (Date.now() - videoStart < maxVideoMs) {
-      if (req.isCancelled() || vidWin.isDestroyed()) {
-        throw new Error('ยกเลิกการสร้างวิดีโอ');
+    const buildClipPrompt = (clipIdx: number): string => {
+      const clipNum = clipIdx + 1;
+      if (totalClips === 1) {
+        return stayLockedInActiveChat
+          ? `สร้างวิดีโอสมจริงจากภาพที่เพิ่งสร้างด้านบน (ใช้ภาพนั้นเป็นเฟรมแรก ไม่ต้องสร้างภาพใหม่ รักษาสัดส่วนและหน้าตาสินค้าให้เหมือนจริง ห้ามสร้างตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือโลโก้ใดๆ ในภาพ)${headerSpeechClause} ความยาว ${perClipDurationSec} วินาที: ${cleanVidPrompt}${noLaughClause}`.trim()
+          : `สร้างวิดีโอสมจริงสัดส่วน ${req.aspectRatio} ความยาว ${perClipDurationSec} วินาที แบบถ่ายไลฟ์สไตล์ธรรมชาติ รักษาหน้าตาสินค้าตามรูปอ้างอิง ห้ามมีตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือลายน้ำใดๆ ในภาพ${headerSpeechClause}: ${cleanVidPrompt}${noLaughClause}`.trim();
       }
-      vidPollTick++;
-      if (req.videoEngine === 'meta_ai') {
-        if (vidPollTick <= 6 || vidPollTick % 4 === 0) {
+      if (clipIdx === 0) {
+        const openArc = isSilentStyle
+          ? ' (คลิปที่ 1 ช่วงเปิดฉากและเปิดตัวสินค้าอย่างน่าสนใจ)'
+          : ' (คลิปที่ 1 ช่วงเปิดคลิปแนะนำสินค้าและจุดเด่นแรกให้ชวนติดตาม ยังไม่ต้องพูดปิดท้าย)';
+        return stayLockedInActiveChat
+          ? `สร้างวิดีโอสมจริงคลิปที่ 1/${totalClips} จากภาพที่เพิ่งสร้างด้านบน (ใช้ภาพนั้นเป็นเฟรมแรก ไม่ต้องสร้างภาพใหม่ รักษาสัดส่วนและหน้าตาสินค้าให้เหมือนจริง ห้ามสร้างตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือโลโก้ใดๆ ในภาพ)${headerSpeechClause}${openArc} ความยาว ${perClipDurationSec} วินาที: ${cleanVidPrompt}${noLaughClause}`.trim()
+          : `สร้างวิดีโอสมจริงคลิปที่ 1/${totalClips} สัดส่วน ${req.aspectRatio} ความยาว ${perClipDurationSec} วินาที แบบถ่ายไลฟ์สไตล์ธรรมชาติ รักษาหน้าตาสินค้าตามรูปอ้างอิง ห้ามมีตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือลายน้ำใดๆ ในภาพ${headerSpeechClause}${openArc}: ${cleanVidPrompt}${noLaughClause}`.trim();
+      }
+      const isFinalPart = clipNum === totalClips;
+      const partArc = isFinalPart
+        ? `ช่วงโชว์การใช้งานจริงและปิดท้ายต่อเนื่องเป็นเรื่องเดียวกัน`
+        : `ช่วงขยายรายละเอียดและการใช้งานจริงต่อเนื่องจากคลิปก่อนหน้า`;
+      const frameHint = prevClipLastFramePath
+        ? 'ใช้ภาพเฟรมสุดท้ายของคลิปก่อนหน้าที่แนบเป็นเฟรมเปิดของคลิปนี้โดยตรง'
+        : 'ต่อจากช่วงท้ายของวิดีโอก่อนหน้าด้านบนทันที';
+      return `สร้างวิดีโอต่อเนื่องคลิปที่ ${clipNum}/${totalClips} (${partArc}) สัดส่วน ${req.aspectRatio} ความยาว ${perClipDurationSec} วินาที (${frameHint} รักษาหน้าตาพรีเซนเตอร์ ชุด สินค้า มุมแสง และฉากให้ต่อเนื่องสมจริงเหมือนถ่ายวิดีโอเดียวกัน ห้ามสร้างตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือลายน้ำใดๆ ในภาพ)${continuationSpeechClause}: ${cleanVidPrompt}${noLaughClause}`.trim();
+    };
+
+    try {
+      for (let clipIdx = 0; clipIdx < totalClips; clipIdx++) {
+        if (req.isCancelled() || vidWin.isDestroyed()) {
+          throw new Error('ยกเลิกการสร้างวิดีโอ');
+        }
+        const clipNum = clipIdx + 1;
+        const clipTag = totalClips > 1 ? `คลิปที่ ${clipNum}/${totalClips} ` : '';
+        const pctBase = 56 + Math.round((clipIdx / totalClips) * 34);
+        const pctSpan = Math.max(12, Math.round(32 / totalClips));
+
+        req.onProgress(
+          3,
+          pctBase,
+          `กำลังส่งคำสั่งสร้างวิดีโอ${clipTag}(${perClipDurationSec} วิ) ไปยัง ${req.videoEngine === 'meta_ai' ? 'Meta.ai' : 'Google Flow'}...`,
+          generatedImagePath || undefined,
+        );
+
+        if (req.videoEngine === 'meta_ai') {
           await dismissMetaPopups(vidWin);
         }
-        if (vidPollTick <= 6) {
+
+        const vidBaseline = await snapshotMediaUrls(vidWin);
+        for (const bv of vidBaseline.videos) {
+          seenVideoUrls.add(bv);
+          seenVideoStems.add(normalizeMediaUrlStem(bv));
+        }
+
+        const beforeVidSidebar: MetaSidebarSnapshot =
+          req.videoEngine === 'meta_ai'
+            ? await snapshotMetaSidebarChats(vidWin)
+            : { count: 0, topHref: '', hrefs: [], keys: [] };
+
+        const fullVideoPrompt = buildClipPrompt(clipIdx);
+
+        // Attach reference image(s):
+        // - Clip 1 in same Meta.ai chat: image is already in the chat directly above!
+        // - Clip 1 in fresh chat / Google Flow: attach Stage 2 hero image (or presenter+product).
+        // - Clip 2..N: ALWAYS attach previous clip's extracted final frame so motion/character/scene continue seamlessly!
+        const filesForVideo: string[] = [];
+        if (clipIdx === 0) {
+          if (!stayLockedInActiveChat) {
+            if (generatedImagePath && fs.existsSync(generatedImagePath)) {
+              filesForVideo.push(generatedImagePath);
+            } else {
+              const pFile = await ensureLocalImageFile(store, vidSess, req.presenterImageRef, 'ref_pres');
+              const prodFile = await ensureLocalImageFile(store, vidSess, req.productImageRef, 'ref_prod');
+              if (pFile) filesForVideo.push(pFile);
+              if (prodFile) filesForVideo.push(prodFile);
+            }
+          }
+        } else {
+          if (prevClipLastFramePath && fs.existsSync(prevClipLastFramePath)) {
+            filesForVideo.push(prevClipLastFramePath);
+          } else if (generatedImagePath && fs.existsSync(generatedImagePath)) {
+            filesForVideo.push(generatedImagePath);
+          }
+        }
+
+        if (filesForVideo.length > 0) {
+          await attachImagesToComposer(vidWin, filesForVideo);
+        }
+        await fillPromptAndSubmit(vidWin, fullVideoPrompt);
+
+        if (req.videoEngine === 'meta_ai') {
+          await sleep(2800);
+          await dismissMetaPopups(vidWin);
           await ensurePromptSubmitted(vidWin);
+          await ensureInsideActiveMetaChat(vidWin, beforeVidSidebar, fullVideoPrompt, stayLockedInActiveChat);
+          stayLockedInActiveChat = true;
         }
-        if (vidPollTick === 1 || vidPollTick === 3 || vidPollTick % 5 === 0) {
-          await ensureInsideActiveMetaChat(vidWin, beforeVidSidebar, fullVideoPrompt, stayLockedInStage2Chat);
-        }
-        // Keep main chat container scrolled to the bottom every tick so lazy <video> mounts & plays
-        await vidWin.webContents
-          .executeJavaScript(
-            `(() => {
-              const scrollers = Array.from(document.querySelectorAll('main, [role="main"], div')).filter((el) => {
-                const r = el.getBoundingClientRect();
-                return r.left > 240 && r.width > 400 && r.height > 300 && el.scrollHeight > el.clientHeight + 80;
-              });
-              for (const s of scrollers.slice(-3)) s.scrollTop = s.scrollHeight;
-            })()`,
-            true,
-          )
-          .catch(() => {});
-      }
-      const elapsedSec = Math.round((Date.now() - videoStart) / 1000);
-      const pct = Math.min(88, 62 + Math.round((elapsedSec / Math.max(60, maxVideoMs / 1000)) * 25));
-      req.onProgress(
-        3,
-        pct,
-        `กำลังรอวิดีโอจาก ${req.videoEngine === 'meta_ai' ? 'Meta.ai' : 'Google Flow'} (${elapsedSec} วิ / สูงสุด ${req.timeoutMinutes || 10} นาที)...`,
-        generatedImagePath || undefined,
-      );
 
-      await vidWin.webContents
-        .executeJavaScript(
-          makeHudScript(
-            `ขั้นตอน 3/4: กำลังสร้างวิดีโอ (${elapsedSec} วิ)`,
-            'เปิดหน้าต่างนี้ไว้ระหว่างสร้าง ระบบจะดาวน์โหลดเข้าคลังให้อัตโนมัติทันทีที่คลิปเสร็จ',
-            'video',
-          ),
-          true,
-        )
-        .catch(() => {});
+        const videoStart = Date.now();
+        manualAction = null;
+        let foundVideoUrl = '';
+        let vidPollTick = 0;
+        let stage3Retried = false;
+        let stage3FreshChatRetried = false;
+        let stage3RetryAt = 0;
+        let activeSidebarSnap = beforeVidSidebar;
+        let activePromptForChat = fullVideoPrompt;
 
-      const candidateVideo = (await vidWin.webContents
-        .executeJavaScript(
-          `((baseSet, isMeta) => {
-            const path = location.pathname || '/';
-            // Never harvest Vibes / Discover preview videos while sitting on Meta.ai Home '/'
-            if (isMeta && path === '/') {
-              const bodyTxt = document.body?.innerText || '';
-              if (/ฉันช่วยอะไรคุณได้บ้าง|Ask Meta AI anything/i.test(bodyTxt)) return '';
+        while (Date.now() - videoStart < maxVideoMs) {
+          if (req.isCancelled() || vidWin.isDestroyed()) {
+            throw new Error('ยกเลิกการสร้างวิดีโอ');
+          }
+          vidPollTick++;
+          if (req.videoEngine === 'meta_ai') {
+            if (vidPollTick <= 6 || vidPollTick % 4 === 0) {
+              await dismissMetaPopups(vidWin);
             }
-            const base = new Set(baseSet);
-            const videos = Array.from(document.querySelectorAll('video'));
-            const fresh = [];
-            for (const v of videos) {
-              if (v.closest?.('#sellclip-ai-hud, nav, aside, [role="navigation"]')) continue;
-              const r = v.getBoundingClientRect();
-              // Must be visibly rendered INSIDE the active main chat column (supports 9:16 portrait cards like 170x301!)
-              if (r.left < 220 || Math.min(r.width, r.height) < 120 || Math.max(r.width, r.height) < 180) continue;
-              const src =
-                v.currentSrc ||
-                v.src ||
-                v.querySelector('source')?.src ||
-                v.getAttribute('src') ||
-                '';
-              if (!src || base.has(src)) continue;
-              const vw = Math.max(v.videoWidth || 0, r.width || 0);
-              const vh = Math.max(v.videoHeight || 0, r.height || 0);
-              if (vw < 150 || vh < 150) continue;
-              if (v.readyState >= 1 || /\\.mp4|fbcdn|googleusercontent|blob:/i.test(src)) {
-                fresh.push(src);
-              }
+            if (vidPollTick <= 6) {
+              await ensurePromptSubmitted(vidWin);
             }
-            if (fresh.length > 0) return fresh[fresh.length - 1];
-            // Only accept explicit .mp4 links rendered inside the active main chat column
-            const links = Array.from(document.querySelectorAll('a[href*=".mp4"]'));
-            for (let i = links.length - 1; i >= 0; i--) {
-              if (links[i].closest?.('#sellclip-ai-hud, nav, aside, [role="navigation"]')) continue;
-              const r = links[i].getBoundingClientRect();
-              if (r.left < 220 || r.width < 30 || r.height < 20) continue;
-              const href = links[i].href || '';
-              if (href && !base.has(href)) return href;
+            if (vidPollTick === 1 || vidPollTick === 3 || vidPollTick % 5 === 0) {
+              await ensureInsideActiveMetaChat(vidWin, activeSidebarSnap, activePromptForChat, stayLockedInActiveChat);
             }
-            return '';
-          })(${JSON.stringify(vidBaseline.videos)}, ${JSON.stringify(req.videoEngine === 'meta_ai')})`,
-          true,
-        )
-        .catch(() => '')) as string;
-
-      if (candidateVideo) {
-        if (manualAction === 'USE_LATEST_VIDEO') {
-          foundVideoUrl = candidateVideo;
-          break;
-        }
-        // Small settle delay to ensure video stream is complete
-        await sleep(2500);
-        foundVideoUrl = candidateVideo;
-        break;
-      }
-
-      // Stage 3 self-healing on Meta.ai: detect "คำขอถูกหยุด" / failure OR 50s idle stall (no spinner, no video)!
-      if (req.videoEngine === 'meta_ai' && elapsedSec >= 14) {
-        const stage3Health = (await vidWin.webContents
-          .executeJavaScript(
-            `(() => {
-              const stopBtn = Array.from(document.querySelectorAll('button, [role="button"]')).some((b) => {
-                if (b.closest?.('#sellclip-ai-hud')) return false;
-                const r = b.getBoundingClientRect();
-                return r.width >= 12 && r.height >= 12 && /stop|หยุด/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || ''));
-              });
-              const tail = (document.body?.innerText || '').slice(-1400);
-              const isGenerating = stopBtn || /กำลังสร้างวิดีโอ|กำลังสร้าง|generating|animating/i.test(tail);
-              const isStopped = /คำขอถูกหยุด|request was stopped|something went wrong|ไม่สามารถสร้างวิดีโอ|วิดีโอแบบนี้.*ไม่ได้|ทำให้ตามที่ขอ.*ไม่ได้|ทำให้ไม่ได้|couldn't generate|unable to generate|can't generate/i.test(tail);
-              return { isGenerating, isStopped };
-            })()`,
-            true,
-          )
-          .catch(() => ({ isGenerating: true, isStopped: false }))) as {
-          isGenerating: boolean;
-          isStopped: boolean;
-        };
-
-        const sinceRetrySec = stage3RetryAt ? Math.round((Date.now() - stage3RetryAt) / 1000) : 999;
-
-        if (!stage3Retried && (stage3Health.isStopped || (elapsedSec >= 50 && !stage3Health.isGenerating))) {
-          stage3Retried = true;
-          stage3RetryAt = Date.now();
+            await vidWin.webContents
+              .executeJavaScript(
+                `(() => {
+                  const scrollers = Array.from(document.querySelectorAll('main, [role="main"], div')).filter((el) => {
+                    const r = el.getBoundingClientRect();
+                    return r.left > 240 && r.width > 400 && r.height > 300 && el.scrollHeight > el.clientHeight + 80;
+                  });
+                  for (const s of scrollers.slice(-3)) s.scrollTop = s.scrollHeight;
+                })()`,
+                true,
+              )
+              .catch(() => {});
+          }
+          const elapsedSec = Math.round((Date.now() - videoStart) / 1000);
+          const pct = Math.min(
+            pctBase + pctSpan - 2,
+            pctBase + 2 + Math.round((elapsedSec / Math.max(60, maxVideoMs / 1000)) * (pctSpan - 4)),
+          );
           req.onProgress(
             3,
-            64,
-            'Meta.ai ยังไม่เริ่มสร้างวิดีโอ — กำลังส่งคำสั่งสร้างวิดีโอซ้ำให้อัตโนมัติ...',
+            pct,
+            `กำลังรอวิดีโอ${clipTag}จาก ${req.videoEngine === 'meta_ai' ? 'Meta.ai' : 'Google Flow'} (${elapsedSec} วิ / สูงสุด ${req.timeoutMinutes || 10} นาที)...`,
             generatedImagePath || undefined,
           );
-          await dismissMetaPopups(vidWin);
-          const retryPrompt = `สร้างวิดีโอสั้นแนวตั้ง ${req.aspectRatio} ความยาว ${req.durationSec} วินาที จากภาพที่สร้างด้านบน ให้ภาพเคลื่อนไหวสมจริงเป็นธรรมชาติ${autoSpeechClause} ห้ามมีตัวหนังสือหรือป้ายข้อความในภาพ${noLaughClause}`;
-          await fillPromptAndSubmit(vidWin, retryPrompt);
+
+          await vidWin.webContents
+            .executeJavaScript(
+              makeHudScript(
+                `ขั้นตอน 3/4: กำลังสร้างวิดีโอ${clipTag}(${elapsedSec} วิ)`,
+                totalClips > 1
+                  ? `สร้างต่อเนื่อง ${totalClips} คลิป (คลิปละ ${perClipDurationSec} วิ) แล้วต่อรวมเป็นวิดีโอเดียวอัตโนมัติ`
+                  : 'เปิดหน้าต่างนี้ไว้ระหว่างสร้าง ระบบจะดาวน์โหลดเข้าคลังให้อัตโนมัติทันทีที่คลิปเสร็จ',
+                'video',
+              ),
+              true,
+            )
+            .catch(() => {});
+
+          const blockedUrls = Array.from(seenVideoUrls);
+          const blockedStems = Array.from(seenVideoStems);
+
+          const candidateVideo = (await vidWin.webContents
+            .executeJavaScript(
+              `((baseSet, stemSet, isMeta) => {
+                const path = location.pathname || '/';
+                if (isMeta && path === '/') {
+                  const bodyTxt = document.body?.innerText || '';
+                  if (/ฉันช่วยอะไรคุณได้บ้าง|Ask Meta AI anything/i.test(bodyTxt)) return '';
+                }
+                const normStem = (raw) => {
+                  try { const u = new URL(raw); return u.origin + u.pathname; }
+                  catch { return (raw || '').split('?')[0] || raw; }
+                };
+                const base = new Set(baseSet);
+                const stems = new Set(stemSet);
+                const isSeen = (u) => !u || base.has(u) || stems.has(normStem(u));
+
+                const videos = Array.from(document.querySelectorAll('video'));
+                const fresh = [];
+                for (const v of videos) {
+                  if (v.closest?.('#sellclip-ai-hud, nav, aside, [role="navigation"]')) continue;
+                  const r = v.getBoundingClientRect();
+                  if (r.left < 220 || Math.min(r.width, r.height) < 120 || Math.max(r.width, r.height) < 180) continue;
+                  const src =
+                    v.currentSrc ||
+                    v.src ||
+                    v.querySelector('source')?.src ||
+                    v.getAttribute('src') ||
+                    '';
+                  if (isSeen(src)) continue;
+                  const vw = Math.max(v.videoWidth || 0, r.width || 0);
+                  const vh = Math.max(v.videoHeight || 0, r.height || 0);
+                  if (vw < 150 || vh < 150) continue;
+                  if (v.readyState >= 1 || /\\.mp4|fbcdn|googleusercontent|blob:/i.test(src)) {
+                    fresh.push(src);
+                  }
+                }
+                if (fresh.length > 0) return fresh[fresh.length - 1];
+                const links = Array.from(document.querySelectorAll('a[href*=".mp4"]'));
+                for (let i = links.length - 1; i >= 0; i--) {
+                  if (links[i].closest?.('#sellclip-ai-hud, nav, aside, [role="navigation"]')) continue;
+                  const r = links[i].getBoundingClientRect();
+                  if (r.left < 220 || r.width < 30 || r.height < 20) continue;
+                  const href = links[i].href || '';
+                  if (!isSeen(href)) return href;
+                }
+                return '';
+              })(${JSON.stringify(blockedUrls)}, ${JSON.stringify(blockedStems)}, ${JSON.stringify(req.videoEngine === 'meta_ai')})`,
+              true,
+            )
+            .catch(() => '')) as string;
+
+          if (candidateVideo) {
+            if (manualAction === 'USE_LATEST_VIDEO') {
+              foundVideoUrl = candidateVideo;
+              break;
+            }
+            await sleep(2500);
+            foundVideoUrl = candidateVideo;
+            break;
+          }
+
+          // Stage 3 self-healing on Meta.ai: detect "คำขอถูกหยุด" / failure OR 50s idle stall!
+          if (req.videoEngine === 'meta_ai' && elapsedSec >= 14) {
+            const stage3Health = (await vidWin.webContents
+              .executeJavaScript(
+                `(() => {
+                  const stopBtn = Array.from(document.querySelectorAll('button, [role="button"]')).some((b) => {
+                    if (b.closest?.('#sellclip-ai-hud')) return false;
+                    const r = b.getBoundingClientRect();
+                    return r.width >= 12 && r.height >= 12 && /stop|หยุด/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || ''));
+                  });
+                  const tail = (document.body?.innerText || '').slice(-1400);
+                  const isGenerating = stopBtn || /กำลังสร้างวิดีโอ|กำลังสร้าง|generating|animating/i.test(tail);
+                  const isStopped = /คำขอถูกหยุด|request was stopped|something went wrong|ไม่สามารถสร้างวิดีโอ|วิดีโอแบบนี้.*ไม่ได้|ทำให้ตามที่ขอ.*ไม่ได้|ทำให้ไม่ได้|couldn't generate|unable to generate|can't generate/i.test(tail);
+                  return { isGenerating, isStopped };
+                })()`,
+                true,
+              )
+              .catch(() => ({ isGenerating: true, isStopped: false }))) as {
+              isGenerating: boolean;
+              isStopped: boolean;
+            };
+
+            const sinceRetrySec = stage3RetryAt ? Math.round((Date.now() - stage3RetryAt) / 1000) : 999;
+
+            if (!stage3Retried && (stage3Health.isStopped || (elapsedSec >= 50 && !stage3Health.isGenerating))) {
+              stage3Retried = true;
+              stage3RetryAt = Date.now();
+              req.onProgress(
+                3,
+                pctBase + 4,
+                `Meta.ai ยังไม่เริ่มสร้างวิดีโอ${clipTag}— กำลังส่งคำสั่งซ้ำให้อัตโนมัติ...`,
+                generatedImagePath || undefined,
+              );
+              await dismissMetaPopups(vidWin);
+              const retryPrompt =
+                clipIdx === 0
+                  ? `สร้างวิดีโอสั้นแนวตั้ง ${req.aspectRatio} ความยาว ${perClipDurationSec} วินาที จากภาพที่สร้างด้านบน ให้ภาพเคลื่อนไหวสมจริงเป็นธรรมชาติ${autoSpeechClause} ห้ามมีตัวหนังสือหรือป้ายข้อความในภาพ${noLaughClause}`
+                  : `สร้างวิดีโอต่อเนื่องคลิปที่ ${clipNum}/${totalClips} แนวตั้ง ${req.aspectRatio} ความยาว ${perClipDurationSec} วินาที ต่อจากภาพเฟรมสุดท้ายของคลิปแรก ให้ภาพเคลื่อนไหวสมจริงต่อเนื่องเป็นเรื่องเดียวกัน${continuationSpeechClause} ห้ามมีตัวหนังสือหรือป้ายข้อความในภาพ${noLaughClause}`;
+              activePromptForChat = retryPrompt;
+              if (clipIdx > 0 && prevClipLastFramePath && fs.existsSync(prevClipLastFramePath)) {
+                await attachImagesToComposer(vidWin, [prevClipLastFramePath]);
+              }
+              await fillPromptAndSubmit(vidWin, retryPrompt);
+              await sleep(3000);
+              await ensureInsideActiveMetaChat(vidWin, activeSidebarSnap, retryPrompt, stayLockedInActiveChat);
+              continue;
+            }
+
+            // Extra fallback for Clip 2+ when the original Meta.ai thread stops/refuses: open a clean fresh chat with Clip 1's last frame!
+            if (
+              clipIdx > 0 &&
+              stage3Retried &&
+              !stage3FreshChatRetried &&
+              sinceRetrySec >= 16 &&
+              (stage3Health.isStopped || (sinceRetrySec >= 45 && !stage3Health.isGenerating))
+            ) {
+              stage3FreshChatRetried = true;
+              stage3RetryAt = Date.now();
+              req.onProgress(
+                3,
+                pctBase + 6,
+                `เปิดแชท Meta.ai ใหม่พร้อมเฟรมสุดท้ายจากคลิปก่อนหน้า เพื่อสร้าง${clipTag}ให้ต่อเนื่อง...`,
+                generatedImagePath || undefined,
+              );
+              await loadUrlWithRetry(vidWin, PLATFORM_LOGIN_URLS.meta_ai.studio, /meta\.ai/i);
+              await waitForComposerReady(vidWin, 'meta_ai', req.isCancelled, 60_000);
+              await installVideoUrlTap();
+              await dismissMetaPopups(vidWin);
+              const freshSnap = await snapshotMediaUrls(vidWin);
+              for (const bv of freshSnap.videos) {
+                seenVideoUrls.add(bv);
+                seenVideoStems.add(normalizeMediaUrlStem(bv));
+              }
+              activeSidebarSnap = await snapshotMetaSidebarChats(vidWin);
+              stayLockedInActiveChat = false;
+
+              const freshFiles: string[] = [];
+              if (prevClipLastFramePath && fs.existsSync(prevClipLastFramePath)) {
+                freshFiles.push(prevClipLastFramePath);
+              } else if (generatedImagePath && fs.existsSync(generatedImagePath)) {
+                freshFiles.push(generatedImagePath);
+              }
+              if (freshFiles.length > 0) {
+                await attachImagesToComposer(vidWin, freshFiles);
+              }
+              const freshPrompt = `สร้างวิดีโอสมจริงแนวตั้ง ${req.aspectRatio} ความยาว ${perClipDurationSec} วินาที โดยใช้ภาพที่แนบเป็นเฟรมแรกเพื่อเล่าเรื่องต่อจากคลิปก่อนหน้าแบบเนียนต่อเนื่อง รักษาหน้าตาพรีเซนเตอร์ ชุด และสินค้าให้เหมือนภาพต้นฉบับ${continuationSpeechClause} ห้ามมีตัวหนังสือหรือลายน้ำในภาพ${noLaughClause}`;
+              activePromptForChat = freshPrompt;
+              await fillPromptAndSubmit(vidWin, freshPrompt);
+              await sleep(2800);
+              await dismissMetaPopups(vidWin);
+              await ensurePromptSubmitted(vidWin);
+              await ensureInsideActiveMetaChat(vidWin, activeSidebarSnap, freshPrompt, false);
+              stayLockedInActiveChat = true;
+              continue;
+            }
+
+            // Already exhausted retries and Meta.ai still stopped/refused -> fail fast!
+            if (
+              stage3Retried &&
+              (clipIdx === 0 || stage3FreshChatRetried) &&
+              sinceRetrySec >= 18 &&
+              stage3Health.isStopped
+            ) {
+              throw new Error(`Meta.ai หยุดการสร้างวิดีโอ${clipTag}("คำขอถูกหยุด") — ระบบจะเริ่มใหม่ให้อัตโนมัติ`);
+            }
+          }
+
           await sleep(3000);
-          await ensureInsideActiveMetaChat(vidWin, beforeVidSidebar, retryPrompt, stayLockedInStage2Chat);
-          continue;
         }
 
-        // Already retried once and Meta.ai still stopped/refused -> fail fast instead of hanging 8 minutes!
-        if (stage3Retried && sinceRetrySec >= 18 && stage3Health.isStopped) {
-          throw new Error('Meta.ai หยุดการสร้างวิดีโอ ("คำขอถูกหยุด") — ระบบจะเริ่มใหม่ให้อัตโนมัติ');
+        if (!foundVideoUrl) {
+          throw new Error(
+            `หมดเวลารอวิดีโอ${clipTag}(${req.timeoutMinutes || 10} นาที) — สามารถกดดาวน์โหลดจากหน้าต่าง AI แล้วนำเข้าที่หน้า คลังวิดีโอ ได้`,
+          );
         }
-      }
 
-      await sleep(3000);
-    }
+        // Download THIS clip cleanly (to temp if multi-clip, or directly to videos/ if single-clip)
+        const dlStepPct = totalClips > 1 ? Math.min(91, pctBase + pctSpan - 1) : 92;
+        req.onProgress(
+          totalClips > 1 ? 3 : 4,
+          dlStepPct,
+          totalClips > 1
+            ? `กำลังดาวน์โหลด${clipTag}เตรียมนำมาต่อรวมกัน...`
+            : 'กำลังดาวน์โหลดวิดีโอและบันทึกลงคลังวิดีโอ...',
+          generatedImagePath || undefined,
+        );
+        const clipOutDir = totalClips > 1 ? store.getMediaDir('temp') : store.getMediaDir('videos');
+        const outPath = path.join(clipOutDir, `${req.jobId}_p${clipNum}_${Date.now()}.mp4`);
+        let clipSavedPath = '';
+        let duplicateBlockedTitle: string | null = null;
 
-    if (!foundVideoUrl) {
-      throw new Error(
-        `หมดเวลารอวิดีโอ (${req.timeoutMinutes || 10} นาที) — สามารถกดดาวน์โหลดจากหน้าต่าง AI แล้วนำเข้าที่หน้า คลังวิดีโอ ได้`,
-      );
-    }
+        const acceptIfUniqueClip = (candidatePath: string): boolean => {
+          if (!fs.existsSync(candidatePath) || fs.statSync(candidatePath).size < 15_000) return false;
+          try {
+            const h = hashFileSha256(candidatePath);
+            if (downloadedClipHashes.has(h)) {
+              try {
+                fs.unlinkSync(candidatePath);
+              } catch {
+                // ignore
+              }
+              return false;
+            }
+          } catch {
+            // ignore
+          }
+          const dupTitle = isDuplicateVideoOfAnotherProduct(store, candidatePath, req.productId);
+          if (dupTitle) {
+            duplicateBlockedTitle = dupTitle;
+            try {
+              fs.unlinkSync(candidatePath);
+            } catch {
+              // ignore
+            }
+            return false;
+          }
+          return true;
+        };
 
-    req.onProgress(4, 92, 'กำลังดาวน์โหลดวิดีโอและบันทึกลงคลังวิดีโอ...', generatedImagePath || undefined);
-    const outPath = path.join(store.getMediaDir('videos'), `${req.jobId}_${Date.now()}.mp4`);
-    let savedFinalPath = '';
-    let duplicateBlockedTitle: string | null = null;
+        const foundStem = normalizeMediaUrlStem(foundVideoUrl);
+        const isDirectHttpsVideo = /^https?:\/\//i.test(foundVideoUrl);
+        const matchingNetworkVariants = isDirectHttpsVideo
+          ? capturedMp4Urls
+              .slice()
+              .reverse()
+              .filter((u) => /^https?:\/\//i.test(u) && normalizeMediaUrlStem(u) === foundStem)
+          : [];
+        const candidateUrls = isDirectHttpsVideo
+          ? Array.from(new Set([foundVideoUrl, ...matchingNetworkVariants])).filter(Boolean)
+          : [];
 
-    const acceptIfUniqueProductVideo = (candidatePath: string): boolean => {
-      if (!fs.existsSync(candidatePath) || fs.statSync(candidatePath).size < 15_000) return false;
-      const dupTitle = isDuplicateVideoOfAnotherProduct(store, candidatePath, req.productId);
-      if (dupTitle) {
-        duplicateBlockedTitle = dupTitle;
-        try {
-          fs.unlinkSync(candidatePath);
-        } catch {
-          // ignore
-        }
-        return false;
-      }
-      return true;
-    };
+        let lastDlUiTick = 0;
+        const reportDlProgress = (receivedBytes: number, totalBytes: number) => {
+          const now = Date.now();
+          if (now - lastDlUiTick < 1500) return;
+          lastDlUiTick = now;
+          const mbRec = (receivedBytes / (1024 * 1024)).toFixed(1);
+          const mbTot = totalBytes > 0 ? (totalBytes / (1024 * 1024)).toFixed(1) : '';
+          const pctStr = totalBytes > 0 ? ` • ${Math.min(99, Math.round((receivedBytes / totalBytes) * 100))}%` : '';
+          const msg = mbTot
+            ? `กำลังดาวน์โหลด${clipTag}(${mbRec} / ${mbTot} MB${pctStr})...`
+            : `กำลังดาวน์โหลด${clipTag}(${mbRec} MB)...`;
+          req.onProgress(totalClips > 1 ? 3 : 4, dlStepPct, msg, generatedImagePath || undefined);
+          if (!vidWin.isDestroyed()) {
+            void vidWin.webContents
+              .executeJavaScript(
+                makeHudScript(
+                  `ขั้นตอน ${totalClips > 1 ? '3' : '4'}/4: ${msg}`,
+                  'กำลังดาวน์โหลดอัตโนมัติ (ไม่ต้องกด Save As)',
+                  'video',
+                ),
+                true,
+              )
+              .catch(() => {});
+          }
+        };
 
-    // STRICTLY bind download URLs to THIS exact <video> element (foundVideoUrl)!
-    // NEVER prioritize unrelated GraphQL/fetch/webRequest URLs from other Meta.ai chats or Vibes!
-    const foundStem = normalizeMediaUrlStem(foundVideoUrl);
-    const isDirectHttpsVideo = /^https?:\/\//i.test(foundVideoUrl);
-    const matchingNetworkVariants = isDirectHttpsVideo
-      ? capturedMp4Urls
-          .slice()
-          .reverse()
-          .filter((u) => /^https?:\/\//i.test(u) && normalizeMediaUrlStem(u) === foundStem)
-      : [];
-
-    const candidateUrls = isDirectHttpsVideo
-      ? Array.from(new Set([foundVideoUrl, ...matchingNetworkVariants])).filter(Boolean)
-      : [];
-
-    // Layer 1 (Fastest & 100% Proven on fbcdn.net): Chromium native downloadURL -> permanent silent will-download interceptor
-    // with progress-aware stall watchdog + strict expectedUrl verification!
-    let lastDlUiTick = 0;
-    const reportDlProgress = (receivedBytes: number, totalBytes: number) => {
-      const now = Date.now();
-      if (now - lastDlUiTick < 1500) return;
-      lastDlUiTick = now;
-      const mbRec = (receivedBytes / (1024 * 1024)).toFixed(1);
-      const mbTot = totalBytes > 0 ? (totalBytes / (1024 * 1024)).toFixed(1) : '';
-      const pctStr = totalBytes > 0 ? ` • ${Math.min(99, Math.round((receivedBytes / totalBytes) * 100))}%` : '';
-      const msg = mbTot
-        ? `กำลังดาวน์โหลดวิดีโอ (${mbRec} / ${mbTot} MB${pctStr})...`
-        : `กำลังดาวน์โหลดวิดีโอ (${mbRec} MB)...`;
-      req.onProgress(4, 93, msg, generatedImagePath || undefined);
-      if (!vidWin.isDestroyed()) {
-        void vidWin.webContents
-          .executeJavaScript(makeHudScript(`ขั้นตอน 4/4: ${msg}`, 'กำลังบันทึกเข้าคลังวิดีโออัตโนมัติ (ไม่ต้องกด Save As)', 'video'), true)
-          .catch(() => {});
-      }
-    };
-
-    for (const u of candidateUrls) {
-      if (req.isCancelled()) throw new Error('ผู้ใช้ยกเลิกการสร้างวิดีโอ');
-      if (/^https?:\/\//i.test(u)) {
-        for (let dlTry = 0; dlTry < 2; dlTry++) {
+        for (const u of candidateUrls) {
           if (req.isCancelled()) throw new Error('ผู้ใช้ยกเลิกการสร้างวิดีโอ');
-          const attemptDest = dlTry === 0 ? outPath : outPath.replace(/\.mp4$/i, `_r${dlTry}.mp4`);
-          const okNative = await downloadViaChromiumNative(store, vidWin, vidSess, u, attemptDest, {
+          if (/^https?:\/\//i.test(u)) {
+            for (let dlTry = 0; dlTry < 2; dlTry++) {
+              if (req.isCancelled()) throw new Error('ผู้ใช้ยกเลิกการสร้างวิดีโอ');
+              const attemptDest = dlTry === 0 ? outPath : outPath.replace(/\.mp4$/i, `_r${dlTry}.mp4`);
+              const okNative = await downloadViaChromiumNative(store, vidWin, vidSess, u, attemptDest, {
+                isCancelled: req.isCancelled,
+                onProgress: reportDlProgress,
+              });
+              if (okNative && acceptIfUniqueClip(attemptDest)) {
+                clipSavedPath = attemptDest;
+                break;
+              }
+              if (duplicateBlockedTitle) break;
+              if (dlTry === 0 && !req.isCancelled()) await sleep(1200);
+            }
+            if (clipSavedPath || duplicateBlockedTitle) break;
+          }
+          if (req.isCancelled()) throw new Error('ผู้ใช้ยกเลิกการสร้างวิดีโอ');
+          const dlVid = await downloadBrowserAsset(vidWin, vidSess, u);
+          if (dlVid && dlVid.buf.byteLength >= 15_000) {
+            const ext = dlVid.contentType.includes('webm') ? 'webm' : 'mp4';
+            const dest = ext === 'mp4' ? outPath : outPath.replace(/\.mp4$/i, '.webm');
+            fs.writeFileSync(dest, dlVid.buf);
+            if (acceptIfUniqueClip(dest)) {
+              clipSavedPath = dest;
+              break;
+            }
+            if (duplicateBlockedTitle) break;
+          }
+        }
+
+        if (!clipSavedPath && !req.isCancelled()) {
+          req.onProgress(
+            totalClips > 1 ? 3 : 4,
+            dlStepPct,
+            `กำลังกดเมนูดาวน์โหลด (••• → ดาวน์โหลด) สำหรับ${clipTag}...`,
+            generatedImagePath || undefined,
+          );
+          const btnDest = outPath.replace(/\.mp4$/i, '_btn.mp4');
+          const okOfficial = await tryOfficialDownloadButton(store, vidWin, vidSess, btnDest, {
             isCancelled: req.isCancelled,
             onProgress: reportDlProgress,
           });
-          if (okNative && acceptIfUniqueProductVideo(attemptDest)) {
-            savedFinalPath = attemptDest;
-            break;
+          if (okOfficial && acceptIfUniqueClip(btnDest)) {
+            clipSavedPath = btnDest;
           }
-          if (duplicateBlockedTitle) break;
-          if (dlTry === 0 && !req.isCancelled()) await sleep(1200);
         }
-        if (savedFinalPath || duplicateBlockedTitle) break;
-      }
-      if (req.isCancelled()) throw new Error('ผู้ใช้ยกเลิกการสร้างวิดีโอ');
-      // Layer 2: Authenticated session fetch fallback for the EXACT same foundVideoUrl
-      const dlVid = await downloadBrowserAsset(vidWin, vidSess, u);
-      if (dlVid && dlVid.buf.byteLength >= 15_000) {
-        const ext = dlVid.contentType.includes('webm') ? 'webm' : 'mp4';
-        const dest = ext === 'mp4' ? outPath : outPath.replace(/\.mp4$/i, '.webm');
-        fs.writeFileSync(dest, dlVid.buf);
-        if (acceptIfUniqueProductVideo(dest)) {
-          savedFinalPath = dest;
-          break;
+
+        if (!clipSavedPath && !req.isCancelled()) {
+          req.onProgress(
+            totalClips > 1 ? 3 : 4,
+            dlStepPct,
+            `กำลังบันทึกสตรีม${clipTag}(Stream Capture)...`,
+            generatedImagePath || undefined,
+          );
+          const streamDest = outPath.replace(/\.mp4$/i, '_stream.mp4');
+          const okStream = await capturePlayingVideoViaStream(store, vidWin, streamDest);
+          if (okStream) {
+            const actualStreamPath = fs.existsSync(streamDest) ? streamDest : streamDest.replace(/\.mp4$/i, '.webm');
+            if (acceptIfUniqueClip(actualStreamPath)) {
+              clipSavedPath = actualStreamPath;
+            }
+          }
         }
-        if (duplicateBlockedTitle) break;
-      }
-    }
 
-    // Layer 3: Silent will-download via Meta.ai / Google Flow official Download or "..." More -> ดาวน์โหลด menu on THIS exact <video> card
-    if (!savedFinalPath && !req.isCancelled()) {
-      req.onProgress(4, 94, 'กำลังกดเมนูดาวน์โหลด (••• → ดาวน์โหลด) จากหน้าต่างเบราว์เซอร์...', generatedImagePath || undefined);
-      const btnDest = outPath.replace(/\.mp4$/i, '_btn.mp4');
-      const okOfficial = await tryOfficialDownloadButton(store, vidWin, vidSess, btnDest, {
-        isCancelled: req.isCancelled,
-        onProgress: reportDlProgress,
-      });
-      if (okOfficial && acceptIfUniqueProductVideo(btnDest)) {
-        savedFinalPath = btnDest;
-      }
-    }
+        if (!clipSavedPath && !req.isCancelled() && foundVideoUrl.startsWith('blob:')) {
+          const dlBlob = await downloadBrowserAsset(vidWin, vidSess, foundVideoUrl);
+          if (dlBlob && dlBlob.buf.byteLength >= 15_000) {
+            const ext = dlBlob.contentType.includes('webm') ? 'webm' : 'mp4';
+            const dest = ext === 'mp4' ? outPath : outPath.replace(/\.mp4$/i, '.webm');
+            fs.writeFileSync(dest, dlBlob.buf);
+            if (acceptIfUniqueClip(dest)) {
+              clipSavedPath = dest;
+            }
+          }
+        }
+        if (req.isCancelled()) throw new Error('ผู้ใช้ยกเลิกการสร้างวิดีโอ');
 
-    // Layer 4: Fallback — capture playing <video> stream directly from THIS exact <video> element + remux to H.264 MP4 via FFmpeg
-    if (!savedFinalPath && !req.isCancelled()) {
-      req.onProgress(4, 96, 'กำลังบันทึกสตรีมวิดีโอความละเอียดสูงลงคลัง (Stream Capture)...', generatedImagePath || undefined);
-      const streamDest = outPath.replace(/\.mp4$/i, '_stream.mp4');
-      const okStream = await capturePlayingVideoViaStream(store, vidWin, streamDest);
-      if (okStream) {
-        const actualStreamPath = fs.existsSync(streamDest) ? streamDest : streamDest.replace(/\.mp4$/i, '.webm');
-        if (acceptIfUniqueProductVideo(actualStreamPath)) {
-          savedFinalPath = actualStreamPath;
+        if (!clipSavedPath || !fs.existsSync(clipSavedPath)) {
+          if (duplicateBlockedTitle) {
+            throw new Error(
+              `ตรวจพบวิดีโอซ้ำกับสินค้าอื่น ("${String(duplicateBlockedTitle).slice(0, 42)}") — ระบบปฏิเสธเพื่อป้องกันการโพสต์คลิปผิดสินค้าและจะสร้างใหม่ให้อัตโนมัติ`,
+            );
+          }
+          throw new Error(
+            `ไม่สามารถดาวน์โหลด${clipTag}อัตโนมัติได้ (พบลิงก์ ${candidateUrls.length} รายการ: ${foundVideoUrl.slice(0, 48)}) — กรุณากดดาวน์โหลดในหน้าต่าง Meta.ai แล้วนำเข้าที่หน้า คลังวิดีโอ`,
+          );
+        }
+
+        seenVideoUrls.add(foundVideoUrl);
+        seenVideoStems.add(foundStem);
+        try {
+          downloadedClipHashes.add(hashFileSha256(clipSavedPath));
+        } catch {
+          // ignore
+        }
+        downloadedClipPaths.push(clipSavedPath);
+
+        // Extract final crisp frame of Clip `clipNum` so Clip `clipNum + 1` starts seamlessly from the exact ending frame!
+        if (clipIdx < totalClips - 1) {
+          req.onProgress(
+            3,
+            Math.min(90, pctBase + pctSpan),
+            `ดาวน์โหลด${clipTag}สำเร็จ! กำลังดึงเฟรมสุดท้ายเพื่อสร้างคลิปที่ ${clipNum + 1}/${totalClips} ให้ต่อเนื่อง...`,
+            generatedImagePath || undefined,
+          );
+          const lastFrame = await extractLastFrame(store, clipSavedPath, `${req.jobId}_p${clipNum}_end`);
+          if (lastFrame) {
+            prevClipLastFramePath = lastFrame;
+            tempArtifactsToClean.push(lastFrame);
+          }
+          await sleep(1000);
         }
       }
-    }
 
-    // Final blob fallback if foundVideoUrl is a blob: URL and Layer 3 & 4 didn't succeed
-    if (!savedFinalPath && !req.isCancelled() && foundVideoUrl.startsWith('blob:')) {
-      const dlBlob = await downloadBrowserAsset(vidWin, vidSess, foundVideoUrl);
-      if (dlBlob && dlBlob.buf.byteLength >= 15_000) {
-        const ext = dlBlob.contentType.includes('webm') ? 'webm' : 'mp4';
-        const dest = ext === 'mp4' ? outPath : outPath.replace(/\.mp4$/i, '.webm');
-        fs.writeFileSync(dest, dlBlob.buf);
-        if (acceptIfUniqueProductVideo(dest)) {
-          savedFinalPath = dest;
-        }
+      // Detach scoped network listener cleanly
+      try {
+        vidSess.webRequest.onResponseStarted(null);
+      } catch {
+        // ignore
       }
-    }
-    if (req.isCancelled()) throw new Error('ผู้ใช้ยกเลิกการสร้างวิดีโอ');
 
-    // Detach scoped network listener cleanly
-    try {
-      vidSess.webRequest.onResponseStarted(null);
-    } catch {
-      // ignore
-    }
-
-    if (!savedFinalPath || !fs.existsSync(savedFinalPath)) {
-      if (duplicateBlockedTitle) {
-        throw new Error(
-          `ตรวจพบวิดีโอซ้ำกับสินค้าอื่น ("${String(duplicateBlockedTitle).slice(0, 42)}") — ระบบปฏิเสธเพื่อป้องกันการโพสต์คลิปผิดสินค้าและจะสร้างใหม่ให้อัตโนมัติ`,
+      // STAGE 4: If multi-clip (2+ clips), seamlessly stitch into ONE merged video via FFmpeg!
+      let savedFinalPath = downloadedClipPaths[0] || '';
+      if (downloadedClipPaths.length >= 2) {
+        req.onProgress(
+          4,
+          93,
+          `กำลังต่อรวมวิดีโอต่อเนื่องทั้ง ${downloadedClipPaths.length} คลิปเข้าเป็นวิดีโอเดียวด้วย FFmpeg...`,
+          generatedImagePath || undefined,
         );
+        if (!vidWin.isDestroyed()) {
+          await vidWin.webContents
+            .executeJavaScript(
+              makeHudScript(
+                `ขั้นตอน 4/4: กำลังรวม ${downloadedClipPaths.length} คลิปเป็นวิดีโอเดียว...`,
+                'ระบบกำลังต่อคลิปทั้งหมดแบบเนียนต่อเนื่องพร้อมเสียงครบถ้วนแล้วเก็บลงคลัง',
+                'video',
+              ),
+              true,
+            )
+            .catch(() => {});
+        }
+        const merged = await concatVideoClips(store, downloadedClipPaths, req.jobId);
+        savedFinalPath = merged.filePath;
+        // Mark temporary part files for cleanup so ONLY the merged single video remains in storage
+        for (const tmpPart of downloadedClipPaths) {
+          if (tmpPart !== savedFinalPath) tempArtifactsToClean.push(tmpPart);
+        }
       }
-      throw new Error(
-        `ไม่สามารถดาวน์โหลดไฟล์วิดีโออัตโนมัติได้ (พบลิงก์ ${candidateUrls.length} รายการ: ${foundVideoUrl.slice(0, 48)}) — กรุณากดดาวน์โหลดในหน้าต่าง Meta.ai แล้วนำเข้าที่หน้า คลังวิดีโอ`,
-      );
+
+      if (!savedFinalPath || !fs.existsSync(savedFinalPath)) {
+        throw new Error('ไม่สามารถสร้างและรวมไฟล์วิดีโอสุดท้ายได้');
+      }
+
+      generationSucceeded = true;
+      if (!vidWin.isDestroyed()) {
+        await vidWin.webContents
+          .executeJavaScript(
+            makeHudScript(
+              downloadedClipPaths.length >= 2
+                ? `✅ รวม ${downloadedClipPaths.length} คลิปเป็นวิดีโอเดียวและบันทึกลงคลังเรียบร้อย!`
+                : '✅ สร้างวิดีโอและบันทึกลงคลัง SellClip เรียบร้อย!',
+              path.basename(savedFinalPath),
+              'video',
+            ),
+            true,
+          )
+          .catch(() => {});
+      }
+
+      return {
+        videoFilePath: savedFinalPath,
+        generatedImagePath,
+        mergedClipCount: downloadedClipPaths.length,
+      };
+    } finally {
+      // Clean up temporary part clips & bridge frames (never touch the final merged MP4!)
+      for (const f of tempArtifactsToClean) {
+        try {
+          if (f && fs.existsSync(f)) fs.unlinkSync(f);
+        } catch {
+          // ignore
+        }
+      }
     }
-
-    generationSucceeded = true;
-    await vidWin.webContents
-      .executeJavaScript(
-        makeHudScript('✅ สร้างวิดีโอและบันทึกลงคลัง SellClip เรียบร้อย!', path.basename(savedFinalPath), 'video'),
-        true,
-      )
-      .catch(() => {});
-
-    return {
-      videoFilePath: savedFinalPath,
-      generatedImagePath,
-    };
   } finally {
     activeBrowserJobClosers.delete(req.jobId);
     for (const s of trackedSessions) {
