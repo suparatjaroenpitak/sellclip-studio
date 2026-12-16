@@ -2065,7 +2065,7 @@ export async function runAiBrowserGeneration(
     providerHostRe: RegExp,
   ) => {
     let lastErr: unknown = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 5; attempt++) {
       if (req.isCancelled() || win.isDestroyed()) {
         throw new Error('ยกเลิกการสร้างวิดีโอ');
       }
@@ -2093,18 +2093,43 @@ export async function runAiBrowserGeneration(
       } catch (err) {
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
+        if (/ยกเลิกการสร้างวิดีโอ/.test(msg)) throw err;
         // Harmless redirect abort when page already landed on target site (e.g. meta.ai redirect)
         const currentUrl = !win.isDestroyed() ? win.webContents.getURL() : '';
         if (/ERR_ABORTED/i.test(msg) && providerHostRe.test(currentUrl)) {
           await sleep(1200);
           return;
         }
-        if (attempt < 2) {
-          await sleep(1800 + attempt * 1200);
+        const isTransientNet =
+          /ERR_NAME_NOT_RESOLVED|ERR_INTERNET_DISCONNECTED|ERR_CONNECTION_|ERR_TIMED_OUT|ERR_NETWORK_CHANGED|ERR_FAILED|หมดเวลา/i.test(
+            msg,
+          );
+        const maxAttempts = isTransientNet ? 5 : 3;
+        if (attempt + 1 < maxAttempts) {
+          const waitMs = isTransientNet ? (attempt + 1) * 3500 : 1800 + attempt * 1200;
+          req.onProgress?.(
+            1,
+            12,
+            isTransientNet
+              ? `🌐 เน็ต/DNS สะดุดชั่วคราว (${msg.slice(0, 48)}) — กำลังลองเชื่อมต่อใหม่ครั้งที่ ${attempt + 2}/${maxAttempts}...`
+              : `กำลังลองโหลดหน้า ${url} ใหม่ครั้งที่ ${attempt + 2}/${maxAttempts}...`,
+          );
+          const steps = Math.ceil(waitMs / 500);
+          for (let s = 0; s < steps; s++) {
+            if (req.isCancelled() || win.isDestroyed()) throw new Error('ยกเลิกการสร้างวิดีโอ');
+            await sleep(500);
+          }
+        } else {
+          break;
         }
       }
     }
-    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || `โหลดหน้า ${url} ไม่สำเร็จ`));
+    const finalMsg = lastErr instanceof Error ? lastErr.message : String(lastErr || `โหลดหน้า ${url} ไม่สำเร็จ`);
+    throw new Error(
+      /ERR_NAME_NOT_RESOLVED|ERR_INTERNET_DISCONNECTED/i.test(finalMsg)
+        ? `ไม่สามารถเชื่อมต่ออินเทอร์เน็ต/DNS ไปยัง ${url} ได้ (${finalMsg}) — กรุณาตรวจสอบ Wi-Fi/เน็ตบนเครื่องแล้วลองใหม่`
+        : finalMsg,
+    );
   };
 
   const openOrSwitchWindow = async (provider: 'meta_ai' | 'google_flow', acctId: string | null) => {

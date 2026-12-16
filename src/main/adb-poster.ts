@@ -1186,10 +1186,38 @@ export async function publishShopeeVideoViaAdb(
       const safeUrl = offerPortalMatch ? `https://shopee.co.th/product/0/${offerPortalMatch[1]}` : rawAffUrl;
 
       let enteredAddProd = false;
-      for (let openTry = 0; openTry < 3 && !enteredAddProd; openTry++) {
+      for (let openTry = 0; openTry < 4 && !enteredAddProd; openTry++) {
         await ensureCaptionOverlayDismissed(adb, req.serial, screen);
-        // Verified "แตะเพื่อเพิ่มสินค้า" pill on PublishVideoActivity (x=76%, y=30.8%)
-        await safeTap(adb, req.serial, screen.w * 0.76, screen.h * 0.308);
+        if (openTry === 0) {
+          // Verified "แตะเพื่อเพิ่มสินค้า" pill on PublishVideoActivity (x=76%, y=30.8%)
+          await safeTap(adb, req.serial, screen.w * 0.76, screen.h * 0.308);
+        } else {
+          // On retry, locate the exact "เพิ่มสินค้า" / "เพิ่ม >" node dynamically (handles shifted banners / aspect ratios!)
+          const pubNodes = await dumpUiNodes(adb, req.serial);
+          const addProdNode =
+            pubNodes.find(
+              (n) =>
+                n.cy > screen.h * 0.24 &&
+                n.cy < screen.h * 0.46 &&
+                /แตะเพื่อเพิ่มสินค้า|เพิ่มสินค้า|add\s*product/i.test(`${n.text} ${n.desc}`),
+            ) ||
+            pubNodes.find(
+              (n) =>
+                n.cy > screen.h * 0.24 &&
+                n.cy < screen.h * 0.46 &&
+                n.cx > screen.w * 0.65 &&
+                /^(เพิ่ม|add)$/i.test(n.text.trim()),
+            );
+          if (addProdNode) {
+            await safeTap(adb, req.serial, addProdNode.cx, addProdNode.cy);
+          } else if (openTry === 1) {
+            await safeTap(adb, req.serial, screen.w * 0.89, screen.h * 0.308);
+          } else if (openTry === 2) {
+            await safeTap(adb, req.serial, screen.w * 0.50, screen.h * 0.308);
+          } else {
+            await safeTap(adb, req.serial, screen.w * 0.76, screen.h * 0.345);
+          }
+        }
         await sleep(2800);
         const addProdAct = await getCurrentActivity(adb, req.serial);
         if (!/PublishVideoActivity/i.test(addProdAct)) {
