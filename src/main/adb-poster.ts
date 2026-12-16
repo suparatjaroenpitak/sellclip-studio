@@ -299,9 +299,10 @@ async function resolveShopeeCanonicalUrl(url: string): Promise<string | null> {
       signal: AbortSignal.timeout(8_000),
     });
     const loc = resp.headers.get('location') || '';
+    // Strictly match a REAL non-zero shopId (never product/0/ or affiliate.shopee.co.th portal!)
     const m =
-      loc.match(/\/(?:opaanlp|product)\/(\d{4,15})\/(\d{7,19})/i) ||
-      loc.match(/-i\.(\d{4,15})\.(\d{7,19})/);
+      loc.match(/\/(?:opaanlp|product)\/([1-9]\d{3,14})\/(\d{7,19})/i) ||
+      loc.match(/-i\.([1-9]\d{3,14})\.(\d{7,19})/);
     if (m) {
       return `https://shopee.co.th/product/${m[1]}/${m[2]}`;
     }
@@ -597,6 +598,7 @@ export interface AdbShopeePostRequest {
   caption: string;
   hashtags: string[];
   affiliateLink: string;
+  fallbackProductUrl?: string;
   aiLabel: boolean;
   disableWhatsappShare?: boolean;
   autoSubmit?: boolean;
@@ -1182,8 +1184,14 @@ export async function publishShopeeVideoViaAdb(
       let affiliateAttached = false;
       let affiliateFailReason = 'เปิดหน้าเพิ่มสินค้าไม่สำเร็จ';
       const rawAffUrl = req.affiliateLink.replace(/[\s\u200B-\u200D\uFEFF]+/g, '');
-      const offerPortalMatch = rawAffUrl.match(/affiliate\.shopee\.co\.th\/offer\/product_offer\/(\d{7,19})/i);
-      const safeUrl = offerPortalMatch ? `https://shopee.co.th/product/0/${offerPortalMatch[1]}` : rawAffUrl;
+      const cleanFallbackUrl = (req.fallbackProductUrl || '').replace(/[\s\u200B-\u200D\uFEFF]+/g, '');
+      const offerPortalMatch = rawAffUrl.match(/affiliate\.shopee\.co\.th\/(?:universal-link\/)?offer\/product_offer\/(\d{7,19})/i);
+      const safeUrl =
+        offerPortalMatch && cleanFallbackUrl
+          ? cleanFallbackUrl
+          : offerPortalMatch
+            ? `https://shopee.co.th/product/0/${offerPortalMatch[1]}`
+            : rawAffUrl;
 
       let enteredAddProd = false;
       for (let openTry = 0; openTry < 4 && !enteredAddProd; openTry++) {
@@ -1264,7 +1272,9 @@ export async function publishShopeeVideoViaAdb(
           for (let importCycle = 0; importCycle < 2 && !hasProduct; importCycle++) {
             let urlToPaste = safeUrl;
             if (importCycle === 1) {
-              const canonical = await resolveShopeeCanonicalUrl(safeUrl);
+              const canonical =
+                (cleanFallbackUrl && cleanFallbackUrl !== safeUrl ? cleanFallbackUrl : null) ||
+                (await resolveShopeeCanonicalUrl(safeUrl));
               if (canonical && canonical !== safeUrl) {
                 urlToPaste = canonical;
               }

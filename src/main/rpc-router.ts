@@ -73,7 +73,7 @@ import {
   launchScrcpyMirror,
 } from './adb-tools';
 import { planAiVideoEdit } from './ai-editor';
-import { refreshAffiliateLinks } from './link-refresher';
+import { healSingleShopeeAffiliateLink, refreshAffiliateLinks } from './link-refresher';
 import { STUDIO_MCP_TOOLS, StudioMcpServer } from './mcp-server';
 import { newId, StudioStore } from './store';
 
@@ -445,7 +445,7 @@ export class StudioRpcRouter {
           po.resultNote = 'หยุดค้างจากการปิดโปรแกรมรอบก่อน — สามารถกดโพสต์ใหม่ได้';
         }
         if (po.status !== 'published' && po.affiliateLink) {
-          const m = po.affiliateLink.match(/affiliate\.shopee\.co\.th\/offer\/product_offer\/(\d{7,19})/i);
+          const m = po.affiliateLink.match(/affiliate\.shopee\.co\.th\/(?:universal-link\/)?offer\/product_offer\/(\d{7,19})/i);
           if (m) {
             po.affiliateLink = `https://shopee.co.th/product/0/${m[1]}`;
           }
@@ -459,7 +459,7 @@ export class StudioRpcRouter {
       }
       for (const pr of d.products) {
         if (pr.sourcePlatform === 'shopee' && pr.affiliateUrl) {
-          const m = pr.affiliateUrl.match(/affiliate\.shopee\.co\.th\/offer\/product_offer\/(\d{7,19})/i);
+          const m = pr.affiliateUrl.match(/affiliate\.shopee\.co\.th\/(?:universal-link\/)?offer\/product_offer\/(\d{7,19})/i);
           if (m) {
             pr.affiliateUrl = `https://shopee.co.th/product/0/${m[1]}`;
             pr.externalProductId = m[1];
@@ -2419,7 +2419,7 @@ export class StudioRpcRouter {
           });
           if (lastRes?.status === 'published') break;
           const failTxt = lastRes?.resultNote || '';
-          if (/ไม่พบไฟล์วิดีโอในเครื่อง/.test(failTxt)) break;
+          if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว/.test(failTxt)) break;
           if (attempt >= 2 && /\[UNAVAILABLE_ON_SHOPEE\]/.test(failTxt)) {
             this.removeOutOfStockProduct(post.productId, 'สินค้าหมดสต็อก/ไม่พร้อมจำหน่ายบน Shopee Video');
             break;
@@ -2865,12 +2865,68 @@ export class StudioRpcRouter {
       });
 
       try {
+        // Pre-post Just-In-Time Shopee Link Auto-Healer:
+        // Automatically repairs broken portal-redirect short links (affiliate.shopee.co.th/universal-link/...)
+        // and legacy `product/0/<id>` links into REAL `s.shopee.co.th` + real-shopId URLs BEFORE touching the phone,
+        // and immediately removes confirmed out-of-stock products without wasting retries!
+        let fallbackProductUrl = '';
+        if (verifiedLink) {
+          const healRes = await healSingleShopeeAffiliateLink(
+            this.store,
+            acct?.id || null,
+            verifiedLink,
+            prod?.externalProductId,
+          );
+          if (healRes.outOfStock) {
+            this.removeOutOfStockProduct(
+              resolvedProductId,
+              healRes.reason || 'สินค้าหมดสต็อก/ไม่พร้อมจำหน่ายบน Shopee',
+            );
+            const oosNote = `ยกเลิกการโพสต์เพราะสินค้าหมดสต็อก/ถูกลบจาก Shopee แล้ว (${healRes.reason || '฿-'}) [UNAVAILABLE_ON_SHOPEE]`;
+            this.store.update((d) => {
+              const target = d.posts.find((x) => x.id === id);
+              if (target) {
+                target.status = 'failed';
+                target.resultNote = oosNote;
+                target.updatedAt = new Date().toISOString();
+              }
+            });
+            return this.store.getState().posts.find((x) => x.id === id);
+          }
+          if (healRes.canonicalProductUrl) {
+            fallbackProductUrl = healRes.canonicalProductUrl;
+          }
+          if (healRes.healed && healRes.affiliateUrl) {
+            verifiedLink = healRes.affiliateUrl;
+            const nowIso = new Date().toISOString();
+            this.store.update((d) => {
+              const targetPost = d.posts.find((x) => x.id === id);
+              if (targetPost) {
+                targetPost.affiliateLink = verifiedLink;
+                targetPost.updatedAt = nowIso;
+              }
+              if (resolvedProductId) {
+                const targetProd = d.products.find((pr) => pr.id === resolvedProductId);
+                if (targetProd) {
+                  targetProd.affiliateUrl = verifiedLink;
+                  if (healRes.itemId) targetProd.externalProductId = healRes.itemId;
+                  if (healRes.livePrice && healRes.livePrice > 0) targetProd.price = healRes.livePrice;
+                  targetProd.linkStatus = 'ok';
+                  targetProd.linkUpdatedAt = nowIso;
+                  targetProd.updatedAt = nowIso;
+                }
+              }
+            });
+          }
+        }
+
         const res = await publishShopeeVideoViaAdb(this.store, {
           serial: targetSerial,
           videoFilePath: vid.filePath,
           caption: verifiedCaption,
           hashtags: verifiedHashtags,
           affiliateLink: verifiedLink,
+          fallbackProductUrl: fallbackProductUrl || undefined,
           aiLabel: post.aiLabel !== false,
           disableWhatsappShare:
             opts.disableWhatsappShare !== undefined
@@ -3031,7 +3087,7 @@ export class StudioRpcRouter {
             break;
           }
           const qFailTxt = result?.resultNote || '';
-          if (/ไม่พบไฟล์วิดีโอในเครื่อง/.test(qFailTxt)) {
+          if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว/.test(qFailTxt)) {
             break;
           }
           if (postTry >= 2 && /\[UNAVAILABLE_ON_SHOPEE\]/.test(qFailTxt)) {
@@ -3447,7 +3503,7 @@ export class StudioRpcRouter {
               break;
             }
             lastPostNote = pubRes?.resultNote || 'ไม่ทราบสาเหตุ';
-            if (/ไม่พบไฟล์วิดีโอในเครื่อง/.test(lastPostNote)) break;
+            if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว/.test(lastPostNote)) break;
             if (postTry >= 2 && /\[UNAVAILABLE_ON_SHOPEE\]/.test(lastPostNote)) {
               const removedLabel = this.removeOutOfStockProduct(
                 freshProd.id,

@@ -26,19 +26,441 @@ function extractShopeeItemIdFromUrl(url: string, fallbackExtId?: string): string
   return '';
 }
 
+function isRealCanonicalShopeeProductUrl(url: string): boolean {
+  return /^https?:\/\/(?:www\.)?shopee\.co\.th\/(?:product|opaanlp)\/[1-9]\d{3,14}\/\d{7,19}/i.test(url || '');
+}
+
+export interface ShopeeLinkTargetCheck {
+  isBrokenPortalOrZero: boolean;
+  canonicalProductUrl: string;
+  itemId: string;
+  redirectLocation: string;
+}
+
+/**
+ * Fast 1-hop `redirect: 'manual'` check on any Shopee URL / s.shopee.co.th short link.
+ * Detects broken Affiliate Portal redirects (`affiliate.shopee.co.th/universal-link/offer/product_offer/...`)
+ * and synthetic `shopee.co.th/product/0/<id>` placeholders that Shopee Video's "กรอกลิงก์สินค้า" rejects as "ไม่มีสินค้า"!
+ */
+export async function verifyShopeeShortLinkTarget(
+  rawUrl: string,
+  fallbackExtId?: string,
+): Promise<ShopeeLinkTargetCheck> {
+  const clean = (rawUrl || '').replace(/[\s\u200B-\u200D\uFEFF]+/g, '');
+  if (!clean || !/^https?:\/\//i.test(clean)) {
+    return {
+      isBrokenPortalOrZero: true,
+      canonicalProductUrl: '',
+      itemId: extractShopeeItemIdFromUrl('', fallbackExtId),
+      redirectLocation: '',
+    };
+  }
+
+  // Already a raw portal URL or synthetic product/0/ URL -> immediately flagged for healing!
+  if (
+    /affiliate\.shopee\.co\.th/i.test(clean) ||
+    /shopee\.co\.th\/(?:product|opaanlp)\/0\/\d+/i.test(clean)
+  ) {
+    return {
+      isBrokenPortalOrZero: true,
+      canonicalProductUrl: '',
+      itemId: extractShopeeItemIdFromUrl(clean, fallbackExtId),
+      redirectLocation: clean,
+    };
+  }
+
+  // Already a genuine real-shopId canonical Shopee product URL!
+  const directReal =
+    clean.match(/shopee\.co\.th\/(?:product|opaanlp)\/([1-9]\d{3,14})\/(\d{7,19})/i) ||
+    clean.match(/-i\.([1-9]\d{3,14})\.(\d{7,19})/);
+  if (directReal) {
+    return {
+      isBrokenPortalOrZero: false,
+      canonicalProductUrl: `https://shopee.co.th/product/${directReal[1]}/${directReal[2]}`,
+      itemId: directReal[2],
+      redirectLocation: clean,
+    };
+  }
+
+  // Short link (s.shopee.co.th / shp.ee) -> inspect 301/302 Location without wasting bandwidth
+  if (/^https?:\/\/(?:s\.shopee\.co\.th|shp\.ee)\//i.test(clean)) {
+    try {
+      const resp = await fetch(clean, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36',
+        },
+        signal: AbortSignal.timeout(8_000),
+      });
+      const loc = resp.headers.get('location') || '';
+      const locReal =
+        loc.match(/\/(?:opaanlp|product)\/([1-9]\d{3,14})\/(\d{7,19})/i) ||
+        loc.match(/-i\.([1-9]\d{3,14})\.(\d{7,19})/);
+      if (locReal) {
+        return {
+          isBrokenPortalOrZero: false,
+          canonicalProductUrl: `https://shopee.co.th/product/${locReal[1]}/${locReal[2]}`,
+          itemId: locReal[2],
+          redirectLocation: loc,
+        };
+      }
+      const isBroken =
+        /affiliate\.shopee\.co\.th/i.test(loc) ||
+        /\/(?:opaanlp|product)\/0\/\d+/i.test(loc);
+      return {
+        isBrokenPortalOrZero: isBroken,
+        canonicalProductUrl: '',
+        itemId: extractShopeeItemIdFromUrl(loc, fallbackExtId),
+        redirectLocation: loc,
+      };
+    } catch {
+      return {
+        isBrokenPortalOrZero: false,
+        canonicalProductUrl: '',
+        itemId: extractShopeeItemIdFromUrl(clean, fallbackExtId),
+        redirectLocation: '',
+      };
+    }
+  }
+
+  return {
+    isBrokenPortalOrZero: false,
+    canonicalProductUrl: '',
+    itemId: extractShopeeItemIdFromUrl(clean, fallbackExtId),
+    redirectLocation: clean,
+  };
+}
+
+interface OfferDetailInspectionResult {
+  loginOrCaptcha: boolean;
+  checked: boolean;
+  live: boolean;
+  outOfStock: boolean;
+  outOfStockReason?: string;
+  livePrice: number;
+  canonicalProductUrl: string;
+  mintedShortUrl: string;
+}
+
+/**
+ * Inspects a single Shopee Affiliate offer page (`affiliate.shopee.co.th/offer/product_offer/<itemId>`)
+ * inside an existing authenticated hidden BrowserWindow to:
+ * 1. Verify live stock vs out-of-stock (`฿-` + blank offer after full 4.5s settle + no spinner)
+ * 2. Extract the REAL canonical `https://shopee.co.th/product/<realShopId>/<itemId>` from "ดูสินค้า"
+ * 3. Optionally click the official "เอา ลิงก์" button to mint a verified `https://s.shopee.co.th/...`
+ *    short link pointing to `shopee.co.th/opaanlp/<realShopId>/<itemId>` (NEVER affiliate.shopee.co.th!)
+ */
+async function inspectShopeeOfferPageOnWindow(
+  win: import('electron').BrowserWindow,
+  itemId: string,
+  mintShortLinkIfLive: boolean,
+): Promise<OfferDetailInspectionResult> {
+  const empty: OfferDetailInspectionResult = {
+    loginOrCaptcha: false,
+    checked: false,
+    live: false,
+    outOfStock: false,
+    livePrice: 0,
+    canonicalProductUrl: '',
+    mintedShortUrl: '',
+  };
+  if (!itemId || win.isDestroyed()) return empty;
+
+  try {
+    await win.loadURL(`https://affiliate.shopee.co.th/offer/product_offer/${itemId}`);
+    interface OfferPageState {
+      loginOrCaptcha: boolean;
+      hasSection: boolean;
+      spinning: boolean;
+      blankOffer: boolean;
+      explicitOutOfStock: boolean;
+      livePrice: number;
+      viewProductHref: string;
+    }
+    let pageState: OfferPageState | null = null;
+
+    for (let tick = 0; tick < 5; tick++) {
+      await sleep(950);
+      if (win.isDestroyed()) return empty;
+      pageState = (await win.webContents
+        .executeJavaScript(
+          `(() => {
+            const url = location.href || '';
+            const txt = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim();
+            const loginOrCaptcha = /\\/login|verify|captcha/i.test(url) || (/เข้าสู่ระบบ|log in|verify to continue|captcha/i.test(txt.slice(0, 500)) && !/รายละเอียดข้อเสนอสินค้า|Product Offer Details/i.test(txt));
+            if (loginOrCaptcha) return { loginOrCaptcha: true, hasSection: false, spinning: false, blankOffer: false, explicitOutOfStock: false, livePrice: 0, viewProductHref: '' };
+            const idx = txt.search(/รายละเอียดข้อเสนอสินค้า|Product Offer Details/i);
+            const spinning = Boolean(document.querySelector('.ant-spin-spinning, [aria-busy="true"]'));
+            if (idx < 0) return { loginOrCaptcha: false, hasSection: false, spinning, blankOffer: false, explicitOutOfStock: false, livePrice: 0, viewProductHref: '' };
+            const section = txt.slice(idx, idx + 700);
+            const priceM = section.match(/฿\\s*([\\d,]+(?:\\.\\d+)?)/);
+            const livePrice = priceM ? Number(priceM[1].replace(/,/g, '')) : 0;
+            const hasDashPrice = /฿\\s*-/.test(section);
+            const hasDashTitle = /(?:รายละเอียดข้อเสนอสินค้า|Product Offer Details)\\s*-\\s*(?:ดูสินค้า|View Product)/i.test(section);
+            const hasEmptyComm = /โซเชียลมีเดีย\\s*--\\s*--|Social Media\\s*--\\s*--/i.test(section);
+            const explicitOutOfStock = /สินค้าหมด|หมดสต็อก|out of stock|sold out|สินค้าถูกลบ|ไม่พบสินค้า|สินค้าไม่พร้อมจำหน่าย|รายการนี้ถูกลบ|no longer available|product unavailable/i.test(section);
+            const blankOffer = livePrice === 0 && hasDashPrice && (hasDashTitle || hasEmptyComm);
+            const prodAnchor = Array.from(document.querySelectorAll('a[href]')).find((a) =>
+              /shopee\\.co\\.th\\/product\\/[1-9]\\d{3,14}\\/\\d{7,19}/i.test(a.href || ''),
+            );
+            const viewProductHref = prodAnchor ? (prodAnchor.href || '').split('?')[0] : '';
+            return { loginOrCaptcha: false, hasSection: true, spinning, blankOffer, explicitOutOfStock, livePrice, viewProductHref };
+          })()`,
+          true,
+        )
+        .catch(() => null)) as OfferPageState | null;
+
+      // Break early ONLY when confirmed live price > 0 (and wait 1 extra tick if viewProductHref isn't rendered yet)
+      if (pageState?.loginOrCaptcha) break;
+      if (pageState && pageState.livePrice > 0 && (pageState.viewProductHref || tick >= 2)) break;
+    }
+
+    if (pageState?.loginOrCaptcha) {
+      return { ...empty, loginOrCaptcha: true };
+    }
+    if (!pageState?.hasSection || pageState.spinning) {
+      return empty;
+    }
+
+    if (pageState.livePrice === 0 && (pageState.blankOffer || pageState.explicitOutOfStock)) {
+      return {
+        ...empty,
+        checked: true,
+        outOfStock: true,
+        outOfStockReason: pageState.blankOffer
+          ? 'สินค้าหมดสต็อก/ไม่พร้อมจำหน่ายบน Shopee (฿-)'
+          : 'สินค้าหมดสต็อก/ถูกลบจาก Shopee',
+      };
+    }
+
+    let mintedShortUrl = '';
+    const canonicalProductUrl = isRealCanonicalShopeeProductUrl(pageState.viewProductHref)
+      ? pageState.viewProductHref
+      : '';
+
+    if (mintShortLinkIfLive && (pageState.livePrice > 0 || canonicalProductUrl) && !win.isDestroyed()) {
+      const clicked = Boolean(
+        await win.webContents
+          .executeJavaScript(
+            `(() => {
+              const btns = Array.from(document.querySelectorAll('button')).filter((b) => !b.disabled);
+              const btn = btns.find((b) => /เอา\\s*ลิงก์|รับลิงก์|get\\s*link/i.test((b.innerText || '').trim()));
+              if (!btn) return false;
+              btn.click();
+              return true;
+            })()`,
+            true,
+          )
+          .catch(() => false),
+      );
+      if (clicked) {
+        for (let mTick = 0; mTick < 4; mTick++) {
+          await sleep(800);
+          if (win.isDestroyed()) break;
+          const shortFound = (await win.webContents
+            .executeJavaScript(
+              `(() => {
+                const roots = [
+                  document.querySelector('.ant-modal-content'),
+                  document.querySelector('[role="dialog"]'),
+                ].filter(Boolean);
+                for (const root of roots) {
+                  const txt = (root.innerText || '') + ' ' +
+                    Array.from(root.querySelectorAll('input, textarea')).map((e) => e.value || '').join(' ');
+                  const m = txt.match(/https?:\\/\\/s\\.shopee\\.co\\.th\\/[A-Za-z0-9_-]{6,20}/i);
+                  if (m) return m[0];
+                }
+                return '';
+              })()`,
+              true,
+            )
+            .catch(() => '')) as string;
+          if (shortFound) {
+            // Double-check the freshly minted short link really points to shopee.co.th product (NEVER affiliate.shopee.co.th!)
+            const verified = await verifyShopeeShortLinkTarget(shortFound, itemId);
+            if (!verified.isBrokenPortalOrZero) {
+              mintedShortUrl = shortFound;
+            }
+            await win.webContents
+              .executeJavaScript(
+                `(() => { const c = document.querySelector('.ant-modal-close, [aria-label="Close"]'); if (c) c.click(); })()`,
+                true,
+              )
+              .catch(() => {});
+            break;
+          }
+        }
+      }
+    }
+
+    return {
+      loginOrCaptcha: false,
+      checked: true,
+      live: pageState.livePrice > 0 || Boolean(canonicalProductUrl),
+      outOfStock: false,
+      livePrice: pageState.livePrice,
+      canonicalProductUrl,
+      mintedShortUrl,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+export interface HealShopeeLinkResult {
+  ok: boolean;
+  healed: boolean;
+  outOfStock: boolean;
+  reason?: string;
+  affiliateUrl: string;
+  canonicalProductUrl: string;
+  itemId: string;
+  livePrice?: number;
+}
+
+/**
+ * Just-In-Time Pre-Post Shopee Link Auto-Healer:
+ * Called RIGHT BEFORE ADB posting so broken portal short links (e.g. `s.shopee.co.th/... -> affiliate.shopee.co.th/...`)
+ * or legacy `shopee.co.th/product/0/<id>` placeholders are AUTOMATICALLY healed into genuine `s.shopee.co.th` + real-shopId
+ * product URLs before ever touching the Android phone (and out-of-stock items are detected & deleted immediately!).
+ */
+export async function healSingleShopeeAffiliateLink(
+  store: StudioStore,
+  accountId: string | null | undefined,
+  rawUrl: string,
+  fallbackExtId?: string,
+): Promise<HealShopeeLinkResult> {
+  const clean = (rawUrl || '').replace(/[\s\u200B-\u200D\uFEFF]+/g, '');
+  const check = await verifyShopeeShortLinkTarget(clean, fallbackExtId);
+
+  // Fast path (~250ms): Already a valid short link pointing to a REAL non-zero shopId Shopee product!
+  if (!check.isBrokenPortalOrZero && clean && /^https?:\/\//i.test(clean)) {
+    return {
+      ok: true,
+      healed: false,
+      outOfStock: false,
+      affiliateUrl: clean,
+      canonicalProductUrl: check.canonicalProductUrl,
+      itemId: check.itemId,
+    };
+  }
+
+  const itemId = check.itemId || extractShopeeItemIdFromUrl(clean, fallbackExtId);
+  const resolvedAcctId =
+    accountId || store.getState().accounts.find((a) => a.platform === 'shopee')?.id || null;
+
+  if (!itemId || !resolvedAcctId) {
+    return {
+      ok: true,
+      healed: false,
+      outOfStock: false,
+      affiliateUrl: clean,
+      canonicalProductUrl: check.canonicalProductUrl,
+      itemId,
+    };
+  }
+
+  let win: import('electron').BrowserWindow | null = null;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const electron = require('electron') as typeof import('electron');
+    win = new electron.BrowserWindow({
+      width: 1180,
+      height: 800,
+      show: false,
+      webPreferences: {
+        partition: `persist:sellclip-acct-${resolvedAcctId}`,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        backgroundThrottling: false,
+      },
+    });
+
+    const inspected = await inspectShopeeOfferPageOnWindow(win, itemId, true);
+    if (inspected.outOfStock) {
+      return {
+        ok: false,
+        healed: false,
+        outOfStock: true,
+        reason: inspected.outOfStockReason || 'สินค้าหมดสต็อก/ไม่พร้อมจำหน่ายบน Shopee',
+        affiliateUrl: clean,
+        canonicalProductUrl: '',
+        itemId,
+      };
+    }
+
+    const bestUrl = inspected.mintedShortUrl || inspected.canonicalProductUrl || clean;
+    const healed = Boolean(bestUrl && bestUrl !== clean);
+    return {
+      ok: true,
+      healed,
+      outOfStock: false,
+      affiliateUrl: bestUrl,
+      canonicalProductUrl: inspected.canonicalProductUrl || check.canonicalProductUrl,
+      itemId,
+      livePrice: inspected.livePrice > 0 ? inspected.livePrice : undefined,
+    };
+  } catch {
+    return {
+      ok: true,
+      healed: false,
+      outOfStock: false,
+      affiliateUrl: clean,
+      canonicalProductUrl: check.canonicalProductUrl,
+      itemId,
+    };
+  } finally {
+    if (win && !win.isDestroyed()) {
+      win.close();
+    }
+  }
+}
+
 /**
  * Probes a short Affiliate URL (e.g. https://s.shopee.co.th/...) to verify reachability,
- * resolve its canonical Shopee product URL / itemId, and detect explicit 404/410 or Schema.org OutOfStock.
+ * detect broken portal/shopId=0 redirects, resolve its canonical Shopee product URL / itemId,
+ * and detect explicit 404/410 or Schema.org OutOfStock.
  */
 async function probeAffiliateLink(
   url: string,
   fetcher: typeof fetch,
-): Promise<{ ok: boolean; outOfStock: boolean; canonicalUrl: string; resolvedItemId: string; reason?: string }> {
+): Promise<{
+  ok: boolean;
+  outOfStock: boolean;
+  isBrokenPortalOrZero: boolean;
+  canonicalUrl: string;
+  resolvedItemId: string;
+  reason?: string;
+}> {
   const clean = url.trim();
   if (!clean || !/^https?:\/\//i.test(clean)) {
-    return { ok: false, outOfStock: false, canonicalUrl: '', resolvedItemId: '' };
+    return { ok: false, outOfStock: false, isBrokenPortalOrZero: true, canonicalUrl: '', resolvedItemId: '' };
   }
   try {
+    // First do a fast manual-redirect check so we catch affiliate.shopee.co.th portal redirects & shopId=0 immediately!
+    const preCheck = await verifyShopeeShortLinkTarget(clean);
+    if (preCheck.isBrokenPortalOrZero) {
+      return {
+        ok: true,
+        outOfStock: false,
+        isBrokenPortalOrZero: true,
+        canonicalUrl: '',
+        resolvedItemId: preCheck.itemId,
+      };
+    }
+    if (preCheck.canonicalProductUrl) {
+      return {
+        ok: true,
+        outOfStock: false,
+        isBrokenPortalOrZero: false,
+        canonicalUrl: preCheck.canonicalProductUrl,
+        resolvedItemId: preCheck.itemId,
+      };
+    }
+
     const resp = await fetcher(clean, {
       method: 'GET',
       redirect: 'follow',
@@ -68,18 +490,26 @@ async function probeAffiliateLink(
     }
 
     const outOfStock = isGone || schemaOutOfStock;
-    // Treat 403/429/5xx WAF/rate-limit as inconclusive (ok: true) so transient blocks NEVER cause false deletions!
-    const isHardDead = isGone || schemaOutOfStock;
+    const isBrokenPortal =
+      /affiliate\.shopee\.co\.th/i.test(finalUrl) ||
+      /shopee\.co\.th\/(?:product|opaanlp)\/0\/\d+/i.test(finalUrl);
+    const realCanon = isRealCanonicalShopeeProductUrl(finalUrl) ? finalUrl.split('?')[0] : '';
     return {
-      ok: !isHardDead,
+      ok: !outOfStock,
       outOfStock,
-      canonicalUrl: /^https?:\/\/[^/]*shopee\.co\.th/i.test(finalUrl) ? finalUrl.split('?')[0] : clean,
+      isBrokenPortalOrZero: isBrokenPortal,
+      canonicalUrl: realCanon,
       resolvedItemId,
       reason: isGone ? `HTTP ${resp.status} / ถูกลบ` : schemaOutOfStock ? 'สินค้าหมดสต็อก (OutOfStock)' : undefined,
     };
   } catch {
-    // Transient network timeout shouldn't falsely mark a working link expired or delete it!
-    return { ok: true, outOfStock: false, canonicalUrl: clean, resolvedItemId: extractShopeeItemIdFromUrl(clean) };
+    return {
+      ok: true,
+      outOfStock: false,
+      isBrokenPortalOrZero: /affiliate\.shopee\.co\.th|\/product\/0\//i.test(clean),
+      canonicalUrl: isRealCanonicalShopeeProductUrl(clean) ? clean.split('?')[0] : '',
+      resolvedItemId: extractShopeeItemIdFromUrl(clean),
+    };
   }
 }
 
@@ -94,12 +524,17 @@ async function probeAffiliateLink(
  */
 async function runSilentShopeeAffiliateRefresh(
   accountId: string,
-  targetProducts: Array<{ product: ProductItem; canonicalUrl: string; itemId: string }>,
+  targetProducts: Array<{
+    product: ProductItem;
+    canonicalUrl: string;
+    itemId: string;
+    needsLinkHeal: boolean;
+  }>,
 ): Promise<{
   loggedIn: boolean;
   refreshedByProductId: Map<
     string,
-    { affiliateUrl?: string; price?: number; commissionRate?: number }
+    { affiliateUrl?: string; price?: number; commissionRate?: number; resolvedItemId?: string }
   >;
   outOfStockByProductId: Map<string, string>;
   stockCheckedIds: Set<string>;
@@ -107,7 +542,7 @@ async function runSilentShopeeAffiliateRefresh(
 }> {
   const refreshedByProductId = new Map<
     string,
-    { affiliateUrl?: string; price?: number; commissionRate?: number }
+    { affiliateUrl?: string; price?: number; commissionRate?: number; resolvedItemId?: string }
   >();
   const outOfStockByProductId = new Map<string, string>();
   const stockCheckedIds = new Set<string>();
@@ -153,8 +588,11 @@ async function runSilentShopeeAffiliateRefresh(
       return { loggedIn: false, refreshedByProductId, outOfStockByProductId, stockCheckedIds, stockLiveIds };
     }
 
-    // Batch up to 20 priority products (4 batches x 5 links — Shopee Custom Link allows 5 links per submit)
-    const batchTargets = targetProducts.slice(0, 20);
+    // Batch up to 20 priority products that ALREADY have genuine non-zero-shopId canonical Shopee URLs
+    // (NEVER pass affiliate.shopee.co.th portal URLs or product/0/ placeholders into custom_link — Pass 3 heals those via "เอา ลิงก์"!)
+    const batchTargets = targetProducts
+      .filter((t) => isRealCanonicalShopeeProductUrl(t.canonicalUrl))
+      .slice(0, 20);
     for (let i = 0; i < batchTargets.length; i += 5) {
       if (win.isDestroyed()) break;
       const chunk = batchTargets.slice(i, i + 5);
@@ -323,80 +761,40 @@ async function runSilentShopeeAffiliateRefresh(
       }
     }
 
-    // Pass 3: Live stock & availability inspection on Shopee Affiliate product_offer/<itemId> (up to 20 items per cycle!)
-    // Empirically verified: out-of-stock/delisted Shopee offers render "รายละเอียดข้อเสนอสินค้า - ดูสินค้า 0 ฿- ... -- --"
-    // whereas live in-stock offers render real product title + "฿<price>"!
-    // CRITICAL SAFETY RULE: Break early ONLY on confirmed livePrice > 0! Never judge blankOffer before the full
-    // 4.5s settle window + no active loading spinner, so SPA skeleton placeholders can NEVER trigger false deletions!
+    // Pass 3: Live stock check + REAL link healing ("ดูสินค้า" real shopId + "เอา ลิงก์" official short link)
+    // on Shopee Affiliate product_offer/<itemId> (up to 20 items per cycle!).
+    // Heals broken portal short links & legacy `product/0/<id>` items AND auto-deletes out-of-stock items with ZERO false positives!
     const stockCandidates = targetProducts
       .filter((t) => Boolean(t.itemId) && !outOfStockByProductId.has(t.product.id))
+      .sort((a, b) => (a.needsLinkHeal === b.needsLinkHeal ? 0 : a.needsLinkHeal ? -1 : 1))
       .slice(0, 20);
     for (const target of stockCandidates) {
       if (win.isDestroyed()) break;
-      try {
-        await win.loadURL(`https://affiliate.shopee.co.th/offer/product_offer/${target.itemId}`);
-        interface OfferPageState {
-          loginOrCaptcha: boolean;
-          hasSection: boolean;
-          spinning: boolean;
-          blankOffer: boolean;
-          explicitOutOfStock: boolean;
-          livePrice: number;
+      const inspected = await inspectShopeeOfferPageOnWindow(win, target.itemId, target.needsLinkHeal);
+      if (inspected.loginOrCaptcha) {
+        // Session hit login/CAPTCHA -> abort Pass 3 immediately with ZERO deletions!
+        break;
+      }
+      if (inspected.checked) {
+        stockCheckedIds.add(target.product.id);
+        if (inspected.outOfStock) {
+          outOfStockByProductId.set(
+            target.product.id,
+            inspected.outOfStockReason || 'สินค้าหมดสต็อก/ไม่พร้อมจำหน่ายบน Shopee',
+          );
+        } else if (inspected.live) {
+          stockLiveIds.add(target.product.id);
+          const prev = refreshedByProductId.get(target.product.id) || {};
+          const healedUrl =
+            inspected.mintedShortUrl ||
+            (target.needsLinkHeal && inspected.canonicalProductUrl ? inspected.canonicalProductUrl : undefined);
+          refreshedByProductId.set(target.product.id, {
+            ...prev,
+            affiliateUrl: healedUrl || prev.affiliateUrl,
+            price: inspected.livePrice > 0 ? inspected.livePrice : prev.price,
+            resolvedItemId: target.itemId,
+          });
         }
-        let pageState: OfferPageState | null = null;
-
-        for (let tick = 0; tick < 5; tick++) {
-          await sleep(950);
-          if (win.isDestroyed()) break;
-          pageState = (await win.webContents
-            .executeJavaScript(
-              `(() => {
-                const url = location.href || '';
-                const txt = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim();
-                const loginOrCaptcha = /\\/login|verify|captcha/i.test(url) || (/เข้าสู่ระบบ|log in|verify to continue|captcha/i.test(txt.slice(0, 500)) && !/รายละเอียดข้อเสนอสินค้า|Product Offer Details/i.test(txt));
-                if (loginOrCaptcha) return { loginOrCaptcha: true, hasSection: false, spinning: false, blankOffer: false, explicitOutOfStock: false, livePrice: 0 };
-                const idx = txt.search(/รายละเอียดข้อเสนอสินค้า|Product Offer Details/i);
-                const spinning = Boolean(document.querySelector('.ant-spin-spinning, [aria-busy="true"]'));
-                if (idx < 0) return { loginOrCaptcha: false, hasSection: false, spinning, blankOffer: false, explicitOutOfStock: false, livePrice: 0 };
-                const section = txt.slice(idx, idx + 700);
-                const priceM = section.match(/฿\\s*([\\d,]+(?:\\.\\d+)?)/);
-                const livePrice = priceM ? Number(priceM[1].replace(/,/g, '')) : 0;
-                const hasDashPrice = /฿\\s*-/.test(section);
-                const hasDashTitle = /(?:รายละเอียดข้อเสนอสินค้า|Product Offer Details)\\s*-\\s*(?:ดูสินค้า|View Product)/i.test(section);
-                const hasEmptyComm = /โซเชียลมีเดีย\\s*--\\s*--|Social Media\\s*--\\s*--/i.test(section);
-                const explicitOutOfStock = /สินค้าหมด|หมดสต็อก|out of stock|sold out|สินค้าถูกลบ|ไม่พบสินค้า|สินค้าไม่พร้อมจำหน่าย|รายการนี้ถูกลบ|no longer available|product unavailable/i.test(section);
-                const blankOffer = livePrice === 0 && hasDashPrice && (hasDashTitle || hasEmptyComm);
-                return { loginOrCaptcha: false, hasSection: true, spinning, blankOffer, explicitOutOfStock, livePrice };
-              })()`,
-              true,
-            )
-            .catch(() => null)) as OfferPageState | null;
-
-          // Break immediately on login/CAPTCHA OR confirmed live price (livePrice > 0 never appears in a skeleton!)
-          if (pageState?.loginOrCaptcha || (pageState && pageState.livePrice > 0)) break;
-        }
-
-        if (pageState?.loginOrCaptcha) {
-          // Session hit login/CAPTCHA -> abort Pass 3 immediately with ZERO deletions!
-          break;
-        }
-        if (pageState?.hasSection && !pageState.spinning) {
-          stockCheckedIds.add(target.product.id);
-          if (pageState.livePrice > 0) {
-            stockLiveIds.add(target.product.id);
-            const prev = refreshedByProductId.get(target.product.id) || {};
-            refreshedByProductId.set(target.product.id, {
-              ...prev,
-              price: pageState.livePrice,
-            });
-          } else if (pageState.blankOffer) {
-            outOfStockByProductId.set(target.product.id, 'สินค้าหมดสต็อก/ไม่พร้อมจำหน่ายบน Shopee (฿-)');
-          } else if (pageState.explicitOutOfStock) {
-            outOfStockByProductId.set(target.product.id, 'สินค้าหมดสต็อก/ถูกลบจาก Shopee');
-          }
-        }
-      } catch {
-        // Transient load failure -> never delete!
       }
     }
 
@@ -433,14 +831,6 @@ export async function refreshAffiliateLinks(
     if (vid.productId) priorityProductIds.add(vid.productId);
   }
 
-  const normalizeShopeeUrl = (raw: string, extId?: string): string => {
-    const m = (raw || '').match(/affiliate\.shopee\.co\.th\/offer\/product_offer\/(\d{7,19})/i);
-    if (m) return `https://shopee.co.th/product/0/${m[1]}`;
-    if (raw && /^https?:\/\//i.test(raw)) return raw;
-    if (extId && /^\d{7,19}$/.test(extId)) return `https://shopee.co.th/product/0/${extId}`;
-    return raw || '';
-  };
-
   const allWithLinks = [...state.products]
     .filter((p) => Boolean(p.affiliateUrl || p.externalProductId))
     .sort((a, b) => {
@@ -452,12 +842,20 @@ export async function refreshAffiliateLinks(
       const ta = a.linkUpdatedAt ? new Date(a.linkUpdatedAt).getTime() : 0;
       const tb = b.linkUpdatedAt ? new Date(b.linkUpdatedAt).getTime() : 0;
       if (Math.abs(ta - tb) > 5 * 60_000) return ta - tb;
-      // Tie-breaker: Products referenced by queued posts or videos, then missing s.shopee.co.th short links
+      // Tie-breaker: Products referenced by queued posts or videos, then broken portal/product/0/ links
       const pa = priorityProductIds.has(a.id) ? 0 : 1;
       const pb = priorityProductIds.has(b.id) ? 0 : 1;
       if (pa !== pb) return pa - pb;
-      const needsShortA = a.sourcePlatform === 'shopee' && !/s\.shopee\.co\.th/i.test(a.affiliateUrl || '') ? 0 : 1;
-      const needsShortB = b.sourcePlatform === 'shopee' && !/s\.shopee\.co\.th/i.test(b.affiliateUrl || '') ? 0 : 1;
+      const needsShortA =
+        a.sourcePlatform === 'shopee' &&
+        (!/s\.shopee\.co\.th/i.test(a.affiliateUrl || '') || /affiliate\.shopee\.co\.th|\/product\/0\//i.test(a.affiliateUrl || ''))
+          ? 0
+          : 1;
+      const needsShortB =
+        b.sourcePlatform === 'shopee' &&
+        (!/s\.shopee\.co\.th/i.test(b.affiliateUrl || '') || /affiliate\.shopee\.co\.th|\/product\/0\//i.test(b.affiliateUrl || ''))
+          ? 0
+          : 1;
       if (needsShortA !== needsShortB) return needsShortA - needsShortB;
       return ta - tb;
     });
@@ -480,7 +878,14 @@ export async function refreshAffiliateLinks(
   let expiredLinks = 0;
   const linkCheckResults = new Map<
     string,
-    { ok: boolean; outOfStock: boolean; canonicalUrl: string; resolvedItemId: string; reason?: string }
+    {
+      ok: boolean;
+      outOfStock: boolean;
+      isBrokenPortalOrZero: boolean;
+      canonicalUrl: string;
+      resolvedItemId: string;
+      reason?: string;
+    }
   >();
   const toCheck = allWithLinks.slice(0, 25);
 
@@ -497,11 +902,11 @@ export async function refreshAffiliateLinks(
     );
   }
 
-  // Step 2: Silent background Shopee Affiliate refresh + real stock check if Shopee account exists
+  // Step 2: Silent background Shopee Affiliate refresh + real stock check + broken link healing
   let loggedInShopee = false;
   let refreshedMap = new Map<
     string,
-    { affiliateUrl?: string; price?: number; commissionRate?: number }
+    { affiliateUrl?: string; price?: number; commissionRate?: number; resolvedItemId?: string }
   >();
   let shopeeOutOfStockMap = new Map<string, string>();
   let stockCheckedIds = new Set<string>();
@@ -511,21 +916,29 @@ export async function refreshAffiliateLinks(
     .filter((p) => p.sourcePlatform === 'shopee' && Boolean(p.affiliateUrl || p.externalProductId))
     .map((p) => {
       const probed = linkCheckResults.get(p.id);
-      const canonicalUrl = normalizeShopeeUrl(
-        probed?.canonicalUrl || p.affiliateUrl || '',
-        p.externalProductId,
-      );
+      const rawUrl = p.affiliateUrl || '';
+      const canonicalUrl =
+        probed?.canonicalUrl && isRealCanonicalShopeeProductUrl(probed.canonicalUrl)
+          ? probed.canonicalUrl
+          : isRealCanonicalShopeeProductUrl(rawUrl)
+            ? rawUrl.split('?')[0]
+            : '';
       const itemId =
         probed?.resolvedItemId ||
         extractShopeeItemIdFromUrl(canonicalUrl, p.externalProductId) ||
-        extractShopeeItemIdFromUrl(p.affiliateUrl || '', p.externalProductId);
+        extractShopeeItemIdFromUrl(rawUrl, p.externalProductId);
+      const needsLinkHeal =
+        Boolean(probed?.isBrokenPortalOrZero) ||
+        /affiliate\.shopee\.co\.th|shopee\.co\.th\/(?:product|opaanlp)\/0\//i.test(rawUrl) ||
+        !/^https?:\/\/s\.shopee\.co\.th\//i.test(rawUrl);
       return {
         product: p,
         canonicalUrl,
         itemId,
+        needsLinkHeal,
       };
     })
-    .filter((t) => Boolean(t.canonicalUrl));
+    .filter((t) => Boolean(t.canonicalUrl || t.itemId));
 
   if (shopeeAcct && shopeeTargets.length > 0) {
     const shRes = await runSilentShopeeAffiliateRefresh(shopeeAcct.id, shopeeTargets);
@@ -569,6 +982,10 @@ export async function refreshAffiliateLinks(
 
       if (fresh?.affiliateUrl && fresh.affiliateUrl !== prod.affiliateUrl) {
         prod.affiliateUrl = fresh.affiliateUrl;
+        changed = true;
+      }
+      if (fresh?.resolvedItemId && fresh.resolvedItemId !== prod.externalProductId) {
+        prod.externalProductId = fresh.resolvedItemId;
         changed = true;
       }
       if (fresh?.price && fresh.price > 0 && fresh.price !== prod.price) {

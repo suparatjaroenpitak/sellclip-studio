@@ -367,7 +367,17 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
       if (typeof commVal === 'string') commVal = Number(commVal.replace(/[^\\d.]/g, '')) || 0;
       if (commVal > 0 && commVal < 1) commVal = Math.round(commVal * 1000) / 10;
       const salesVal = Number(node.sales ?? node.sold ?? node.monthlySales ?? 0) || 0;
-      const linkVal = node.offerLink ?? node.shortLink ?? node.affiliateUrl ?? node.productLink ?? '';
+      const shopVal = node.shopId ?? node.shop_id ?? node.sellerId ?? node.seller_id ?? '';
+      let linkVal = node.offerLink ?? node.shortLink ?? node.affiliateUrl ?? node.productLink ?? '';
+      if (
+        (!linkVal || /affiliate\.shopee\.co\.th\/(?:universal-link\/)?offer\//i.test(String(linkVal))) &&
+        shopVal &&
+        /^[1-9]\d{3,14}$/.test(String(shopVal)) &&
+        idVal &&
+        /^\d{7,19}$/.test(String(idVal))
+      ) {
+        linkVal = 'https://shopee.co.th/product/' + String(shopVal) + '/' + String(idVal);
+      }
       upsertEntry({
         itemId: idVal ? String(idVal) : '',
         name: nameVal ? String(nameVal) : '',
