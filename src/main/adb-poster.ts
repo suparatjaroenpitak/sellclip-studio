@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
@@ -59,15 +60,17 @@ export async function inspectAdbDevice(
     };
   }
   try {
-    const [ver, size, shopeePkg, tiktokPkg, imes] = await Promise.all([
+    const [ver, size, shopeePkg, tiktokPkg, allImes, adbKbPkg] = await Promise.all([
       runAdb(tools.adbPath, serial, ['shell', 'getprop', 'ro.build.version.release']).catch(() => ''),
       runAdb(tools.adbPath, serial, ['shell', 'wm', 'size']).catch(() => ''),
       runAdb(tools.adbPath, serial, ['shell', 'pm', 'path', 'com.shopee.th']).catch(() => ''),
       runAdb(tools.adbPath, serial, ['shell', 'pm', 'path', 'com.ss.android.ugc.trill']).catch(() => ''),
-      runAdb(tools.adbPath, serial, ['shell', 'ime', 'list', '-s']).catch(() => ''),
+      // Use `ime list -a -s` (ALL installed IMEs, not just enabled!) so HyperOS/Android 15 disabling an idle IME overnight never hides ADBKeyboard!
+      runAdb(tools.adbPath, serial, ['shell', 'ime', 'list', '-a', '-s']).catch(() => ''),
+      runAdb(tools.adbPath, serial, ['shell', 'pm', 'path', 'com.android.adbkeyboard']).catch(() => ''),
     ]);
     const resMatch = size.match(/(\d+x\d+)/);
-    const adbKb = /adbkeyboard/i.test(imes);
+    const adbKb = /adbkeyboard/i.test(allImes) || adbKbPkg.includes('package:');
     const hasShopee = shopeePkg.includes('package:');
     return {
       ok: true,
@@ -165,19 +168,23 @@ function parseUiDumpXml(xml: string): UiNode[] {
 }
 
 async function dumpUiNodes(adbPath: string, serial: string): Promise<UiNode[]> {
-  try {
-    const dumpOut = await runAdb(
-      adbPath,
-      serial,
-      ['shell', 'uiautomator', 'dump', '--compressed', '/sdcard/sellclip_ui.xml'],
-      15_000,
-    );
-    if (!/dumped to/i.test(dumpOut)) return [];
-    const xml = await runAdb(adbPath, serial, ['shell', 'cat', '/sdcard/sellclip_ui.xml'], 15_000);
-    return parseUiDumpXml(xml);
-  } catch {
-    return [];
+  for (const useCompressed of [true, false]) {
+    try {
+      const args = useCompressed
+        ? ['shell', 'uiautomator', 'dump', '--compressed', '/sdcard/sellclip_ui.xml']
+        : ['shell', 'uiautomator', 'dump', '/sdcard/sellclip_ui.xml'];
+      const dumpOut = await runAdb(adbPath, serial, args, 12_000);
+      if (/dumped to/i.test(dumpOut)) {
+        const xml = await runAdb(adbPath, serial, ['shell', 'cat', '/sdcard/sellclip_ui.xml'], 12_000);
+        const parsed = parseUiDumpXml(xml);
+        if (parsed.length > 0) return parsed;
+      }
+    } catch {
+      // retry once without --compressed
+    }
+    if (useCompressed) await sleep(220);
   }
+  return [];
 }
 
 async function getCurrentActivity(adbPath: string, serial: string): Promise<string> {
@@ -250,20 +257,35 @@ async function safeTap(adbPath: string, serial: string, x: number, y: number): P
   }
 }
 
+async function ensureAdbKeyboardSelected(adbPath: string, serial: string): Promise<boolean> {
+  try {
+    await runAdb(adbPath, serial, ['shell', 'ime', 'enable', 'com.android.adbkeyboard/.AdbIME'], 10_000).catch(() => {});
+    await runAdb(adbPath, serial, ['shell', 'ime', 'set', 'com.android.adbkeyboard/.AdbIME'], 10_000).catch(() => {});
+    const cur = (
+      await runAdb(adbPath, serial, ['shell', 'settings', 'get', 'secure', 'default_input_method'], 8_000).catch(() => '')
+    ).trim();
+    return /adbkeyboard/i.test(cur);
+  } catch {
+    return false;
+  }
+}
+
 async function clearFocusedEditText(
   adbPath: string,
   serial: string,
   hasAdbKeyboard: boolean,
 ): Promise<void> {
   if (hasAdbKeyboard) {
+    await ensureAdbKeyboardSelected(adbPath, serial);
     await runAdb(adbPath, serial, ['shell', 'am', 'broadcast', '-a', 'ADB_CLEAR_TEXT']).catch(() => {});
-    await sleep(250);
+    await sleep(220);
+    await runAdb(adbPath, serial, ['shell', 'am', 'broadcast', '-a', 'ADB_CLEAR_TEXT']).catch(() => {});
+    await sleep(220);
+    return;
   }
-  // Reinforce with native Select-All (Ctrl+A) + Delete so any leftover/spaced text is 100% gone
+  // Safe fallback without Ctrl+A keycombination (HyperOS/Gboard can hijack meta combos into language picker!)
   await runAdb(adbPath, serial, ['shell', 'input', 'keyevent', 'KEYCODE_MOVE_END']).catch(() => {});
-  await runAdb(adbPath, serial, ['shell', 'input', 'keycombination', '113', '29']).catch(() => {});
-  await sleep(120);
-  await runAdb(adbPath, serial, ['shell', 'input', 'keyevent', '67']).catch(() => {});
+  await runAdb(adbPath, serial, ['shell', 'input', 'keyevent', '--longpress', '67']).catch(() => {});
   await sleep(250);
 }
 
@@ -297,25 +319,33 @@ async function inputUnicodeTextOnPhone(
 ): Promise<void> {
   if (!text.trim()) return;
   if (hasAdbKeyboard) {
-    const b64 = Buffer.from(text, 'utf-8').toString('base64');
-    await runAdb(adbPath, serial, [
-      'shell',
-      'am',
-      'broadcast',
-      '-a',
-      'ADB_INPUT_B64',
-      '--es',
-      'msg',
-      b64,
-    ]).catch(() => {});
-    await sleep(700);
-    return;
+    const active = await ensureAdbKeyboardSelected(adbPath, serial);
+    if (active) {
+      const b64 = Buffer.from(text, 'utf-8').toString('base64');
+      await runAdb(adbPath, serial, [
+        'shell',
+        'am',
+        'broadcast',
+        '-a',
+        'ADB_INPUT_B64',
+        '--es',
+        'msg',
+        b64,
+      ]).catch(() => {});
+      await sleep(700);
+      return;
+    }
   }
-  const safeEsc = text.replace(/'/g, "'\\''");
-  await runAdb(adbPath, serial, ['shell', `cmd clipboard set-text '${safeEsc}'`]).catch(() => {});
-  await sleep(300);
-  await runAdb(adbPath, serial, ['shell', 'input', 'keyevent', '279']).catch(() => {});
-  await sleep(500);
+  // ASCII-safe fallback via chunked `input text` (note: Android 15 HyperOS does NOT implement `cmd clipboard`)
+  const asciiOnly = text.replace(/[^\x20-\x7E]/g, '').trim();
+  if (asciiOnly) {
+    for (let ci = 0; ci < asciiOnly.length; ci += 6) {
+      const chunk = asciiOnly.slice(ci, ci + 6).replace(/ /g, '%s');
+      const quoted = `'${chunk.replace(/'/g, "'\\''")}'`;
+      await runAdb(adbPath, serial, ['shell', `input text ${quoted}`]).catch(() => {});
+      await sleep(180);
+    }
+  }
 }
 
 /**
@@ -722,13 +752,21 @@ export async function publishShopeeVideoViaAdb(
       ]).catch(() => {});
     }
 
-    // Save current keyboard & switch to ADBKeyboard temporarily if installed (so Thai types natively)
-    if (diag.adbKeyboardInstalled) {
-      previousIme = (
-        await runAdb(adb, req.serial, ['shell', 'settings', 'get', 'secure', 'default_input_method']).catch(() => '')
-      ).trim();
-      await runAdb(adb, req.serial, ['shell', 'ime', 'enable', 'com.android.adbkeyboard/.AdbIME']).catch(() => {});
-      await runAdb(adb, req.serial, ['shell', 'ime', 'set', 'com.android.adbkeyboard/.AdbIME']).catch(() => {});
+    // Save current keyboard & ALWAYS auto-install/enable/select ADBKeyboard so Thai captions + exact URLs work silently (ZERO Gboard popups!)
+    previousIme = (
+      await runAdb(adb, req.serial, ['shell', 'settings', 'get', 'secure', 'default_input_method']).catch(() => '')
+    ).trim();
+    if (!diag.adbKeyboardInstalled) {
+      const localApk = path.join(os.homedir(), '.sellclip-studio', 'tools', 'ADBKeyboard.apk');
+      if (fs.existsSync(localApk)) {
+        await runAdb(adb, req.serial, ['install', '-r', localApk], 30_000).catch(() => {});
+      }
+    }
+    let adbKbActive = await ensureAdbKeyboardSelected(adb, req.serial);
+    if (!adbKbActive) {
+      // Retry once after brief settle
+      await sleep(400);
+      adbKbActive = await ensureAdbKeyboardSelected(adb, req.serial);
     }
 
     // 3. Bring Shopee TH to foreground & navigate cleanly to SSZMediaActivity (Gallery Picker)
@@ -750,7 +788,8 @@ export async function publishShopeeVideoViaAdb(
       );
 
     let inGalleryPicker = false;
-    for (let attempt = 0; attempt < 8 && !inGalleryPicker; attempt++) {
+    let emptySszCount = 0;
+    for (let attempt = 0; attempt < 9 && !inGalleryPicker; attempt++) {
       const act = await getCurrentActivity(adb, req.serial);
 
       // Left over on Editor or previous Publish screen -> back out cleanly to Gallery Picker
@@ -759,7 +798,7 @@ export async function publishShopeeVideoViaAdb(
         await sleep(1400);
         const dialogNodes = await dumpUiNodes(adb, req.serial);
         const discardBtn = dialogNodes.find((n) =>
-          /^(ละทิ้ง|ออก|ยกเลิกการแก้ไข|ยืนยัน|discard|leave|exit|ok|ตกลง)$/i.test(n.text.trim()),
+          /^(ละทิ้ง|ออก|ไม่บันทึก|ยกเลิกการแก้ไข|ยืนยัน|discard|leave|exit|ok|ตกลง)$/i.test(n.text.trim()),
         );
         if (discardBtn) {
           await safeTap(adb, req.serial, discardBtn.cx, discardBtn.cy);
@@ -785,10 +824,33 @@ export async function publishShopeeVideoViaAdb(
         continue;
       }
 
-      // IMPORTANT: SSZMediaActivity hosts BOTH Camera fragment (ll_gallery_entrance) AND Gallery Picker fragment (lyt_pick_title / rv_gallery)!
+      // IMPORTANT: SSZMediaActivity hosts THREE fragments in newer Shopee versions:
+      // 1) Camera (`ll_gallery_entrance`)
+      // 2) Gallery Picker (`lyt_pick_title` / `rv_gallery` / `tv_pick_top_next`)
+      // 3) Video Editor (`edit_compose_view` / `tv_compress` / `ll_bottom_menu`)!
       if (nodes.some((n) => /lyt_pick_title|tv_pick_title|rv_gallery|tv_pick_top_next|tv_pick_next/i.test(n.resId))) {
         inGalleryPicker = true;
         break;
+      }
+
+      // Left over inside SSZMediaActivity's embedded Video Editor fragment -> back out cleanly to Gallery Picker!
+      if (nodes.some((n) => /edit_compose_view|edit_panel_container|tv_compress|ll_bottom_menu/i.test(n.resId))) {
+        const closeEditorBtn = nodes.find((n) => /iv_close/i.test(n.resId) && n.cy < screen.h * 0.15);
+        if (closeEditorBtn) {
+          await safeTap(adb, req.serial, closeEditorBtn.cx, closeEditorBtn.cy);
+        } else {
+          await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', 'KEYCODE_BACK']).catch(() => {});
+        }
+        await sleep(1400);
+        const dialogNodes = await dumpUiNodes(adb, req.serial);
+        const discardBtn = dialogNodes.find((n) =>
+          /^(ละทิ้ง|ออก|ไม่บันทึก|ยกเลิกการแก้ไข|ยืนยัน|discard|leave|exit|ok|ตกลง)$/i.test(n.text.trim()),
+        );
+        if (discardBtn) {
+          await safeTap(adb, req.serial, discardBtn.cx, discardBtn.cy);
+          await sleep(1400);
+        }
+        continue;
       }
 
       // Inside SSZMediaActivity Camera fragment -> tap "คลังภาพ" (com.shopee.th:id/ll_gallery_entrance)!
@@ -804,11 +866,38 @@ export async function publishShopeeVideoViaAdb(
         continue;
       }
 
-      // On SSZMediaActivity but UI dump returned empty -> tap verified ll_gallery_entrance position (861/1080, 1854/2400)
+      // On SSZMediaActivity but UI dump returned empty (either Camera OR playing Video Editor!)
       if (/SSZMediaActivity/i.test(act)) {
-        logStep('🖼️ แตะปุ่มคลังภาพบนหน้ากล้อง Shopee...');
-        await safeTap(adb, req.serial, screen.w * 0.798, screen.h * 0.773);
-        await sleep(2000);
+        emptySszCount++;
+        if (emptySszCount === 1) {
+          logStep('🖼️ แตะปุ่มคลังภาพบนหน้ากล้อง Shopee...');
+          await safeTap(adb, req.serial, screen.w * 0.798, screen.h * 0.773);
+          await sleep(2000);
+        } else if (emptySszCount <= 3) {
+          // Likely stuck on playing Video Editor fragment -> Back + discard to return to Gallery Picker!
+          await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', 'KEYCODE_BACK']).catch(() => {});
+          await sleep(1400);
+          const dialogNodes = await dumpUiNodes(adb, req.serial);
+          const discardBtn = dialogNodes.find((n) =>
+            /^(ละทิ้ง|ออก|ไม่บันทึก|ยกเลิกการแก้ไข|ยืนยัน|discard|leave|exit|ok|ตกลง)$/i.test(n.text.trim()),
+          );
+          if (discardBtn) {
+            await safeTap(adb, req.serial, discardBtn.cx, discardBtn.cy);
+            await sleep(1400);
+          }
+        } else {
+          // Reset cleanly to Shopee HomeActivity
+          await runAdb(adb, req.serial, [
+            'shell',
+            'am',
+            'start',
+            '-f',
+            '0x04000000',
+            '-n',
+            'com.shopee.th/com.shopee.app.biz.home.ui.home.HomeActivity',
+          ]).catch(() => {});
+          await sleep(2200);
+        }
         continue;
       }
 
@@ -982,40 +1071,58 @@ export async function publishShopeeVideoViaAdb(
       logStep('✓ กดถัดไปเข้าหน้าตัดต่อวิดีโอ Shopee');
     }
 
-    // 7. Inside SSZMultipleEditActivity (Video Editor) -> tap "ถัดไป" (com.shopee.th:id/tv_compress)
+    // 7. Inside Video Editor (hosted in EITHER SSZMultipleEditActivity OR SSZMediaActivity's edit_compose_view!)
+    //    -> tap orange "ถัดไป" button (com.shopee.th:id/tv_compress, verified bounds [849,2104][1025,2181] = 86.8%, 89.3%)
     let onPublishScreen = false;
-    for (let editTry = 0; editTry < 5; editTry++) {
+    for (let editTry = 0; editTry < 6; editTry++) {
       const act = await getCurrentActivity(adb, req.serial);
       if (/PublishVideoActivity/i.test(act)) {
         onPublishScreen = true;
         break;
       }
-      if (/SSZMultipleEditActivity|EditActivity/i.test(act)) {
+
+      if (/SSZMultipleEditActivity|EditActivity|SSZMediaActivity/i.test(act)) {
         const editNodes = await dumpUiNodes(adb, req.serial);
-        const compressNext =
-          editNodes.find((n) => /tv_compress/i.test(n.resId)) ||
-          editNodes.find(
-            (n) => n.cy > screen.h * 0.80 && /^(ถัดไป|next|เสร็จสิ้น|done)$/i.test(n.text.trim()),
-          );
-        if (compressNext) {
-          await safeTap(adb, req.serial, compressNext.cx, compressNext.cy);
-        } else {
-          // Verified orange "ถัดไป" button on SSZMultipleEditActivity (937/1080, 2142/2400)
-          await safeTap(adb, req.serial, screen.w * 0.868, screen.h * 0.893);
+
+        // Case 1: Video Editor UI detected (either in SSZMultipleEditActivity OR embedded inside SSZMediaActivity!)
+        const isEditorUi =
+          /SSZMultipleEditActivity|EditActivity/i.test(act) ||
+          editNodes.some((n) => /tv_compress|edit_compose_view|edit_panel_container|ll_bottom_menu/i.test(n.resId));
+
+        if (isEditorUi) {
+          const compressNext =
+            editNodes.find((n) => /tv_compress/i.test(n.resId)) ||
+            editNodes.find(
+              (n) => n.cy > screen.h * 0.80 && /^(ถัดไป|next|เสร็จสิ้น|done)$/i.test(n.text.trim()),
+            );
+          if (compressNext) {
+            await safeTap(adb, req.serial, compressNext.cx, compressNext.cy);
+          } else {
+            // Verified orange "ถัดไป" button (com.shopee.th:id/tv_compress: cx=937/1080, cy=2142/2400)
+            await safeTap(adb, req.serial, screen.w * 0.868, screen.h * 0.893);
+          }
+          logStep('✓ กดถัดไปเข้าหน้าเพิ่มแคปชั่นและโพสต์');
+          await sleep(3200);
+          continue;
         }
+
+        // Case 2: Still on Gallery Picker fragment inside SSZMediaActivity -> tap "ถัดไป (1)"
+        const pickNextNow = editNodes.find(
+          (n) =>
+            /tv_pick_top_next|tv_pick_next/i.test(n.resId) ||
+            /^(ถัดไป|next)\s*\(\d+\)$/i.test(n.text.trim()),
+        );
+        if (pickNextNow) {
+          await safeTap(adb, req.serial, pickNextNow.cx, pickNextNow.cy);
+          await sleep(2800);
+          continue;
+        }
+
+        // Case 3: UI dump returned empty because Video Editor's player_container is actively playing video!
+        // Tap verified orange "ถัดไป" (tv_compress) button directly at (86.8%, 89.3%)!
+        await safeTap(adb, req.serial, screen.w * 0.868, screen.h * 0.893);
         logStep('✓ กดถัดไปเข้าหน้าเพิ่มแคปชั่นและโพสต์');
         await sleep(3200);
-        continue;
-      }
-      // Still on SSZMediaActivity? Retry tapping tv_pick_top_next
-      if (/SSZMediaActivity/i.test(act)) {
-        await tapMatchingNode(
-          adb,
-          req.serial,
-          (n) => /tv_pick_top_next|tv_pick_next/i.test(n.resId) || /^ถัดไป/i.test(n.text.trim()),
-          1,
-          2500,
-        );
         continue;
       }
       await sleep(1500);
@@ -1049,7 +1156,8 @@ export async function publishShopeeVideoViaAdb(
       // Verified caption field on PublishVideoActivity (right of cover thumbnail: x=55%, y=16%)
       await safeTap(adb, req.serial, screen.w * 0.55, screen.h * 0.16);
       await sleep(800);
-      await inputUnicodeTextOnPhone(adb, req.serial, fullCaption, diag.adbKeyboardInstalled);
+      adbKbActive = await ensureAdbKeyboardSelected(adb, req.serial);
+      await inputUnicodeTextOnPhone(adb, req.serial, fullCaption, adbKbActive);
       await sleep(350);
       // Explicitly press SPACE (KEYCODE_SPACE=62) to close any active #hashtag autocomplete list before tapping "ตกลง"!
       await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', '62']).catch(() => {});
@@ -1159,36 +1267,47 @@ export async function publishShopeeVideoViaAdb(
             };
 
             // Atomic paste + STRICT exact-match verification (NO internal spaces, NO dropped chars, EXACT case!)
+            // NEVER uses dead `cmd clipboard set-text` (unsupported on Android 15 HyperOS!)
             let urlPastedOk = false;
             for (let pasteTry = 0; pasteTry < 3 && !urlPastedOk; pasteTry++) {
-              await tapUrlBox();
-              await clearFocusedEditText(adb, req.serial, diag.adbKeyboardInstalled);
+              // Guard: make sure we are still inside Shopee (never tap Settings/Gboard if focus drifted!)
+              const curPkgAct = await getCurrentActivity(adb, req.serial);
+              if (curPkgAct && !/com\.shopee\.th/i.test(curPkgAct)) {
+                await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', 'KEYCODE_BACK']).catch(() => {});
+                await sleep(1000);
+              }
 
-              if (pasteTry === 0 && diag.adbKeyboardInstalled) {
-                // Method 1 (Primary): Atomic UTF-8 commit via ADBKeyboard (physically cannot insert spaces or drop Shift!)
+              adbKbActive = await ensureAdbKeyboardSelected(adb, req.serial);
+              await tapUrlBox();
+              await clearFocusedEditText(adb, req.serial, adbKbActive);
+
+              if (pasteTry === 0 && adbKbActive) {
+                // Method 1 (Primary): Atomic UTF-8 commit via ADBKeyboard (zero spaces, exact case, no Gboard popup!)
                 // Followed by SPACE + BACKSPACE to guarantee React Native TextInput fires onChangeText so "นำเข้า" activates!
                 await inputUnicodeTextOnPhone(adb, req.serial, urlToPaste, true);
                 await sleep(250);
                 await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', '62']).catch(() => {});
                 await sleep(160);
                 await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', '67']).catch(() => {});
-              } else if (pasteTry === 1 || !diag.adbKeyboardInstalled) {
-                // Method 2: Native Android clipboard set-text + KEYCODE_PASTE (atomic, zero spaces!)
-                const safeEsc = urlToPaste.replace(/'/g, "'\\''");
-                await runAdb(adb, req.serial, ['shell', `cmd clipboard set-text '${safeEsc}'`]).catch(() => {});
-                await sleep(300);
-                await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', '279']).catch(() => {});
-                await sleep(250);
-                await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', '62']).catch(() => {});
-                await sleep(160);
-                await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', '67']).catch(() => {});
-              } else {
-                // Method 3 (Last resort): Slow chunked ASCII input (6 chars/chunk) so Android 15 never drops or spaces keys
+              } else if (pasteTry <= 1) {
+                // Method 2: Safe 6-char chunked ASCII `input text` (works on 100% of Android 11-15 devices even without ADBKeyboard!)
                 for (let ci = 0; ci < urlToPaste.length; ci += 6) {
                   const chunk = urlToPaste.slice(ci, ci + 6);
                   const quotedChunk = `'${chunk.replace(/'/g, "'\\''")}'`;
                   await runAdb(adb, req.serial, ['shell', `input text ${quotedChunk}`]).catch(() => {});
                   await sleep(180);
+                }
+                await sleep(220);
+                await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', '62']).catch(() => {});
+                await sleep(160);
+                await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', '67']).catch(() => {});
+              } else {
+                // Method 3 (Last resort): Ultra-conservative 3-char chunked ASCII `input text`
+                for (let ci = 0; ci < urlToPaste.length; ci += 3) {
+                  const chunk = urlToPaste.slice(ci, ci + 3);
+                  const quotedChunk = `'${chunk.replace(/'/g, "'\\''")}'`;
+                  await runAdb(adb, req.serial, ['shell', `input text ${quotedChunk}`]).catch(() => {});
+                  await sleep(220);
                 }
               }
 
@@ -1347,22 +1466,35 @@ export async function publishShopeeVideoViaAdb(
       }
 
       // STRICT SAFETY GUARD: NEVER post a video without its Affiliate product basket attached!
-      // Cleanly discard/back out to Shopee Home so the phone is ready for the next clip.
+      // Cleanly discard/back out to Shopee Home so the phone is ready for the next clip (never stranded on SSZMediaActivity!).
       if (!affiliateAttached) {
         logStep(`❌ ${affiliateFailReason} — ยกเลิกการโพสต์ (ไม่โพสต์คลิปเปล่าที่ไม่มีตะกร้าสินค้า!)`);
-        for (let b = 0; b < 4; b++) {
+        for (let b = 0; b < 6; b++) {
           const nowAct = await getCurrentActivity(adb, req.serial);
           if (/HomeActivity/i.test(nowAct)) break;
           await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', 'KEYCODE_BACK']).catch(() => {});
           await sleep(1100);
           const dlgNodes = await dumpUiNodes(adb, req.serial);
           const discardBtn = dlgNodes.find((n) =>
-            /^(ละทิ้ง|ออก|ไม่บันทึก|ยืนยัน|discard|leave|exit)$/i.test(n.text.trim()),
+            /^(ละทิ้ง|ออก|ไม่บันทึก|ยกเลิกการแก้ไข|ยืนยัน|discard|leave|exit|ตกลง)$/i.test(n.text.trim()),
           );
           if (discardBtn) {
             await safeTap(adb, req.serial, discardBtn.cx, discardBtn.cy);
             await sleep(1100);
           }
+        }
+        const afterBackAct = await getCurrentActivity(adb, req.serial);
+        if (!/HomeActivity/i.test(afterBackAct)) {
+          await runAdb(adb, req.serial, [
+            'shell',
+            'am',
+            'start',
+            '-f',
+            '0x04000000',
+            '-n',
+            'com.shopee.th/com.shopee.app.biz.home.ui.home.HomeActivity',
+          ]).catch(() => {});
+          await sleep(1200);
         }
         throw new Error(
           `ยกเลิกการโพสต์อัตโนมัติเพราะแนบตะกร้าสินค้าไม่สำเร็จ: ${affiliateFailReason}`,
