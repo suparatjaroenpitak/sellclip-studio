@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -371,11 +372,11 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
       const shopVal = node.shopId ?? node.shop_id ?? node.sellerId ?? node.seller_id ?? '';
       let linkVal = node.offerLink ?? node.shortLink ?? node.affiliateUrl ?? node.productLink ?? '';
       if (
-        (!linkVal || /affiliate\.shopee\.co\.th\/(?:universal-link\/)?offer\//i.test(String(linkVal))) &&
+        (!linkVal || /affiliate\\.shopee\\.co\\.th\\/(?:universal-link\\/)?offer\\//i.test(String(linkVal))) &&
         shopVal &&
-        /^[1-9]\d{3,14}$/.test(String(shopVal)) &&
+        /^[1-9]\\d{3,14}$/.test(String(shopVal)) &&
         idVal &&
-        /^\d{7,19}$/.test(String(idVal))
+        /^\\d{7,19}$/.test(String(idVal))
       ) {
         linkVal = 'https://shopee.co.th/product/' + String(shopVal) + '/' + String(idVal);
       }
@@ -461,7 +462,7 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
       ),
     );
     for (const el of candidates) {
-      if (el.id === 'sellclip-auto-bar' || el.closest?.('#sellclip-auto-bar')) continue;
+      if (el.id === 'sellclip-auto-bar' || el.closest?.('#sellclip-auto-bar, nav, header, [role="navigation"], [class*="breadcrumb"]')) continue;
       const text = (el.innerText || '').trim();
       if (text.length < 14 || text.length > 650) continue;
       // Must look like a single product card (contains currency or commission % or Get Link)
@@ -478,8 +479,8 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
       const titleLine = lines.find(
         (l) =>
           l.length >= 8 &&
-          !/^(?:฿|THB|\\d+%\\s*OFF|EXTRA\\s*COMM|Comm\\s*Rate|Get\\s*Link|รับลิงก์|Mall|Preferred|ร้านแนะนำ|ขายแล้ว)/i.test(l) &&
-          !/^[\\d,.\\s฿%]+$/.test(l),
+          !/^(?:฿|THB|\\d+%\\s*OFF|EXTRA\\s*COMM|Comm\\s*Rate|Get\\s*Link|รับลิงก์|Mall|Preferred|ร้านแนะนำ|ขายแล้ว|หน้าหลัก|ข้อเสนอ|ศูนย์ช่วยเหลือ|ทั้งหมด|เข้าสู่ระบบ)/i.test(l) &&
+          !/^[\\d,.\\s฿%/]+$/.test(l),
       );
       if (!titleLine) continue;
 
@@ -687,6 +688,8 @@ export function createElectronSessionLauncher(
     }
   }
 
+  const recentCsvHashes = new Map<string, number>();
+
   async function importCsvTextAutomatically(
     partition: string,
     sess: import('electron').Session,
@@ -694,6 +697,12 @@ export function createElectronSessionLauncher(
   ): Promise<void> {
     const ctx = activePullByPartition.get(partition);
     if (!ctx) return;
+
+    // Deduplicate identical CSV payloads triggered by both webRequest & will-download within 15s
+    const csvHash = crypto.createHash('sha1').update(csvText.slice(0, 200_000)).digest('hex');
+    const lastHashAt = recentCsvHashes.get(csvHash) || 0;
+    if (Date.now() - lastHashAt < 15_000) return;
+    recentCsvHashes.set(csvHash, Date.now());
 
     await notifyPullWindow(ctx.win, '⏳ กำลังนำเข้าสินค้าและดึงรูปภาพเข้าคลัง SellClip อัตโนมัติ...');
     const parsedRows = parseImportedCatalogText(csvText, ctx.platform);

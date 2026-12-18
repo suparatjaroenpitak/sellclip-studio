@@ -34,6 +34,7 @@ export interface StudioAccount {
   status: 'connected' | 'disconnected' | 'needs_login';
   lastCheckedAt: string | null;
   notes: string;
+  accessToken?: string;
   adbDeviceSerial?: string | null;
   createdAt: string;
 }
@@ -271,6 +272,7 @@ export interface PostItem {
 
 export interface LlmConfig {
   activeProvider: LlmProviderId;
+  enabledForCreate?: boolean;
   providers: Record<
     LlmProviderId,
     {

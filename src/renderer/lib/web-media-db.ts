@@ -79,6 +79,28 @@ export function resolveIdbUrl(ref: string): string {
   return objectUrlCache.get(key) || '';
 }
 
+export async function deleteWebBlob(idbRef: string | null | undefined): Promise<void> {
+  if (!idbRef || !idbRef.startsWith('idb://')) return;
+  const key = idbRef.slice('idb://'.length);
+  const cached = objectUrlCache.get(key);
+  if (cached) {
+    URL.revokeObjectURL(cached);
+    objectUrlCache.delete(key);
+  }
+  if (typeof indexedDB === 'undefined') return;
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // ignore storage errors on cleanup
+  }
+}
+
 export async function triggerWebDownload(ref: string, filename = 'sellclip-video.webm'): Promise<boolean> {
   const blob = await getWebBlob(ref);
   const url = blob ? URL.createObjectURL(blob) : resolveIdbUrl(ref);

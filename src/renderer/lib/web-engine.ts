@@ -7,6 +7,7 @@ import {
   parseImportedCatalogText,
 } from '@shared/product-pull';
 import type {
+  AutomationConfig,
   EditSpec,
   GenerationEngine,
   GenerationJob,
@@ -30,12 +31,46 @@ import type {
   WatermarkPreset,
 } from '@shared/types';
 import {
+  deleteWebBlob,
   getWebBlob,
   hydrateAllWebBlobs,
   resolveIdbUrl,
   saveWebBlob,
   triggerWebDownload,
 } from './web-media-db';
+
+const DEFAULT_AUTOMATION_CONFIG: AutomationConfig = {
+  scheduleEnabled: false,
+  scheduleMode: 'fixed_times',
+  dailyTimes: ['09:00', '13:00', '19:00'],
+  intervalMinutes: 120,
+  platforms: ['shopee'],
+  clipsPerRun: 1,
+  productSource: 'match_platform',
+  categoryFilter: 'ALL',
+  avoidRecentlyPosted: true,
+  imageEngine: 'meta_ai',
+  videoEngine: 'meta_ai',
+  imageAccountId: null,
+  videoAccountId: null,
+  presenterMode: 'random',
+  presenterId: null,
+  styleMode: 'random',
+  styleId: null,
+  watermarkId: null,
+  aspectRatio: '9:16',
+  durationSec: 20,
+  sceneCount: 2,
+  sceneDurationSec: 10,
+  noLaugh: true,
+  timeoutMinutes: 8,
+  delayBetweenPostsSec: 40,
+  aiLabel: true,
+  disableWhatsappShare: true,
+  autoSubmit: true,
+  adbDeviceSerial: null,
+  platformAccountIds: {},
+};
 
 const STORAGE_KEY = 'sellclip_studio_web_db_v1';
 
@@ -440,11 +475,18 @@ async function processBrowserVideoWithOverlays(options: {
 
 function openBrowserVideoPicker(): Promise<File[]> {
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (files: File[]) => {
+      if (settled) return;
+      settled = true;
+      resolve(files);
+    };
     const input = document.createElement('input');
     input.type = 'file';
     input.accept = 'video/mp4,video/webm,video/quicktime';
     input.multiple = true;
-    input.onchange = () => resolve(Array.from(input.files || []));
+    input.onchange = () => finish(Array.from(input.files || []));
+    input.oncancel = () => finish([]);
     input.click();
   });
 }
@@ -550,19 +592,42 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
     }
 
     case 'backup.export': {
-      const json = JSON.stringify(
-        { exportedAt: new Date().toISOString(), app: 'SellClip Studio (Web)', version: db.version, database: db },
-        null,
-        2,
-      );
+      const scope = p.scope === 'settings' ? 'settings' : 'full';
+      const payload =
+        scope === 'settings'
+          ? { exportedAt: new Date().toISOString(), app: 'SellClip Studio (Web)', version: db.version, scope: 'settings', settings: db.settings }
+          : { exportedAt: new Date().toISOString(), app: 'SellClip Studio (Web)', version: db.version, scope: 'full', database: db };
+      const json = JSON.stringify(payload, null, 2);
       return { savedPath: null, json };
     }
 
     case 'backup.restore': {
-      const parsed = JSON.parse(String(p.json || '{}')) as { database?: StudioDatabase } | StudioDatabase;
+      const parsed = JSON.parse(String(p.json || '{}')) as
+        | { scope?: string; settings?: Partial<StudioSettings>; database?: StudioDatabase }
+        | StudioDatabase;
+      if ('scope' in parsed && parsed.scope === 'settings' && parsed.settings) {
+        const incomingSettings = parsed.settings;
+        db.settings = {
+          ...db.settings,
+          ...incomingSettings,
+          llm: incomingSettings.llm
+            ? {
+                ...db.settings.llm,
+                ...incomingSettings.llm,
+                providers: {
+                  ...db.settings.llm.providers,
+                  ...(incomingSettings.llm.providers || {}),
+                },
+              }
+            : db.settings.llm,
+        };
+        saveDb(db);
+        return { ok: true };
+      }
       const incoming = 'database' in parsed && parsed.database ? parsed.database : (parsed as StudioDatabase);
       if (!incoming?.products || !incoming?.settings) throw new Error('Invalid SellClip backup JSON.');
-      saveDb(incoming);
+      const migrated = migrateStudioDatabase(incoming, randomToken());
+      saveDb(migrated);
       return { ok: true };
     }
 
@@ -579,6 +644,7 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
         status: 'needs_login',
         lastCheckedAt: null,
         notes: String(p.notes || ''),
+        accessToken: typeof p.accessToken === 'string' && p.accessToken.trim() ? p.accessToken.trim() : undefined,
         createdAt: new Date().toISOString(),
       };
       db.accounts.unshift(acct);
@@ -770,11 +836,28 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
       const now = new Date().toISOString();
 
       let rows = parseImportedCatalogText(rawText, platform);
+      const nonEmptyLines = rawText
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const looksLikeTabular =
+        nonEmptyLines.length > 0 &&
+        (nonEmptyLines[0].includes('\t') ||
+          (nonEmptyLines[0].includes(',') && !/^https?:\/\//i.test(nonEmptyLines[0])) ||
+          /^(product|item|id|name|title|ชื่อสินค้า|รหัสสินค้า)/i.test(nonEmptyLines[0]));
       const looksLikeUrlsOnly =
         fetchMeta &&
         !rawText.startsWith('[') &&
         !rawText.startsWith('{') &&
-        rawText.split(/\r?\n/).some((l) => /^https?:\/\//i.test(l.trim()));
+        !looksLikeTabular &&
+        nonEmptyLines.length > 0 &&
+        nonEmptyLines.every((line) =>
+          line
+            .split(/\s+/)
+            .filter(Boolean)
+            .every((tok) => /^https?:\/\//i.test(tok) || /^[A-Za-z0-9_-]{5,}$/.test(tok)),
+        ) &&
+        nonEmptyLines.some((l) => /https?:\/\//i.test(l));
 
       if (looksLikeUrlsOnly) {
         try {
@@ -959,6 +1042,10 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
       const now = new Date().toISOString();
       const prod: ProductItem = {
         id: randomId('prod'),
+        externalProductId:
+          typeof p.externalProductId === 'string' && p.externalProductId.trim()
+            ? p.externalProductId.trim()
+            : undefined,
         name: String(p.name || 'Untitled Product'),
         shortName: String(p.shortName || String(p.name || 'Untitled').slice(0, 36)),
         category: String(p.category || 'General'),
@@ -1181,6 +1268,7 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
       const created: WatermarkPreset = {
         id: randomId('wm'),
         name: incoming.name || 'New Watermark',
+        accountId: incoming.accountId ?? null,
         kind: incoming.kind || 'text',
         text: incoming.text || '@SellClip',
         imagePath: incoming.imagePath ?? null,
@@ -1190,9 +1278,11 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
         color: incoming.color || '#ffffff',
         strokeColor: incoming.strokeColor || '#0f172a',
         strokeWidth: incoming.strokeWidth ?? 4,
+        shadowEnabled: incoming.shadowEnabled,
         boxEnabled: incoming.boxEnabled ?? true,
         boxColor: incoming.boxColor || '#0f172a',
         boxOpacity: incoming.boxOpacity ?? 0.45,
+        padding: incoming.padding,
         opacity: incoming.opacity ?? 0.9,
         positionX: incoming.positionX ?? 50,
         positionY: incoming.positionY ?? 84,
@@ -1200,6 +1290,15 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
         direction: incoming.direction || 'rtl',
         speed: incoming.speed ?? 3,
         scale: incoming.scale ?? 1,
+        showSec: incoming.showSec,
+        hideSec: incoming.hideSec,
+        delaySec: incoming.delaySec,
+        fadeInSec: incoming.fadeInSec,
+        fadeOutSec: incoming.fadeOutSec,
+        randomIntervalSec: incoming.randomIntervalSec,
+        randomTransition: incoming.randomTransition,
+        randomSeed: incoming.randomSeed,
+        loop: incoming.loop,
         createdAt: new Date().toISOString(),
       };
       db.watermarks.unshift(created);
@@ -1380,10 +1479,18 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
       return v || null;
     }
 
-    case 'videos.delete':
+    case 'videos.delete': {
+      const target = db.videos.find((x) => x.id === p.id);
+      if (target) {
+        void deleteWebBlob(target.filePath);
+        if (target.originalFilePath && target.originalFilePath !== target.filePath) {
+          void deleteWebBlob(target.originalFilePath);
+        }
+      }
       db.videos = db.videos.filter((x) => x.id !== p.id);
       saveDb(db);
       return { ok: true };
+    }
 
     case 'videos.applyWatermark': {
       const v = db.videos.find((x) => x.id === p.videoId);
@@ -1630,6 +1737,13 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
     case 'posts.update': {
       const target = db.posts.find((x) => x.id === p.id);
       if (!target) return null;
+      if (p.productId !== undefined) {
+        target.productId = p.productId ? String(p.productId) : null;
+        const prod = target.productId ? db.products.find((pr) => pr.id === target.productId) : null;
+        if (prod) {
+          target.title = prod.shortName || prod.name;
+        }
+      }
       if (p.caption !== undefined) target.caption = String(p.caption);
       if (p.hashtags !== undefined && Array.isArray(p.hashtags)) {
         target.hashtags = p.hashtags.map((h) => (String(h).startsWith('#') ? String(h) : `#${String(h)}`));
@@ -1779,35 +1893,9 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
     }
 
     case 'automation.getState': {
-      const cfg = db.settings.automation || {
-        scheduleEnabled: false,
-        scheduleMode: 'fixed_times' as const,
-        dailyTimes: ['09:00', '13:00', '19:00'],
-        intervalMinutes: 120,
-        platforms: ['shopee'] as PostPlatform[],
-        clipsPerRun: 1,
-        productSource: 'match_platform' as const,
-        categoryFilter: 'ALL',
-        avoidRecentlyPosted: true,
-        imageEngine: 'meta_ai' as const,
-        videoEngine: 'meta_ai' as const,
-        imageAccountId: null,
-        videoAccountId: null,
-        presenterMode: 'random' as const,
-        presenterId: null,
-        styleMode: 'random' as const,
-        styleId: null,
-        watermarkId: null,
-        aspectRatio: '9:16' as const,
-        durationSec: 10,
-        noLaugh: true,
-        timeoutMinutes: 8,
-        delayBetweenPostsSec: 40,
-        aiLabel: true,
-        disableWhatsappShare: true,
-        autoSubmit: true,
-        adbDeviceSerial: null,
-        platformAccountIds: {},
+      const cfg: AutomationConfig = {
+        ...DEFAULT_AUTOMATION_CONFIG,
+        ...(db.settings.automation || {}),
       };
       return {
         config: cfg,
@@ -1831,9 +1919,12 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
     }
 
     case 'automation.saveConfig': {
-      const incoming = (p.config || p) as Record<string, unknown>;
-      const prev = db.settings.automation || ({} as Record<string, unknown>);
-      db.settings.automation = { ...prev, ...incoming } as StudioSettings['automation'];
+      const incoming = (p.config || p) as Partial<AutomationConfig>;
+      db.settings.automation = {
+        ...DEFAULT_AUTOMATION_CONFIG,
+        ...(db.settings.automation || {}),
+        ...incoming,
+      };
       saveDb(db);
       return dispatchWebRpc('automation.getState');
     }

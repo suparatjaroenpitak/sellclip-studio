@@ -39,21 +39,35 @@ export const HistoryPage: React.FC = () => {
   }, [db, providerFilter, sortBy]);
 
   const handleRetryJob = async (job: GenerationJob) => {
-    await rpc('generations.create', {
-      productId: job.productId,
-      presenterId: job.presenterId,
-      styleId: job.styleId,
-      watermarkId: job.watermarkId,
-      engine: job.engine,
-      aspectRatio: job.aspectRatio,
-      durationSec: job.durationSec,
-      count: 1,
-      hookText: job.hookText,
-      prompt: job.prompt,
-      script: job.script,
-    });
-    await refresh();
-    notify(isTh ? 'สั่งสร้างใหม่เรียบร้อย!' : 'Retried generation job!');
+    try {
+      await rpc('generations.create', {
+        productId: job.productId,
+        presenterId: job.presenterId,
+        styleId: job.styleId,
+        watermarkId: job.watermarkId,
+        accountId: job.accountId,
+        imageEngine: job.imageEngine,
+        imageAccountId: job.imageAccountId,
+        videoAccountId: job.videoAccountId,
+        engine: job.engine,
+        aspectRatio: job.aspectRatio,
+        durationSec: job.durationSec,
+        sceneCount: job.sceneCount,
+        sceneDurationSec: job.sceneDurationSec,
+        timeoutMinutes: job.timeoutMinutes,
+        noLaugh: job.noLaugh,
+        autoEdit: job.autoEdit,
+        count: 1,
+        hookText: job.hookText,
+        imagePrompt: job.imagePrompt,
+        prompt: job.prompt,
+        script: job.script,
+      });
+      await refresh();
+      notify(isTh ? 'สั่งสร้างใหม่เรียบร้อย!' : 'Retried generation job!');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    }
   };
 
   if (!db) return null;

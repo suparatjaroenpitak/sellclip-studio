@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Copy, Cpu, KeyRound, Power, RefreshCw, ShieldAlert } from 'lucide-react';
 import { rpc } from '@renderer/lib/api';
 import { useStudio } from '@renderer/lib/store';
+import type { McpStatus } from '@shared/types';
 import { Badge, Button, Card, PageHeader } from '@renderer/components/ui';
 
 type McpClientTab = 'claude-code' | 'claude-desktop' | 'antigravity' | 'chatgpt';
@@ -51,9 +52,21 @@ export const McpPage: React.FC = () => {
             onClick={async () => {
               setBusy(true);
               try {
-                await rpc('mcp.setEnabled', { enabled: !mcp.enabled });
+                const nextEnabled = !mcp.running;
+                const updated = await rpc<McpStatus>('mcp.setEnabled', { enabled: nextEnabled });
                 await refresh();
-                notify(!mcp.enabled ? 'เปิด MCP Server แล้ว' : 'ปิด MCP Server แล้ว');
+                if (nextEnabled && !updated.running) {
+                  notify(
+                    isTh
+                      ? 'MCP Server ทำงานได้เฉพาะในแอป Desktop (Electron)'
+                      : 'MCP Server requires the Electron Desktop app',
+                    'info',
+                  );
+                } else {
+                  notify(updated.running ? 'เปิด MCP Server แล้ว' : 'ปิด MCP Server แล้ว');
+                }
+              } catch (err) {
+                notify(err instanceof Error ? err.message : String(err), 'error');
               } finally {
                 setBusy(false);
               }

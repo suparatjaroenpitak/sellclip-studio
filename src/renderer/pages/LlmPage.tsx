@@ -46,7 +46,6 @@ export const LlmPage: React.FC = () => {
   const { db, lang, refresh, notify } = useStudio();
   const [connMode, setConnMode] = useState<'api' | 'cli'>('api');
   const [draft, setDraft] = useState<LlmConfig | null>(null);
-  const [enabledForCreate, setEnabledForCreate] = useState(true);
   const [cliChoice, setCliChoice] = useState('claude');
   const [cliEffort, setCliEffort] = useState('medium');
   const [testing, setTesting] = useState(false);
@@ -60,6 +59,7 @@ export const LlmPage: React.FC = () => {
 
   if (!draft) return null;
   const isTh = lang === 'th';
+  const enabledForCreate = draft.enabledForCreate !== false;
   const active = draft.activeProvider;
   const activeMeta = PROVIDER_CARDS.find((p) => p.id === active) || PROVIDER_CARDS[0];
   const entry = draft.providers[active];
@@ -107,7 +107,18 @@ export const LlmPage: React.FC = () => {
             <input
               type="checkbox"
               checked={enabledForCreate}
-              onChange={(e) => setEnabledForCreate(e.target.checked)}
+              onChange={async (e) => {
+                const nextEnabled = e.target.checked;
+                const nextDraft: LlmConfig = { ...draft, enabledForCreate: nextEnabled };
+                setDraft(nextDraft);
+                try {
+                  await rpc('llm.save', { llm: nextDraft });
+                  await refresh();
+                  notify(nextEnabled ? 'เปิดใช้ LLM ตอนสร้างวิดีโอแล้ว' : 'ปิดใช้ LLM ตอนสร้างวิดีโอแล้ว (ใช้เทมเพลตตรง)');
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : String(err), 'error');
+                }
+              }}
               className="accent-teal-600"
             />
             {enabledForCreate ? 'เปิดใช้ตอนสร้างวิดีโอ' : 'ปิดอยู่ตอนสร้างวิดีโอ'}

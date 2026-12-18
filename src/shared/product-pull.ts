@@ -309,11 +309,26 @@ export function parseImportedCatalogText(
     }
   }
 
-  // 3. Plain list of URLs or Product IDs (one per line)
-  const lines = trimmed
+  // 3. Plain list of URLs or Product IDs (one or more per line)
+  const rawLines = trimmed
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
+  const lines: string[] = [];
+  for (const rawLine of rawLines) {
+    const urls = rawLine.match(/https?:\/\/[^\s"'<>]+/gi);
+    if (urls && urls.length > 1) {
+      for (const u of urls) {
+        const cleaned = u.replace(/[),.;]+$/, '').trim();
+        if (cleaned) lines.push(cleaned);
+      }
+    } else if (urls && urls.length === 1 && !/^https?:\/\//i.test(rawLine)) {
+      const cleaned = urls[0].replace(/[),.;]+$/, '').trim();
+      if (cleaned) lines.push(cleaned);
+    } else {
+      lines.push(rawLine);
+    }
+  }
   return lines.map((line) => {
     const platform = detectProductPlatform(line, defaultPlatform);
     const id = extractExternalProductId(line);

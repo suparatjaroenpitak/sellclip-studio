@@ -642,14 +642,41 @@ export async function renderEditedVideo(
 
   const filters: string[] = [];
   let vLabel = '[0:v]';
+  let baseAudioLabel = hasSourceAudio ? '[0:a]' : '';
+  const mapSourceTime = (t: number): number => Math.max(0, (t - trimStart) / speed);
+  const clipMaxSourceTime = trimEnd > trimStart ? trimEnd : Number.POSITIVE_INFINITY;
 
   if (Math.abs(speed - 1) > 0.01) {
     filters.push(`${vLabel}setpts=${(1 / speed).toFixed(4)}*PTS[vspd]`);
     vLabel = '[vspd]';
+    if (hasSourceAudio) {
+      // Build chained atempo filters (each stage supports 0.5..2.0 cleanly) so voice stays 100% synced with sped/slowed video!
+      const atempoStages: string[] = [];
+      let rem = speed;
+      while (rem > 2.0) {
+        atempoStages.push('atempo=2.0');
+        rem /= 2.0;
+      }
+      while (rem < 0.5) {
+        atempoStages.push('atempo=0.5');
+        rem /= 0.5;
+      }
+      atempoStages.push(`atempo=${rem.toFixed(4)}`);
+      filters.push(`[0:a]${atempoStages.join(',')}[aspd]`);
+      baseAudioLabel = '[aspd]';
+    }
   }
 
-  // Real Punch-In Zoom moments (fast split + scaled crop overlay during highlight beats!)
-  const validZooms = (zoomMoments || []).filter((z) => z.endSec > z.startSec + 0.2).slice(0, 4);
+  // Real Punch-In Zoom moments (remapped into trimmed & speed-adjusted timeline!)
+  const validZooms = (zoomMoments || [])
+    .filter((z) => z.endSec > trimStart && z.startSec < clipMaxSourceTime && z.endSec > z.startSec + 0.2)
+    .map((z) => ({
+      startSec: mapSourceTime(Math.max(trimStart, z.startSec)),
+      endSec: mapSourceTime(Math.min(clipMaxSourceTime, z.endSec)),
+      scale: z.scale,
+    }))
+    .filter((z) => z.endSec > z.startSec + 0.15)
+    .slice(0, 4);
   if (validZooms.length > 0) {
     const scaleFactor = Math.max(1.06, Math.min(1.22, validZooms[0].scale || 1.12)).toFixed(2);
     const enableExpr = validZooms
@@ -667,10 +694,14 @@ export async function renderEditedVideo(
   for (let i = 0; i < timedOverlays.length; i++) {
     const ov = timedOverlays[i];
     if (!fs.existsSync(ov.pngPath)) continue;
+    if (ov.endSec <= trimStart || ov.startSec >= clipMaxSourceTime) continue;
+    const mappedStart = mapSourceTime(Math.max(trimStart, ov.startSec));
+    const mappedEnd = mapSourceTime(Math.min(clipMaxSourceTime, ov.endSec));
+    if (mappedEnd <= mappedStart + 0.08) continue;
     inputs.push('-i', ov.pngPath);
     const nextLabel = `[vov${i}]`;
-    const s = Math.max(0, ov.startSec).toFixed(2);
-    const e = Math.max(ov.startSec + 0.15, ov.endSec).toFixed(2);
+    const s = mappedStart.toFixed(2);
+    const e = Math.max(mappedStart + 0.15, mappedEnd).toFixed(2);
     filters.push(
       `${vLabel}[${inputIdx}:v]overlay=0:0:enable='between(t,${s},${e})'${nextLabel}`,
     );
@@ -678,14 +709,16 @@ export async function renderEditedVideo(
     inputIdx++;
   }
 
-  // Mix SFX cues onto original spoken audio (preserving presenter voice!) or silent bed
-  const validSfx = (spec.sfxCues || []).slice(0, 12);
-  let audioMap = '0:a?';
+  // Mix SFX cues onto original spoken audio (remapped for trimStart & playbackSpeed!)
+  const validSfx = (spec.sfxCues || [])
+    .filter((c) => c.timeSec >= trimStart && c.timeSec <= clipMaxSourceTime)
+    .slice(0, 12);
+  let audioMap = baseAudioLabel || '0:a?';
 
   if (validSfx.length > 0) {
     const sfxLabels: string[] = [];
-    if (hasSourceAudio) {
-      sfxLabels.push('[0:a]');
+    if (hasSourceAudio && baseAudioLabel) {
+      sfxLabels.push(baseAudioLabel);
     } else {
       inputs.push('-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo');
       const nullAudioIdx = inputIdx++;
@@ -696,7 +729,7 @@ export async function renderEditedVideo(
       const cue = validSfx[i];
       const wavPath = ensureSynthesizedSfx(store, cue.type);
       inputs.push('-i', wavPath);
-      const delayMs = Math.max(0, Math.round(cue.timeSec * 1000));
+      const delayMs = Math.max(0, Math.round(mapSourceTime(cue.timeSec) * 1000));
       const vol = Math.max(0.1, Math.min(1, cue.volume ?? 0.65)).toFixed(2);
       const lbl = `[sfx${i}]`;
       filters.push(`[${inputIdx}:a]adelay=${delayMs}|${delayMs},volume=${vol}${lbl}`);

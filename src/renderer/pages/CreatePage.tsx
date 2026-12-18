@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -124,12 +124,16 @@ export const CreatePage: React.FC = () => {
   const [drafting, setDrafting] = useState(false);
   const [launching, setLaunching] = useState(false);
   const [hasSavedDefaults, setHasSavedDefaults] = useState(() => Boolean(localStorage.getItem(DEFAULTS_KEY)));
+  const didAutoSelectProductRef = useRef(false);
 
   // Auto-init defaults from DB
   useEffect(() => {
     if (!db) return;
-    if (selectedProductIds.length === 0 && db.products[0]) {
-      setSelectedProductIds([db.products[0].id]);
+    if (!didAutoSelectProductRef.current && db.products[0]) {
+      didAutoSelectProductRef.current = true;
+      if (selectedProductIds.length === 0) {
+        setSelectedProductIds([db.products[0].id]);
+      }
     }
     if (!presenterId && db.presenters[0]) setPresenterId(db.presenters[0].id);
     if (!styleId && db.styles[0]) setStyleId(db.styles[0].id);
@@ -146,7 +150,7 @@ export const CreatePage: React.FC = () => {
       if (videoEngine === 'meta_ai' && metaAccts[0]) setVideoAccountId(metaAccts[0].id);
       else if (videoEngine === 'google_flow' && flowAccts[0]) setVideoAccountId(flowAccts[0].id);
     }
-  }, [db, selectedProductIds.length, presenterId, styleId, watermarkId, imageEngine, videoEngine, imageAccountId, videoAccountId]);
+  }, [db, presenterId, styleId, watermarkId, imageEngine, videoEngine, imageAccountId, videoAccountId]);
 
   // Switch selected account when provider button toggles
   const handleSelectImageEngine = (eng: ImageGenerationEngine) => {

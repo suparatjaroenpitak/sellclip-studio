@@ -2301,6 +2301,7 @@ export async function runAiBrowserGeneration(
       let imgPollTick = 0;
       let imgRefusalRetried = false;
       let imgRetryAt = 0;
+      let imgRetryBodyLen = 0;
 
       while (Date.now() < imgDeadline) {
         if (req.isCancelled() || win.isDestroyed()) throw new Error('ยกเลิกการสร้างวิดีโอ');
@@ -2374,19 +2375,26 @@ export async function runAiBrowserGeneration(
           .catch(() => '')) as string;
 
       // Detect Meta.ai refusals ("สร้างภาพนี้ให้ไม่ได้ในตอนนี้ครับ" / "คำขอถูกหยุด") & auto-retry ONCE with a clean product-only studio brief!
-      const imgRefusal = Boolean(
-        await safeEval<boolean>(
-          win,
-          `(() => {
-            const tail = (document.body?.innerText || '').slice(-1400);
-            return /คำขอถูกหยุด|request was stopped|something went wrong|สร้างภาพนี้ให้ไม่ได้|ไม่สามารถสร้างภาพ|ทำให้ตามที่ขอ.*ไม่ได้|ปรับบรีฟเป็นภาพสินค้าอย่างเดียว|can't create this image|unable to generate/i.test(tail);
-          })()`,
-          8_000,
-          false,
-        ),
+      // After a retry, ONLY inspect text appended AFTER `imgRetryBodyLen` and NEVER abort while Meta.ai is still generating!
+      const imgHealth = await safeEval<{ isGenerating: boolean; isRefusal: boolean; bodyLen: number }>(
+        win,
+        `((afterLen) => {
+          const full = document.body?.innerText || '';
+          const stopBtn = Array.from(document.querySelectorAll('button, [role="button"]')).some((b) => {
+            if (b.closest?.('#sellclip-ai-hud')) return false;
+            const r = b.getBoundingClientRect();
+            return r.width >= 12 && r.height >= 12 && /stop|หยุด/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || ''));
+          });
+          const sliceText = afterLen > 0 ? full.slice(Math.min(full.length, afterLen)) : full.slice(-1400);
+          const isGenerating = stopBtn || /กำลังสร้าง|generating|creating/i.test(sliceText);
+          const isRefusal = /คำขอถูกหยุด|request was stopped|something went wrong|สร้างภาพนี้ให้ไม่ได้|ไม่สามารถสร้างภาพ|ทำให้ตามที่ขอ.*ไม่ได้|ปรับบรีฟเป็นภาพสินค้าอย่างเดียว|can't create this image|unable to generate/i.test(sliceText);
+          return { isGenerating, isRefusal, bodyLen: full.length };
+        })(${imgRefusalRetried ? imgRetryBodyLen : 0})`,
+        8_000,
+        { isGenerating: true, isRefusal: false, bodyLen: 0 },
       );
       const sinceImgRetrySec = imgRetryAt ? Math.round((Date.now() - imgRetryAt) / 1000) : 999;
-      if (imgRefusal && elapsedSec >= 8 && !foundImgUrl) {
+      if (imgHealth.isRefusal && !imgHealth.isGenerating && elapsedSec >= 8 && !foundImgUrl) {
         if (!imgRefusalRetried && req.imageEngine === 'meta_ai') {
           imgRefusalRetried = true;
           imgRetryAt = Date.now();
@@ -2395,9 +2403,10 @@ export async function runAiBrowserGeneration(
           const safeRetryImgPrompt = `สร้างภาพ (${ratioLabel}): Clean natural tabletop product photography featuring the product from the attached reference photo with exact original shape and colors, soft daylight studio setting, clean focus, no text, no watermark, no promotional badges.`;
           await fillPromptAndSubmit(win, safeRetryImgPrompt);
           await sleep(3000);
+          imgRetryBodyLen = await safeEval<number>(win, `(() => (document.body?.innerText || '').length)()`, 5_000, imgHealth.bodyLen + 120);
           continue;
         }
-        if (sinceImgRetrySec >= 12) {
+        if (sinceImgRetrySec >= 14) {
           throw new Error('Meta.ai ปฏิเสธการสร้างภาพในบรีฟนี้ — ระบบจะเริ่มรอบใหม่ให้อัตโนมัติ');
         }
       }
@@ -2718,6 +2727,7 @@ export async function runAiBrowserGeneration(
         let stage3Retried = false;
         let stage3FreshChatRetried = false;
         let stage3RetryAt = 0;
+        let stage3BodyLenAtRetry = 0;
         let activeSidebarSnap = beforeVidSidebar;
         let activePromptForChat = fullVideoPrompt;
 
@@ -2839,30 +2849,33 @@ export async function runAiBrowserGeneration(
           }
 
           // Stage 3 self-healing on Meta.ai: detect "คำขอถูกหยุด" / failure OR 50s idle stall!
+          // After any retry, ONLY scan text appended AFTER `stage3BodyLenAtRetry` and NEVER fail-fast while still generating!
           if (req.videoEngine === 'meta_ai' && elapsedSec >= 14) {
             const stage3Health = (await vidWin.webContents
               .executeJavaScript(
-                `(() => {
+                `((afterLen) => {
+                  const full = document.body?.innerText || '';
                   const stopBtn = Array.from(document.querySelectorAll('button, [role="button"]')).some((b) => {
                     if (b.closest?.('#sellclip-ai-hud')) return false;
                     const r = b.getBoundingClientRect();
                     return r.width >= 12 && r.height >= 12 && /stop|หยุด/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || ''));
                   });
-                  const tail = (document.body?.innerText || '').slice(-1400);
-                  const isGenerating = stopBtn || /กำลังสร้างวิดีโอ|กำลังสร้าง|generating|animating/i.test(tail);
-                  const isStopped = /คำขอถูกหยุด|request was stopped|something went wrong|ไม่สามารถสร้างวิดีโอ|วิดีโอแบบนี้.*ไม่ได้|ทำให้ตามที่ขอ.*ไม่ได้|ทำให้ไม่ได้|couldn't generate|unable to generate|can't generate/i.test(tail);
-                  return { isGenerating, isStopped };
-                })()`,
+                  const sliceText = afterLen > 0 ? full.slice(Math.min(full.length, afterLen)) : full.slice(-1400);
+                  const isGenerating = stopBtn || /กำลังสร้างวิดีโอ|กำลังสร้าง|generating|animating/i.test(sliceText);
+                  const isStopped = /คำขอถูกหยุด|request was stopped|something went wrong|ไม่สามารถสร้างวิดีโอ|วิดีโอแบบนี้.*ไม่ได้|ทำให้ตามที่ขอ.*ไม่ได้|ทำให้ไม่ได้|couldn't generate|unable to generate|can't generate/i.test(sliceText);
+                  return { isGenerating, isStopped, bodyLen: full.length };
+                })(${stage3Retried ? stage3BodyLenAtRetry : 0})`,
                 true,
               )
-              .catch(() => ({ isGenerating: true, isStopped: false }))) as {
+              .catch(() => ({ isGenerating: true, isStopped: false, bodyLen: 0 }))) as {
               isGenerating: boolean;
               isStopped: boolean;
+              bodyLen: number;
             };
 
             const sinceRetrySec = stage3RetryAt ? Math.round((Date.now() - stage3RetryAt) / 1000) : 999;
 
-            if (!stage3Retried && (stage3Health.isStopped || (elapsedSec >= 50 && !stage3Health.isGenerating))) {
+            if (!stage3Retried && !stage3Health.isGenerating && (stage3Health.isStopped || elapsedSec >= 50)) {
               stage3Retried = true;
               stage3RetryAt = Date.now();
               req.onProgress(
@@ -2883,6 +2896,7 @@ export async function runAiBrowserGeneration(
               await fillPromptAndSubmit(vidWin, retryPrompt);
               await sleep(3000);
               await ensureInsideActiveMetaChat(vidWin, activeSidebarSnap, retryPrompt, stayLockedInActiveChat);
+              stage3BodyLenAtRetry = await safeEval<number>(vidWin, `(() => (document.body?.innerText || '').length)()`, 5_000, stage3Health.bodyLen + 120);
               continue;
             }
 
@@ -2891,8 +2905,9 @@ export async function runAiBrowserGeneration(
               clipIdx > 0 &&
               stage3Retried &&
               !stage3FreshChatRetried &&
+              !stage3Health.isGenerating &&
               sinceRetrySec >= 16 &&
-              (stage3Health.isStopped || (sinceRetrySec >= 45 && !stage3Health.isGenerating))
+              (stage3Health.isStopped || sinceRetrySec >= 45)
             ) {
               stage3FreshChatRetried = true;
               stage3RetryAt = Date.now();
@@ -2931,13 +2946,15 @@ export async function runAiBrowserGeneration(
               await ensurePromptSubmitted(vidWin);
               await ensureInsideActiveMetaChat(vidWin, activeSidebarSnap, freshPrompt, false);
               stayLockedInActiveChat = true;
+              stage3BodyLenAtRetry = await safeEval<number>(vidWin, `(() => (document.body?.innerText || '').length)()`, 5_000, 0);
               continue;
             }
 
-            // Already exhausted retries and Meta.ai still stopped/refused -> fail fast!
+            // Already exhausted retries and Meta.ai still stopped/refused (and NOT actively generating) -> fail fast!
             if (
               stage3Retried &&
               (clipIdx === 0 || stage3FreshChatRetried) &&
+              !stage3Health.isGenerating &&
               sinceRetrySec >= 18 &&
               stage3Health.isStopped
             ) {
@@ -3134,6 +3151,10 @@ export async function runAiBrowserGeneration(
           // ignore
         }
         downloadedClipPaths.push(clipSavedPath);
+        // Track multi-clip temp part immediately so if Clip 2+ fails or cancels, Clip 1 never leaks in media/temp/!
+        if (totalClips > 1) {
+          tempArtifactsToClean.push(clipSavedPath);
+        }
 
         // Extract final crisp frame of Clip `clipNum` so Clip `clipNum + 1` starts seamlessly from the exact ending frame!
         if (clipIdx < totalClips - 1) {

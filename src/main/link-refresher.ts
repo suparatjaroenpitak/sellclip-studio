@@ -382,7 +382,7 @@ export async function fetchShopeeImagesByItemIds(
   const result = new Map<string, string>();
   const cleanIds = Array.from(
     new Set(itemIds.map((x) => String(x || '').trim()).filter((x) => /^\d{7,19}$/.test(x))),
-  ).slice(0, 35);
+  ).slice(0, 80);
   if (cleanIds.length === 0) return result;
 
   const resolvedAcctId =
@@ -418,6 +418,8 @@ export async function fetchShopeeImagesByItemIds(
         if (cached) result.set(itemId, cached);
       }
       onProgress?.(i + 1, cleanIds.length);
+      // Polite pacing between offer pages so Shopee Affiliate never rate-limits rapid batch image backfills
+      if (i + 1 < cleanIds.length) await sleep(500);
     }
   } catch {
     // non-Electron or transient failure
@@ -839,13 +841,14 @@ async function runSilentShopeeAffiliateRefresh(
     }
 
     // Pass 2: Briefly load Product Offer page & harvest live price / commission / offerLink updates passively
+    // Attach the fetch hook on `dom-ready` (AFTER navigation starts!) so navigation NEVER wipes window.fetch!
     const knownItemIds = new Set(
       targetProducts.map((t) => t.product.externalProductId).filter(Boolean),
     );
     if (knownItemIds.size > 0 && !win.isDestroyed()) {
-      await win.webContents
-        .executeJavaScript(
-          `(() => {
+      const offerHookScript = `(() => {
+            if (window.__sellclipRefreshOffersHooked) return;
+            window.__sellclipRefreshOffersHooked = true;
             window.__sellclipRefreshOffers = Object.create(null);
             const scan = (node, depth = 0) => {
               if (!node || typeof node !== 'object' || depth > 7) return;
@@ -894,12 +897,15 @@ async function runSilentShopeeAffiliateRefresh(
                 });
               };
             }
-          })()`,
-          true,
-        )
-        .catch(() => {});
-
+          })()`;
+      const onDomReady = () => {
+        if (win && !win.isDestroyed()) {
+          void win.webContents.executeJavaScript(offerHookScript, true).catch(() => {});
+        }
+      };
+      win.webContents.once('dom-ready', onDomReady);
       await win.loadURL('https://affiliate.shopee.co.th/offer/product_offer').catch(() => {});
+      win.webContents.removeListener('dom-ready', onDomReady);
       await sleep(3200);
 
       const harvested = (await win.webContents
@@ -1147,11 +1153,11 @@ export async function refreshAffiliateLinks(
       const check = linkCheckResults.get(prod.id);
       const fresh = refreshedMap.get(prod.id);
       const confirmedLive = stockLiveIds.has(prod.id);
+      // ONLY delete products actively confirmed out-of-stock/deleted during THIS refresh run (never unchecked stale flags!)
       const oosReason = confirmedLive
         ? ''
         : shopeeOutOfStockMap.get(prod.id) ||
-          (check?.outOfStock ? check.reason || 'สินค้าหมดสต็อก/ถูกลบ' : '') ||
-          (prod.linkStatus === 'expired' ? 'สินค้าหมดสต็อก/ไม่รองรับบนแพลตฟอร์ม' : '');
+          (check?.outOfStock ? check.reason || 'สินค้าหมดสต็อก/ถูกลบ' : '');
 
       if (oosReason && !activeGenProductIds.has(prod.id)) {
         toRemoveIds.add(prod.id);

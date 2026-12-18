@@ -78,14 +78,25 @@ app.whenReady().then(async () => {
 
   // Secure media protocol constrained to files inside the user's SellClip data directory
   protocol.handle('sellclip-media', (request) => {
-    const u = new URL(request.url);
-    const decoded = decodeURIComponent(u.searchParams.get('path') || '');
-    const resolved = path.resolve(decoded);
-    const allowedRoot = path.resolve(store.dataDir);
-    if (!resolved.startsWith(allowedRoot) || !fs.existsSync(resolved)) {
+    try {
+      const u = new URL(request.url);
+      // URL.searchParams.get() already percent-decodes once — never double-decode!
+      const rawPath = u.searchParams.get('path') || '';
+      if (!rawPath) return new Response('Media not found', { status: 404 });
+      const resolved = path.resolve(rawPath);
+      const allowedRoot = path.resolve(store.dataDir);
+      const isWin = process.platform === 'win32';
+      const rel = path.relative(
+        isWin ? allowedRoot.toLowerCase() : allowedRoot,
+        isWin ? resolved.toLowerCase() : resolved,
+      );
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || !fs.existsSync(resolved)) {
+        return new Response('Media not found', { status: 404 });
+      }
+      return net.fetch(pathToFileURL(resolved).toString());
+    } catch {
       return new Response('Media not found', { status: 404 });
     }
-    return net.fetch(pathToFileURL(resolved).toString());
   });
 
   router = new StudioRpcRouter(store, sessions, {

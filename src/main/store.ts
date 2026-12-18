@@ -163,11 +163,25 @@ export class StudioStore {
     return dest;
   }
 
-  public exportBackup(): string {
+  public exportBackup(scope: 'full' | 'settings' = 'full'): string {
+    if (scope === 'settings') {
+      return JSON.stringify(
+        {
+          exportedAt: new Date().toISOString(),
+          app: 'SellClip Studio',
+          scope: 'settings',
+          version: this.db.version,
+          settings: this.db.settings,
+        },
+        null,
+        2,
+      );
+    }
     return JSON.stringify(
       {
         exportedAt: new Date().toISOString(),
         app: 'SellClip Studio',
+        scope: 'full',
         version: this.db.version,
         database: this.db,
       },
@@ -177,14 +191,55 @@ export class StudioStore {
   }
 
   public restoreBackup(jsonText: string): StudioDatabase {
-    const parsed = JSON.parse(jsonText) as { database?: StudioDatabase } | StudioDatabase;
-    const incoming = 'database' in parsed && parsed.database ? parsed.database : (parsed as StudioDatabase);
+    const parsed = JSON.parse(jsonText) as
+      | { scope?: string; settings?: StudioDatabase['settings']; database?: Partial<StudioDatabase> }
+      | Partial<StudioDatabase>;
+
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      'scope' in parsed &&
+      parsed.scope === 'settings' &&
+      parsed.settings &&
+      typeof parsed.settings === 'object'
+    ) {
+      this.db = migrateStudioDatabase(
+        {
+          ...this.db,
+          settings: {
+            ...this.db.settings,
+            ...parsed.settings,
+            llm: {
+              ...this.db.settings.llm,
+              ...(parsed.settings.llm || {}),
+              providers: {
+                ...this.db.settings.llm.providers,
+                ...(parsed.settings.llm?.providers || {}),
+              },
+            },
+          },
+        },
+        this.db.settings.mcpToken || generateToken(),
+      );
+      this.saveRaw(this.db);
+      this.logHistory('system', 'Restored Studio Settings Backup', 'Updated Studio settings from backup.');
+      return this.db;
+    }
+
+    const incoming =
+      parsed && typeof parsed === 'object' && 'database' in parsed && parsed.database
+        ? parsed.database
+        : (parsed as Partial<StudioDatabase>);
     if (!incoming || !Array.isArray(incoming.products) || !incoming.settings) {
       throw new Error('Invalid SellClip Studio backup file.');
     }
-    this.db = incoming;
+    this.db = migrateStudioDatabase(incoming, incoming.settings.mcpToken || generateToken());
     this.saveRaw(this.db);
-    this.logHistory('system', 'Restored Studio Backup', `Loaded ${incoming.products.length} products and ${incoming.videos.length} videos.`);
+    this.logHistory(
+      'system',
+      'Restored Studio Backup',
+      `Loaded ${this.db.products.length} products and ${this.db.videos.length} videos.`,
+    );
     return this.db;
   }
 }

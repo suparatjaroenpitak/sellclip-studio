@@ -161,19 +161,23 @@ export const EditingPage: React.FC = () => {
     if (!db || !orKeyInput.trim()) return;
     setSavingKey(true);
     try {
-      await rpc('llm.updateConfig', {
-        ...db.settings.llm,
-        providers: {
-          ...db.settings.llm.providers,
-          openrouter: {
-            ...db.settings.llm.providers.openrouter,
-            apiKey: orKeyInput.trim(),
+      await rpc('llm.save', {
+        llm: {
+          ...db.settings.llm,
+          providers: {
+            ...db.settings.llm.providers,
+            openrouter: {
+              ...db.settings.llm.providers.openrouter,
+              apiKey: orKeyInput.trim(),
+            },
           },
         },
       });
       setOrKeyInput('');
       await refresh();
       notify(isTh ? 'บันทึก OpenRouter API Key เรียบร้อย! พร้อมถอดเสียงและวางแผนตัดต่อด้วย AI' : 'Saved OpenRouter API key!');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
       setSavingKey(false);
     }
@@ -211,7 +215,13 @@ export const EditingPage: React.FC = () => {
     plan?: AiEditPlanPayload | null,
   ) => {
     const timedOverlays: Array<{ pngDataUrl: string; startSec: number; endSec: number }> = [];
-    const fontToUse = activeSpec.subtitleFont || (globalFont === 'auto' ? 'Kanit' : globalFont);
+    const fontToUse =
+      activeSpec.subtitleFont && activeSpec.subtitleFont !== 'auto'
+        ? activeSpec.subtitleFont
+        : globalFont === 'auto'
+          ? 'Kanit'
+          : globalFont;
+    const normalizedSpec: EditSpec = { ...activeSpec, subtitleFont: fontToUse };
 
     if (featCover) {
       const cTitle = plan?.coverTitle || activeSpec.hookBanner.trim() || targetVid.title;
@@ -234,7 +244,7 @@ export const EditingPage: React.FC = () => {
         }
       } else if (activeSpec.hookBanner.trim()) {
         timedOverlays.push({
-          pngDataUrl: renderSubtitleOverlayPng(targetVid.width, targetVid.height, activeSpec, {
+          pngDataUrl: renderSubtitleOverlayPng(targetVid.width, targetVid.height, normalizedSpec, {
             text: activeSpec.hookBanner.trim(),
             isHook: true,
           }),
@@ -248,7 +258,7 @@ export const EditingPage: React.FC = () => {
       for (const cue of activeSpec.subtitles) {
         if (!cue.text.trim()) continue;
         timedOverlays.push({
-          pngDataUrl: renderSubtitleOverlayPng(targetVid.width, targetVid.height, activeSpec, cue),
+          pngDataUrl: renderSubtitleOverlayPng(targetVid.width, targetVid.height, normalizedSpec, cue),
           startSec: cue.startSec,
           endSec: cue.endSec,
         });
@@ -273,7 +283,12 @@ export const EditingPage: React.FC = () => {
     if (!selectedVideo) return;
     setRendering(true);
     try {
-      const font = globalFont === 'auto' ? spec.subtitleFont || 'Kanit' : globalFont;
+      const font =
+        globalFont === 'auto'
+          ? spec.subtitleFont && spec.subtitleFont !== 'auto'
+            ? spec.subtitleFont
+            : 'Kanit'
+          : globalFont;
       await renderSingleClip(selectedVideo, { ...spec, subtitleFont: font }, activePlan);
       await refresh();
       notify(isTh ? 'ตัดต่อและเรนเดอร์คลิปเสร็จแล้ว!' : 'Edited clip rendered!');
@@ -441,8 +456,11 @@ export const EditingPage: React.FC = () => {
           <Select
             value={globalFont}
             onChange={(e) => {
-              setGlobalFont(e.target.value);
-              setSpec((prev) => ({ ...prev, subtitleFont: e.target.value }));
+              const next = e.target.value;
+              setGlobalFont(next);
+              if (next !== 'auto') {
+                setSpec((prev) => ({ ...prev, subtitleFont: next }));
+              }
             }}
           >
             {FONT_GROUPS.map((g) => (

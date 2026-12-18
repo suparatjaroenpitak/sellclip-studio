@@ -18,12 +18,29 @@ declare global {
 
 const HTTP_BRIDGE = 'http://127.0.0.1:47820';
 
-let localBridgeChecked = false;
+let localBridgeProbePromise: Promise<boolean> | null = null;
 let localBridgeAlive = false;
 
 function isLocalhostHost(): boolean {
   const host = window.location.hostname;
   return host === 'localhost' || host === '127.0.0.1';
+}
+
+function probeLocalBridge(): Promise<boolean> {
+  if (localBridgeProbePromise) return localBridgeProbePromise;
+  localBridgeProbePromise = fetch(`${HTTP_BRIDGE}/health`, {
+    method: 'GET',
+    signal: AbortSignal.timeout(1200),
+  })
+    .then((res) => {
+      localBridgeAlive = res.ok;
+      return localBridgeAlive;
+    })
+    .catch(() => {
+      localBridgeAlive = false;
+      return false;
+    });
+  return localBridgeProbePromise;
 }
 
 export function isElectronEnv(): boolean {
@@ -37,24 +54,32 @@ export async function rpc<T = unknown>(method: string, params?: unknown): Promis
 
   // Only probe the local Node bridge when developing on localhost;
   // on Vercel / HTTPS deployments use the built-in browser Studio Engine directly.
-  if (isLocalhostHost() && (!localBridgeChecked || localBridgeAlive)) {
-    try {
-      const res = await fetch(`${HTTP_BRIDGE}/rpc`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ method, params }),
-        signal: AbortSignal.timeout(1500),
-      });
-      const data = (await res.json()) as { ok: boolean; result?: T; error?: string };
-      localBridgeChecked = true;
-      localBridgeAlive = true;
+  if (isLocalhostHost()) {
+    const alive = await probeLocalBridge();
+    if (alive) {
+      let res: Response;
+      try {
+        res = await fetch(`${HTTP_BRIDGE}/rpc`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ method, params }),
+        });
+      } catch {
+        localBridgeAlive = false;
+        localBridgeProbePromise = null;
+        return (await dispatchWebRpc(method, params)) as T;
+      }
+
+      let data: { ok: boolean; result?: T; error?: string };
+      try {
+        data = (await res.json()) as { ok: boolean; result?: T; error?: string };
+      } catch {
+        throw new Error(`RPC returned invalid response (HTTP ${res.status}): ${method}`);
+      }
       if (!data.ok) {
         throw new Error(data.error || `RPC failed: ${method}`);
       }
       return data.result as T;
-    } catch {
-      localBridgeChecked = true;
-      localBridgeAlive = false;
     }
   }
 

@@ -191,12 +191,22 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       if (typeof u === 'string' && u.trim()) urlSet.add(u.trim());
     }
     if (body.rawText) {
-      const lines = body.rawText
-        .split(/[\r\n,;]+/)
+      const urlMatches = body.rawText.match(/https?:\/\/[^\s"'<>]+/gi) || [];
+      for (const rawUrl of urlMatches) {
+        const cleaned = rawUrl.replace(/[),.;]+$/, '').trim();
+        if (cleaned) urlSet.add(cleaned);
+      }
+      const nonUrlLines = body.rawText
+        .split(/[\r\n]+/)
         .map((s) => s.trim())
-        .filter(Boolean);
-      for (const line of lines) {
-        urlSet.add(line);
+        .filter((s) => s && !/https?:\/\//i.test(s));
+      for (const line of nonUrlLines) {
+        for (const tok of line
+          .split(/[,;\s]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)) {
+          urlSet.add(tok);
+        }
       }
     }
 

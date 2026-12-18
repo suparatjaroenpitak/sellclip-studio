@@ -100,6 +100,7 @@ export const AccountsPage: React.FC = () => {
         label: label.trim(),
         handle: handle.trim(),
         notes: tab === 'facebook' && fbToken.trim() ? 'Page Access Token connected' : '',
+        accessToken: tab === 'facebook' && fbToken.trim() ? fbToken.trim() : undefined,
       });
       setLabel('');
       setHandle('');

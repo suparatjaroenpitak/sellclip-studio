@@ -31,13 +31,23 @@ export async function renderWatermarkToPngDataUrl(preset: WatermarkPreset): Prom
     });
     const maxW = 360;
     const ratio = img.width > maxW ? maxW / img.width : 1;
-    const w = Math.max(32, Math.round(img.width * ratio));
-    const h = Math.max(32, Math.round(img.height * ratio));
+    const imgW = Math.max(32, Math.round(img.width * ratio));
+    const imgH = Math.max(32, Math.round(img.height * ratio));
+    const shadowPad = preset.shadowEnabled ? 14 : 0;
+    const pad = typeof preset.padding === 'number' ? Math.max(0, Math.min(48, preset.padding)) : 0;
+    const w = imgW + (pad + shadowPad) * 2;
+    const h = imgH + (pad + shadowPad) * 2;
     const canvas = document.createElement('canvas');
     canvas.width = w;
     canvas.height = h;
     const ctx = canvas.getContext('2d')!;
-    ctx.drawImage(img, 0, 0, w, h);
+    if (preset.shadowEnabled) {
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+      ctx.shadowBlur = 12;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 4;
+    }
+    ctx.drawImage(img, pad + shadowPad, pad + shadowPad, imgW, imgH);
     return canvas.toDataURL('image/png');
   }
 
@@ -50,11 +60,13 @@ export async function renderWatermarkToPngDataUrl(preset: WatermarkPreset): Prom
   mctx.font = fontSpec;
   const metrics = mctx.measureText(text);
 
-  const padX = preset.boxEnabled ? 26 : 16;
-  const padY = preset.boxEnabled ? 18 : 14;
+  const customPad = typeof preset.padding === 'number' ? Math.max(4, Math.min(64, preset.padding)) : null;
+  const padX = customPad !== null ? customPad : preset.boxEnabled ? 26 : 16;
+  const padY = customPad !== null ? Math.max(4, Math.round(customPad * 0.7)) : preset.boxEnabled ? 18 : 14;
   const stroke = Math.max(0, preset.strokeWidth || 0);
-  const w = Math.ceil(metrics.width + padX * 2 + stroke * 2);
-  const h = Math.ceil(fontSize * 1.65 + padY * 2 + stroke * 2);
+  const shadowMargin = preset.shadowEnabled ? 10 : 0;
+  const w = Math.ceil(metrics.width + padX * 2 + stroke * 2 + shadowMargin * 2);
+  const h = Math.ceil(fontSize * 1.65 + padY * 2 + stroke * 2 + shadowMargin * 2);
 
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(64, w);
@@ -62,17 +74,33 @@ export async function renderWatermarkToPngDataUrl(preset: WatermarkPreset): Prom
   const ctx = canvas.getContext('2d')!;
 
   if (preset.boxEnabled) {
+    ctx.save();
+    if (preset.shadowEnabled) {
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+      ctx.shadowBlur = 12;
+      ctx.shadowOffsetY = 4;
+    }
     ctx.fillStyle = hexToRgba(preset.boxColor || '#0f172a', preset.boxOpacity ?? 0.45);
-    const radius = Math.min(18, canvas.height / 3);
+    const boxW = canvas.width - shadowMargin * 2;
+    const boxH = canvas.height - shadowMargin * 2;
+    const radius = Math.min(18, boxH / 3);
     ctx.beginPath();
-    ctx.roundRect(0, 0, canvas.width, canvas.height, radius);
+    ctx.roundRect(shadowMargin, shadowMargin, boxW, boxH, radius);
     ctx.fill();
+    ctx.restore();
   }
 
   ctx.font = fontSpec;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.lineJoin = 'round';
+
+  if (preset.shadowEnabled) {
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
+    ctx.shadowBlur = 10;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 3;
+  }
 
   if (stroke > 0) {
     ctx.strokeStyle = preset.strokeColor || '#0f172a';
@@ -196,7 +224,7 @@ export function renderSubtitleOverlayPng(
 
   const isHook = 'isHook' in cue && cue.isHook;
   const fontSize = isHook ? Math.round((spec.subtitleSize || 42) * 1.1) : spec.subtitleSize || 42;
-  const fontFamily = spec.subtitleFont || 'Kanit';
+  const fontFamily = spec.subtitleFont && spec.subtitleFont !== 'auto' ? spec.subtitleFont : 'Kanit';
   ctx.font = `800 ${fontSize}px "${fontFamily}", "IBM Plex Sans Thai", sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -257,8 +285,9 @@ export function renderCoverOverlayPng(
   ctx.fillStyle = grad;
   ctx.fillRect(0, canvas.height * 0.55, canvas.width, canvas.height * 0.45);
 
+  const resolvedFont = fontFamily && fontFamily !== 'auto' ? fontFamily : 'Kanit';
   const fontSize = Math.round(canvas.width * 0.088);
-  ctx.font = `800 ${fontSize}px "${fontFamily || 'Kanit'}", "IBM Plex Sans Thai", sans-serif`;
+  ctx.font = `800 ${fontSize}px "${resolvedFont}", "IBM Plex Sans Thai", sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
@@ -277,7 +306,7 @@ export function renderCoverOverlayPng(
 
   if (coverCta.trim()) {
     const ctaSize = Math.round(canvas.width * 0.044);
-    ctx.font = `700 ${ctaSize}px "${fontFamily || 'Kanit'}", "IBM Plex Sans Thai", sans-serif`;
+    ctx.font = `700 ${ctaSize}px "${resolvedFont}", "IBM Plex Sans Thai", sans-serif`;
     const pillW = Math.min(canvas.width - 80, ctx.measureText(coverCta).width + 54);
     const pillH = ctaSize + 26;
     const pillY = baseY + lines.length * lineH + 14;
@@ -307,8 +336,9 @@ export function renderCalloutBadgePng(
   canvas.height = height || 1280;
   const ctx = canvas.getContext('2d')!;
 
+  const resolvedFont = fontFamily && fontFamily !== 'auto' ? fontFamily : 'Kanit';
   const fontSize = Math.round(canvas.width * 0.048);
-  ctx.font = `800 ${fontSize}px "${fontFamily || 'Kanit'}", "IBM Plex Sans Thai", sans-serif`;
+  ctx.font = `800 ${fontSize}px "${resolvedFont}", "IBM Plex Sans Thai", sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 

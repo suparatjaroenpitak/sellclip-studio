@@ -471,6 +471,35 @@ export class StudioRpcRouter {
           }
         }
       }
+      // Deduplicate any legacy duplicate products sharing the exact same (sourcePlatform, externalProductId)
+      const seenByKey = new Map<string, ProductItem>();
+      const dedupedProducts: ProductItem[] = [];
+      for (const pr of d.products) {
+        const ext = (pr.externalProductId || '').trim();
+        if (!ext) {
+          dedupedProducts.push(pr);
+          continue;
+        }
+        const key = `${pr.sourcePlatform}:${ext}`;
+        const existing = seenByKey.get(key);
+        if (!existing) {
+          seenByKey.set(key, pr);
+          dedupedProducts.push(pr);
+        } else {
+          // Preserve best image & short link onto the kept record
+          if ((!existing.images || !existing.images[0]) && pr.images?.[0]) {
+            existing.images = [...pr.images];
+            existing.mainImageIndex = pr.mainImageIndex || 0;
+          }
+          if (!/s\.shopee\.co\.th/i.test(existing.affiliateUrl || '') && /s\.shopee\.co\.th/i.test(pr.affiliateUrl || '')) {
+            existing.affiliateUrl = pr.affiliateUrl;
+          }
+          if (!existing.price && pr.price > 0) existing.price = pr.price;
+        }
+      }
+      if (dedupedProducts.length < d.products.length) {
+        d.products = dedupedProducts;
+      }
     });
     this.scheduleLinkAutoRefresh();
     this.startAutomationScheduler();
@@ -489,6 +518,18 @@ export class StudioRpcRouter {
   }
 
   public async shutdown(): Promise<void> {
+    if (this.linkRefreshBootTimer) {
+      clearTimeout(this.linkRefreshBootTimer);
+      this.linkRefreshBootTimer = null;
+    }
+    if (this.linkRefreshIntervalTimer) {
+      clearInterval(this.linkRefreshIntervalTimer);
+      this.linkRefreshIntervalTimer = null;
+    }
+    if (this.automationTicker) {
+      clearInterval(this.automationTicker);
+      this.automationTicker = null;
+    }
     await this.mcp.stop();
   }
 
@@ -523,6 +564,8 @@ export class StudioRpcRouter {
 
       case 'settings.update': {
         const patch = p as Partial<StudioSettings>;
+        const prevMcpEnabled = state.settings.mcpEnabled;
+        const prevMcpPort = state.settings.mcpPort;
         const updated = this.store.update((draft) => {
           draft.settings = {
             ...draft.settings,
@@ -539,11 +582,18 @@ export class StudioRpcRouter {
               : draft.settings.llm,
           };
         });
+        if (
+          updated.settings.mcpEnabled !== prevMcpEnabled ||
+          updated.settings.mcpPort !== prevMcpPort
+        ) {
+          await this.mcp.syncWithSettings().catch(() => {});
+        }
         return updated.settings;
       }
 
       case 'backup.export': {
-        const json = this.store.exportBackup();
+        const scope = p.scope === 'settings' ? 'settings' : 'full';
+        const json = this.store.exportBackup(scope);
         if (this.hooks.saveBackupFile) {
           const savedPath = await this.hooks.saveBackupFile(json);
           return { savedPath, json };
@@ -579,6 +629,7 @@ export class StudioRpcRouter {
           status: 'needs_login',
           lastCheckedAt: null,
           notes: String(p.notes || ''),
+          accessToken: typeof p.accessToken === 'string' && p.accessToken.trim() ? p.accessToken.trim() : undefined,
           createdAt: new Date().toISOString(),
         };
         this.store.update((d) => {
@@ -597,6 +648,9 @@ export class StudioRpcRouter {
             if (p.label !== undefined) item.label = String(p.label);
             if (p.handle !== undefined) item.handle = String(p.handle);
             if (p.notes !== undefined) item.notes = String(p.notes);
+            if (p.accessToken !== undefined) {
+              item.accessToken = typeof p.accessToken === 'string' && p.accessToken.trim() ? p.accessToken.trim() : undefined;
+            }
             if (p.status !== undefined) item.status = p.status as StudioAccount['status'];
             item.lastCheckedAt = new Date().toISOString();
             found = item;
@@ -735,10 +789,12 @@ export class StudioRpcRouter {
                 let incUpdated = 0;
                 this.store.update((d) => {
                   for (const raw of items) {
+                    const normRawName = (raw.name || '').replace(/\s+/g, ' ').trim();
+                    const rawExt = (raw.externalProductId || '').trim();
                     const exists = d.products.find(
                       (x) =>
-                        (raw.externalProductId && x.externalProductId === raw.externalProductId) ||
-                        x.name === raw.name,
+                        (rawExt && (x.externalProductId || '').trim() === rawExt) ||
+                        (normRawName && (x.name || '').replace(/\s+/g, ' ').trim() === normRawName),
                     );
                     if (exists) {
                       if (raw.price > 0) exists.price = raw.price;
@@ -1067,7 +1123,13 @@ export class StudioRpcRouter {
           // Graceful offline fallback if platform blocks direct fetch
         }
         if (!title) {
-          title = `${source.toUpperCase()} Product (${new URL(url).hostname})`;
+          let host = 'link';
+          try {
+            host = new URL(/^https?:\/\//i.test(url) ? url : `https://${url}`).hostname || 'link';
+          } catch {
+            host = 'link';
+          }
+          title = `${source.toUpperCase()} Product (${host})`;
         }
         const now = new Date().toISOString();
         const inferredCat = inferThaiCategory(title);
@@ -1104,6 +1166,10 @@ export class StudioRpcRouter {
         const images = this.normalizeIncomingImages(p.images);
         const prod: ProductItem = {
           id: newId('prod'),
+          externalProductId:
+            typeof p.externalProductId === 'string' && p.externalProductId.trim()
+              ? p.externalProductId.trim()
+              : undefined,
           name: String(p.name || 'Untitled Product'),
           shortName: String(p.shortName || String(p.name || 'Untitled').slice(0, 36)),
           category: String(p.category || 'General'),
@@ -1134,6 +1200,10 @@ export class StudioRpcRouter {
           const item = d.products.find((x) => x.id === id);
           if (!item) return;
           if (p.name !== undefined) item.name = String(p.name);
+          if (p.externalProductId !== undefined) {
+            const cleanExt = String(p.externalProductId || '').trim();
+            item.externalProductId = cleanExt || undefined;
+          }
           if (p.shortName !== undefined) item.shortName = String(p.shortName);
           if (p.category !== undefined) item.category = String(p.category);
           if (p.price !== undefined) item.price = Number(p.price);
@@ -1339,6 +1409,7 @@ export class StudioRpcRouter {
 
         const created: WatermarkPreset = {
           id: newId('wm'),
+          accountId: incoming.accountId ?? null,
           name: incoming.name || 'New Watermark',
           kind: incoming.kind || 'text',
           text: incoming.text || '@MyChannel',
@@ -1349,9 +1420,11 @@ export class StudioRpcRouter {
           color: incoming.color || '#ffffff',
           strokeColor: incoming.strokeColor || '#0f172a',
           strokeWidth: incoming.strokeWidth ?? 4,
+          shadowEnabled: incoming.shadowEnabled ?? true,
           boxEnabled: incoming.boxEnabled ?? true,
           boxColor: incoming.boxColor || '#0f172a',
           boxOpacity: incoming.boxOpacity ?? 0.45,
+          padding: incoming.padding ?? 12,
           opacity: incoming.opacity ?? 0.9,
           positionX: incoming.positionX ?? 50,
           positionY: incoming.positionY ?? 85,
@@ -1359,6 +1432,15 @@ export class StudioRpcRouter {
           direction: incoming.direction || 'ltr',
           speed: incoming.speed ?? 3,
           scale: incoming.scale ?? 1,
+          showSec: incoming.showSec ?? 3,
+          hideSec: incoming.hideSec ?? 2,
+          delaySec: incoming.delaySec ?? 0,
+          fadeInSec: incoming.fadeInSec ?? 0.5,
+          fadeOutSec: incoming.fadeOutSec ?? 0.5,
+          randomIntervalSec: incoming.randomIntervalSec ?? 3,
+          randomTransition: incoming.randomTransition || 'cut',
+          randomSeed: incoming.randomSeed ?? 42,
+          loop: incoming.loop ?? true,
           createdAt: new Date().toISOString(),
         };
         this.store.update((d) => {
@@ -1721,6 +1803,21 @@ export class StudioRpcRouter {
                 updatedAt: new Date().toISOString(),
               };
 
+              if (job.autoEdit) {
+                try {
+                  const planned = await planAiVideoEdit(this.store, {
+                    video: videoItem,
+                    product,
+                    preferredFont: 'auto',
+                  });
+                  if (planned?.spec) {
+                    videoItem.editSpec = planned.spec;
+                  }
+                } catch {
+                  // non-fatal: keep video ready even if AI auto-edit planning fails
+                }
+              }
+
               this.store.update((d) => {
                 d.videos.unshift(videoItem);
               });
@@ -1752,7 +1849,7 @@ export class StudioRpcRouter {
               });
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
-              const cancelled = this.cancelledJobs.has(job.id);
+              const cancelled = this.cancelledJobs.has(job.id) || /ยกเลิกการสร้างวิดีโอ/.test(msg);
               updateJob({
                 status: cancelled ? 'cancelled' : 'failed',
                 errorMessage: cancelled ? null : msg,
@@ -1769,6 +1866,13 @@ export class StudioRpcRouter {
               }
             } finally {
               this.cancelledJobs.delete(job.id);
+              for (const tmpPath of [overlayPngPath, watermarkPngPath]) {
+                try {
+                  if (tmpPath && fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+                } catch {
+                  // ignore
+                }
+              }
             }
           });
 
@@ -2031,7 +2135,16 @@ export class StudioRpcRouter {
         const source = video.originalFilePath && fs.existsSync(video.originalFilePath)
           ? video.originalFilePath
           : video.filePath;
-        const result = await burnWatermarkOnVideo(this.store, source, wm, wmPngPath, video.id);
+        let result;
+        try {
+          result = await burnWatermarkOnVideo(this.store, source, wm, wmPngPath, video.id);
+        } finally {
+          try {
+            if (fs.existsSync(wmPngPath)) fs.unlinkSync(wmPngPath);
+          } catch {
+            // ignore
+          }
+        }
         this.store.update((d) => {
           const target = d.videos.find((x) => x.id === videoId);
           if (target) {
@@ -2082,14 +2195,25 @@ export class StudioRpcRouter {
             endSec: o.endSec,
           }));
 
-        const result = await renderEditedVideo(
-          this.store,
-          source,
-          video.id,
-          spec,
-          savedOverlays,
-          zoomMoments,
-        );
+        let result;
+        try {
+          result = await renderEditedVideo(
+            this.store,
+            source,
+            video.id,
+            spec,
+            savedOverlays,
+            zoomMoments,
+          );
+        } finally {
+          for (const ov of savedOverlays) {
+            try {
+              if (ov.pngPath && fs.existsSync(ov.pngPath)) fs.unlinkSync(ov.pngPath);
+            } catch {
+              // ignore
+            }
+          }
+        }
         this.store.update((d) => {
           const target = d.videos.find((x) => x.id === videoId);
           if (target) {
@@ -3494,12 +3618,19 @@ export class StudioRpcRouter {
               );
             }
 
-            const pubRes = await this.executeSinglePostPublish(post.id, {
-              autoSubmit: cfg.autoSubmit,
-              disableWhatsappShare: cfg.disableWhatsappShare,
-              adbDeviceSerial: cfg.adbDeviceSerial || undefined,
-              revealFile: false,
-            });
+            let pubRes: PostItem | undefined;
+            let publishThrewErr = '';
+            try {
+              pubRes = await this.executeSinglePostPublish(post.id, {
+                autoSubmit: cfg.autoSubmit,
+                disableWhatsappShare: cfg.disableWhatsappShare,
+                adbDeviceSerial: cfg.adbDeviceSerial || undefined,
+                revealFile: false,
+              });
+            } catch (pubErr) {
+              publishThrewErr = pubErr instanceof Error ? pubErr.message : String(pubErr);
+              pubRes = undefined;
+            }
 
             if (pubRes?.status === 'published') {
               postPublished = true;
@@ -3511,7 +3642,7 @@ export class StudioRpcRouter {
               );
               break;
             }
-            lastPostNote = pubRes?.resultNote || 'ไม่ทราบสาเหตุ';
+            lastPostNote = pubRes?.resultNote || publishThrewErr || 'ไม่ทราบสาเหตุ';
             if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว/.test(lastPostNote)) break;
             if (postTry >= 2 && /\[UNAVAILABLE_ON_SHOPEE\]/.test(lastPostNote)) {
               const removedLabel = this.removeOutOfStockProduct(
@@ -3546,7 +3677,7 @@ export class StudioRpcRouter {
         }
 
         if (postedAnyPlatform) clipsPosted++;
-        else clipsFailed++;
+        else if (!this.automationState.stopRequested) clipsFailed++;
 
         // Cooldown before next clip in the same run (minimum 12s so phone upload + Meta.ai settle cleanly!)
         const nextDelaySec = Math.max(12, cfg.delayBetweenPostsSec || 12);

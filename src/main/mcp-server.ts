@@ -170,6 +170,17 @@ export class StudioMcpServer {
     }
 
     const id = payload.id ?? null;
+    // Standard MCP JSON-RPC 2.0 notifications (e.g. notifications/initialized) expect HTTP 202 with no JSON-RPC error
+    if (
+      (typeof payload.method === 'string' && payload.method.startsWith('notifications/')) ||
+      (payload.id === undefined && payload.method !== 'initialize' && payload.method !== 'tools/list' && payload.method !== 'tools/call')
+    ) {
+      this.onChange(this.getStatus());
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+
     try {
       let result: unknown;
       if (payload.method === 'initialize') {
@@ -178,6 +189,8 @@ export class StudioMcpServer {
           serverInfo: { name: 'sellclip-studio', version: '1.0.0' },
           capabilities: { tools: {} },
         };
+      } else if (payload.method === 'ping') {
+        result = {};
       } else if (payload.method === 'tools/list') {
         result = { tools: STUDIO_MCP_TOOLS };
       } else if (payload.method === 'tools/call') {

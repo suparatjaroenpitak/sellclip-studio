@@ -34,11 +34,24 @@ const server = http.createServer(async (req, res) => {
 
   const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
 
+  if (url.pathname === '/health' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+
   if (url.pathname === '/media' && req.method === 'GET') {
     const raw = url.searchParams.get('path') || '';
+    if (!raw) {
+      res.writeHead(404);
+      res.end('Not found');
+      return;
+    }
     const resolved = path.resolve(raw);
     const root = path.resolve(store.dataDir);
-    if (!resolved.startsWith(root) || !fs.existsSync(resolved)) {
+    const isWin = process.platform === 'win32';
+    const rel = path.relative(isWin ? root.toLowerCase() : root, isWin ? resolved.toLowerCase() : resolved);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || !fs.existsSync(resolved)) {
       res.writeHead(404);
       res.end('Not found');
       return;
@@ -52,6 +65,11 @@ const server = http.createServer(async (req, res) => {
       const m = /bytes=(\d+)-(\d*)/.exec(range);
       const start = m ? Number(m[1]) : 0;
       const end = m && m[2] ? Math.min(Number(m[2]), stat.size - 1) : stat.size - 1;
+      if (Number.isNaN(start) || Number.isNaN(end) || start >= stat.size || start > end) {
+        res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+        res.end();
+        return;
+      }
       res.writeHead(206, {
         'Content-Range': `bytes ${start}-${end}/${stat.size}`,
         'Accept-Ranges': 'bytes',

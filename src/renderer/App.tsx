@@ -68,9 +68,9 @@ const AppRoutes: React.FC = () => {
         <Route path="/automation" element={<AutomationPage />} />
         <Route path="/library" element={<LibraryPage />} />
         <Route path="/editing" element={<EditingPage />} />
-        <Route path="/post/tiktok" element={<PostPlatformPage platform="tiktok" />} />
-        <Route path="/post/facebook" element={<PostPlatformPage platform="facebook" />} />
-        <Route path="/post/shopee" element={<PostPlatformPage platform="shopee" />} />
+        <Route path="/post/tiktok" element={<PostPlatformPage key="tiktok" platform="tiktok" />} />
+        <Route path="/post/facebook" element={<PostPlatformPage key="facebook" platform="facebook" />} />
+        <Route path="/post/shopee" element={<PostPlatformPage key="shopee" platform="shopee" />} />
         <Route path="/history" element={<HistoryPage />} />
         <Route path="/mcp" element={<McpPage />} />
         <Route path="/guide" element={<GuidePage />} />

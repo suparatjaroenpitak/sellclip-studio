@@ -133,6 +133,18 @@ interface UiNode {
   y2: number;
 }
 
+function decodeXmlEntities(s: string): string {
+  if (!s || !s.includes('&')) return s;
+  return s
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(parseInt(dec, 10)));
+}
+
 function parseUiDumpXml(xml: string): UiNode[] {
   const nodes: UiNode[] = [];
   const nodeRe = /<node\s+([^>]+?)\/?>/g;
@@ -141,7 +153,7 @@ function parseUiDumpXml(xml: string): UiNode[] {
     const attrs = m[1];
     const getAttr = (k: string) => {
       const am = new RegExp(`${k}="([^"]*)"`).exec(attrs);
-      return am ? am[1] : '';
+      return am ? decodeXmlEntities(am[1]) : '';
     };
     const bounds = getAttr('bounds');
     const bm = /\[(\d+),(\d+)\]\[(\d+),(\d+)\]/.exec(bounds);
@@ -759,7 +771,7 @@ export async function publishShopeeVideoViaAdb(
       await runAdb(adb, req.serial, ['shell', 'settings', 'get', 'secure', 'default_input_method']).catch(() => '')
     ).trim();
     if (!diag.adbKeyboardInstalled) {
-      const localApk = path.join(os.homedir(), '.sellclip-studio', 'tools', 'ADBKeyboard.apk');
+      const localApk = path.join(store.dataDir, 'tools', 'ADBKeyboard.apk');
       if (fs.existsSync(localApk)) {
         await runAdb(adb, req.serial, ['install', '-r', localApk], 30_000).catch(() => {});
       }

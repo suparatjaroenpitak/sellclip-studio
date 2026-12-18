@@ -256,7 +256,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
     const selectedVideo = db?.videos.find((v) => v.id === videoId);
     await rpc('posts.create', {
       platform,
-      accountId: accountId || selectedAccount?.id || null,
+      accountId: selectedAccount?.id || null,
       videoId: videoId || null,
       productId: productId || selectedVideo?.productId || null,
       title: selectedProduct?.name || selectedVideo?.title || `${platform} post`,
@@ -311,7 +311,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
 
       const created = await rpc<{ ok: boolean; count: number; posts: PostItem[] }>('posts.createBatch', {
         platform,
-        accountId: accountId || selectedAccount?.id || null,
+        accountId: selectedAccount?.id || null,
         adbDeviceSerial: overrideSerial || selectedAccount?.adbDeviceSerial || null,
         autoGenerateCopy: batchAutoCopy,
         items,
@@ -1527,7 +1527,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
                           const pid = e.target.value;
                           setEditProductId(pid);
                           const np = db.products.find((x) => x.id === pid);
-                          if (np?.affiliateUrl) setEditLink(np.affiliateUrl);
+                          setEditLink(np?.affiliateUrl || '');
                         }}
                       >
                         <option value="">-- เลือกสินค้าให้ตรงกับวิดีโอ --</option>

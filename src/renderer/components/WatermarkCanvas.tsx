@@ -22,14 +22,21 @@ export const WatermarkCanvas: React.FC<WatermarkCanvasProps> = ({
 
   useEffect(() => {
     let active = true;
-    void renderWatermarkToPngDataUrl(preset).then((url) => {
-      if (!active) return;
-      const img = new Image();
-      img.onload = () => {
-        if (active) overlayImgRef.current = img;
-      };
-      img.src = url;
-    });
+    void renderWatermarkToPngDataUrl(preset)
+      .then((url) => {
+        if (!active) return;
+        const img = new Image();
+        img.onload = () => {
+          if (active) overlayImgRef.current = img;
+        };
+        img.onerror = () => {
+          if (active) overlayImgRef.current = null;
+        };
+        img.src = url;
+      })
+      .catch(() => {
+        if (active) overlayImgRef.current = null;
+      });
     return () => {
       active = false;
     };

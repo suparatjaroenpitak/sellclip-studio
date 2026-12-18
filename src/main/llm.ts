@@ -148,9 +148,18 @@ export async function callLlmText(
 
 export async function testLlmConnection(config: LlmConfig): Promise<LlmTestResult> {
   const provider = config.activeProvider;
-  const entry = config.providers[provider];
+  const entry = config.providers?.[provider];
   const start = Date.now();
-  if (provider !== 'custom' && !entry.apiKey.trim()) {
+  if (!entry) {
+    return {
+      ok: false,
+      provider,
+      model: '',
+      latencyMs: 0,
+      message: `Provider "${provider}" is not configured in LLM settings.`,
+    };
+  }
+  if (provider !== 'custom' && !(entry.apiKey || '').trim()) {
     return {
       ok: false,
       provider,
@@ -225,6 +234,17 @@ export async function generateCreativePromptAndScript(
       : isSilent
         ? `[Audio] Ambient natural sound & tactile foley only (no voiceover)\n[Headline] ${fallbackHook}`
         : `[Dialogue] Auto-improvised by Meta.ai to match the product and scene atmosphere\n[Headline] ${fallbackHook}`;
+
+  if (config.enabledForCreate === false) {
+    return {
+      prompt: resolved.videoPrompt,
+      imagePrompt: resolved.imagePrompt,
+      displayText: resolved.displayText,
+      script: fallbackScript,
+      hookText: fallbackHook,
+      usedLlm: false,
+    };
+  }
 
   try {
     const raw = await callLlmText(
