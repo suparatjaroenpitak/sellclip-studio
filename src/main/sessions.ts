@@ -5,6 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { PlatformId, ProductSourcePlatform } from '@shared/types';
 import { parseImportedCatalogText } from '@shared/product-pull';
+import { fetchShopeeImagesByItemIds } from './link-refresher';
 import type { StudioStore } from './store';
 import { inspectSystemTools } from './media';
 import { ensureSilentMediaDownloadInterceptor } from './ai-browser-gen';
@@ -708,18 +709,32 @@ export function createElectronSessionLauncher(
         ? PLATFORM_LOGIN_URLS[ctx.platform].showcase
         : 'https://affiliate.shopee.co.th/';
 
-    // Match each CSV item with real product image captured from live page & cache locally in small batches
+    const limit = ctx.callbacks?.autoPull?.limit ? Math.max(1, ctx.callbacks.autoPull.limit) : parsedRows.length;
+    const rowsToProcess = parsedRows.slice(0, limit);
+    const existingImgByExtId = new Map<string, string>();
+    if (options?.store) {
+      for (const existing of options.store.getState().products) {
+        if (existing.externalProductId && existing.images?.[0]) {
+          existingImgByExtId.set(existing.externalProductId.trim(), existing.images[0]);
+        }
+      }
+    }
+
+    // Match each CSV item with real product image captured from live page (or existing DB photo) & cache locally
     const enriched: PulledShowcaseItem[] = [];
     const batchSize = 6;
-    for (let i = 0; i < parsedRows.length; i += batchSize) {
-      const chunk = parsedRows.slice(i, i + batchSize);
+    for (let i = 0; i < rowsToProcess.length; i += batchSize) {
+      const chunk = rowsToProcess.slice(i, i + batchSize);
       const resolvedChunk = await Promise.all(
         chunk.map(async (row) => {
           const matched = matchImageFromSnapshot(snapshot, row.externalProductId, row.name);
+          const extId = row.externalProductId || matched?.itemId || String(Date.now()).slice(-10);
           const rawImg = row.images[0] || matched?.imageUrl || '';
-          const cachedImg = rawImg ? await cacheImageLocally(sess, rawImg, referer) : '';
+          const cachedImg = rawImg
+            ? await cacheImageLocally(sess, rawImg, referer)
+            : existingImgByExtId.get(extId) || '';
           return {
-            externalProductId: row.externalProductId || matched?.itemId || String(Date.now()).slice(-10),
+            externalProductId: extId,
             name: row.name || matched?.name || 'สินค้าใหม่',
             price: row.price || matched?.price || 0,
             commissionRate: row.commissionRate || matched?.commissionRate || 8,
@@ -733,9 +748,39 @@ export function createElectronSessionLauncher(
       enriched.push(...resolvedChunk);
     }
 
+    // Shopee exported CSVs contain NO image column — for any brand-new items not currently scrolled on screen,
+    // automatically fetch & cache their real product thumbnails from Shopee Affiliate offer detail pages!
+    if (ctx.platform === 'shopee' && options?.store) {
+      const missingPhotoItems = enriched.filter((x) => !x.image && /^\d{7,19}$/.test(x.externalProductId));
+      if (missingPhotoItems.length > 0) {
+        await notifyPullWindow(
+          ctx.win,
+          `⏳ กำลังดึงรูปสินค้าจริงจาก Shopee (${missingPhotoItems.length} รายการที่ไม่มีใน CSV)...`,
+        );
+        const fetchedMap = await fetchShopeeImagesByItemIds(
+          options.store,
+          ctx.accountId,
+          missingPhotoItems.map((x) => x.externalProductId),
+          (done, total) => {
+            if (done === total || done % 3 === 0) {
+              void notifyPullWindow(
+                ctx.win,
+                `🖼️ กำลังดึงรูปสินค้าจริงจาก Shopee (${done}/${total})...`,
+              );
+            }
+          },
+        );
+        for (const item of enriched) {
+          if (!item.image) {
+            const foundImg = fetchedMap.get(item.externalProductId);
+            if (foundImg) item.image = foundImg;
+          }
+        }
+      }
+    }
+
     if (ctx.callbacks?.onAutoImport) {
-      const limit = ctx.callbacks.autoPull?.limit ? Math.max(1, ctx.callbacks.autoPull.limit) : enriched.length;
-      const sliced = enriched.slice(0, limit);
+      const sliced = enriched;
       const res = await ctx.callbacks.onAutoImport({
         platform: ctx.platform,
         accountId: ctx.accountId,

@@ -73,7 +73,11 @@ import {
   launchScrcpyMirror,
 } from './adb-tools';
 import { planAiVideoEdit } from './ai-editor';
-import { healSingleShopeeAffiliateLink, refreshAffiliateLinks } from './link-refresher';
+import {
+  backfillMissingShopeeImages,
+  healSingleShopeeAffiliateLink,
+  refreshAffiliateLinks,
+} from './link-refresher';
 import { STUDIO_MCP_TOOLS, StudioMcpServer } from './mcp-server';
 import { newId, StudioStore } from './store';
 
@@ -976,12 +980,17 @@ export class StudioRpcRouter {
               prod.commissionRate = mk.commissionRate;
               prod.monthlySales = mk.monthlySales;
               prod.soldLabel = mk.soldLabel;
+              if ((!prod.images || prod.images.length === 0 || !prod.images[0]) && mk.imageUrl) {
+                prod.images = [mk.imageUrl];
+              }
               prod.updatedAt = now;
               updated++;
             }
           }
         });
-        return { updated };
+        // Also backfill real Shopee product photos for any CSV-imported products missing images!
+        const filledImgs = await backfillMissingShopeeImages(this.store).catch(() => 0);
+        return { updated: updated + filledImgs, filledImages: filledImgs };
       }
 
       case 'products.batchCategorize': {

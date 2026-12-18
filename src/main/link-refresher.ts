@@ -142,6 +142,36 @@ interface OfferDetailInspectionResult {
   livePrice: number;
   canonicalProductUrl: string;
   mintedShortUrl: string;
+  productImageUrl: string;
+}
+
+async function cacheShopeeProductImage(
+  store: StudioStore,
+  sess: import('electron').Session | null,
+  imgUrl: string,
+): Promise<string> {
+  const clean = (imgUrl || '').trim();
+  if (!clean || !/^https?:\/\//i.test(clean)) return '';
+  try {
+    const fetcher = sess ? sess.fetch.bind(sess) : fetch;
+    const resp = await fetcher(clean, {
+      headers: {
+        Referer: 'https://affiliate.shopee.co.th/',
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!resp.ok) return clean;
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('image')) return clean;
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.byteLength < 800 || buf.byteLength > 8_000_000) return clean;
+    const ext = ct.includes('png') ? 'png' : ct.includes('webp') ? 'webp' : 'jpg';
+    return store.saveBufferToMedia(buf, 'images', ext, 'prod');
+  } catch {
+    return clean;
+  }
 }
 
 /**
@@ -149,7 +179,8 @@ interface OfferDetailInspectionResult {
  * inside an existing authenticated hidden BrowserWindow to:
  * 1. Verify live stock vs out-of-stock (`฿-` + blank offer after full 4.5s settle + no spinner)
  * 2. Extract the REAL canonical `https://shopee.co.th/product/<realShopId>/<itemId>` from "ดูสินค้า"
- * 3. Optionally click the official "เอา ลิงก์" button to mint a verified `https://s.shopee.co.th/...`
+ * 3. Extract the real product thumbnail image (`susercontent.com`)
+ * 4. Optionally click the official "เอา ลิงก์" button to mint a verified `https://s.shopee.co.th/...`
  *    short link pointing to `shopee.co.th/opaanlp/<realShopId>/<itemId>` (NEVER affiliate.shopee.co.th!)
  */
 async function inspectShopeeOfferPageOnWindow(
@@ -165,6 +196,7 @@ async function inspectShopeeOfferPageOnWindow(
     livePrice: 0,
     canonicalProductUrl: '',
     mintedShortUrl: '',
+    productImageUrl: '',
   };
   if (!itemId || win.isDestroyed()) return empty;
 
@@ -178,6 +210,7 @@ async function inspectShopeeOfferPageOnWindow(
       explicitOutOfStock: boolean;
       livePrice: number;
       viewProductHref: string;
+      productImageUrl: string;
     }
     let pageState: OfferPageState | null = null;
 
@@ -190,10 +223,10 @@ async function inspectShopeeOfferPageOnWindow(
             const url = location.href || '';
             const txt = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim();
             const loginOrCaptcha = /\\/login|verify|captcha/i.test(url) || (/เข้าสู่ระบบ|log in|verify to continue|captcha/i.test(txt.slice(0, 500)) && !/รายละเอียดข้อเสนอสินค้า|Product Offer Details/i.test(txt));
-            if (loginOrCaptcha) return { loginOrCaptcha: true, hasSection: false, spinning: false, blankOffer: false, explicitOutOfStock: false, livePrice: 0, viewProductHref: '' };
+            if (loginOrCaptcha) return { loginOrCaptcha: true, hasSection: false, spinning: false, blankOffer: false, explicitOutOfStock: false, livePrice: 0, viewProductHref: '', productImageUrl: '' };
             const idx = txt.search(/รายละเอียดข้อเสนอสินค้า|Product Offer Details/i);
             const spinning = Boolean(document.querySelector('.ant-spin-spinning, [aria-busy="true"]'));
-            if (idx < 0) return { loginOrCaptcha: false, hasSection: false, spinning, blankOffer: false, explicitOutOfStock: false, livePrice: 0, viewProductHref: '' };
+            if (idx < 0) return { loginOrCaptcha: false, hasSection: false, spinning, blankOffer: false, explicitOutOfStock: false, livePrice: 0, viewProductHref: '', productImageUrl: '' };
             const section = txt.slice(idx, idx + 700);
             const priceM = section.match(/฿\\s*([\\d,]+(?:\\.\\d+)?)/);
             const livePrice = priceM ? Number(priceM[1].replace(/,/g, '')) : 0;
@@ -206,15 +239,40 @@ async function inspectShopeeOfferPageOnWindow(
               /shopee\\.co\\.th\\/product\\/[1-9]\\d{3,14}\\/\\d{7,19}/i.test(a.href || ''),
             );
             const viewProductHref = prodAnchor ? (prodAnchor.href || '').split('?')[0] : '';
-            return { loginOrCaptcha: false, hasSection: true, spinning, blankOffer, explicitOutOfStock, livePrice, viewProductHref };
+            // Harvest main product photo (largest susercontent.com / cf.shopee image inside the offer header, excluding logos/avatars/icons)
+            let productImageUrl = '';
+            let bestArea = 0;
+            for (const img of Array.from(document.querySelectorAll('img'))) {
+              const src = img.currentSrc || img.src || img.getAttribute('data-src') || '';
+              if (!src || !/^https?:\\/\\//i.test(src)) continue;
+              if (!/susercontent\\.com|cf\\.shopee/i.test(src)) continue;
+              if (/avatar|logo|icon|badge|flag|mall-tag|qrcode|placeholder/i.test(src)) continue;
+              const r = img.getBoundingClientRect();
+              const w = Math.max(img.naturalWidth || 0, r.width || 0);
+              const h = Math.max(img.naturalHeight || 0, r.height || 0);
+              if (w < 64 || h < 64) continue;
+              if (r.top > 780 && bestArea > 0) continue;
+              const area = w * h;
+              if (area > bestArea) {
+                bestArea = area;
+                productImageUrl = src;
+              }
+            }
+            return { loginOrCaptcha: false, hasSection: true, spinning, blankOffer, explicitOutOfStock, livePrice, viewProductHref, productImageUrl };
           })()`,
           true,
         )
         .catch(() => null)) as OfferPageState | null;
 
-      // Break early ONLY when confirmed live price > 0 (and wait 1 extra tick if viewProductHref isn't rendered yet)
+      // Break early ONLY when confirmed live price > 0 (and wait 1 extra tick if image/viewProductHref isn't rendered yet)
       if (pageState?.loginOrCaptcha) break;
-      if (pageState && pageState.livePrice > 0 && (pageState.viewProductHref || tick >= 2)) break;
+      if (
+        pageState &&
+        pageState.livePrice > 0 &&
+        ((pageState.viewProductHref && pageState.productImageUrl) || tick >= 2)
+      ) {
+        break;
+      }
     }
 
     if (pageState?.loginOrCaptcha) {
@@ -303,10 +361,116 @@ async function inspectShopeeOfferPageOnWindow(
       livePrice: pageState.livePrice,
       canonicalProductUrl,
       mintedShortUrl,
+      productImageUrl: pageState.productImageUrl || '',
     };
   } catch {
     return empty;
   }
+}
+
+/**
+ * Fetches & locally caches real Shopee product images for a batch of itemIds via the user's
+ * authenticated Shopee Affiliate session (`offer/product_offer/<itemId>`).
+ * Used both right after CSV-intercept imports (whose CSV lacks image columns) and for 1-click backfill.
+ */
+export async function fetchShopeeImagesByItemIds(
+  store: StudioStore,
+  accountId: string | null | undefined,
+  itemIds: string[],
+  onProgress?: (done: number, total: number) => void,
+): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  const cleanIds = Array.from(
+    new Set(itemIds.map((x) => String(x || '').trim()).filter((x) => /^\d{7,19}$/.test(x))),
+  ).slice(0, 35);
+  if (cleanIds.length === 0) return result;
+
+  const resolvedAcctId =
+    accountId || store.getState().accounts.find((a) => a.platform === 'shopee')?.id || null;
+  if (!resolvedAcctId) return result;
+
+  let win: import('electron').BrowserWindow | null = null;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const electron = require('electron') as typeof import('electron');
+    const partition = `persist:sellclip-acct-${resolvedAcctId}`;
+    const sess = electron.session.fromPartition(partition);
+    win = new electron.BrowserWindow({
+      width: 1180,
+      height: 800,
+      show: false,
+      webPreferences: {
+        partition,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        backgroundThrottling: false,
+      },
+    });
+
+    for (let i = 0; i < cleanIds.length; i++) {
+      if (win.isDestroyed()) break;
+      const itemId = cleanIds[i];
+      const inspected = await inspectShopeeOfferPageOnWindow(win, itemId, false);
+      if (inspected.loginOrCaptcha) break;
+      if (inspected.productImageUrl) {
+        const cached = await cacheShopeeProductImage(store, sess, inspected.productImageUrl);
+        if (cached) result.set(itemId, cached);
+      }
+      onProgress?.(i + 1, cleanIds.length);
+    }
+  } catch {
+    // non-Electron or transient failure
+  } finally {
+    if (win && !win.isDestroyed()) {
+      win.close();
+    }
+  }
+  return result;
+}
+
+/**
+ * Finds Shopee products in the library that currently have no product photo (`images.length === 0`),
+ * fetches their real product thumbnails from Shopee Affiliate, caches locally, and saves into `d.products`.
+ */
+export async function backfillMissingShopeeImages(
+  store: StudioStore,
+  accountId?: string | null,
+): Promise<number> {
+  const state = store.getState();
+  const missing = state.products.filter(
+    (p) => p.sourcePlatform === 'shopee' && (!p.images || p.images.length === 0 || !p.images[0]),
+  );
+  if (missing.length === 0) return 0;
+
+  const idByProdId = new Map<string, string>();
+  for (const p of missing) {
+    const itemId = extractShopeeItemIdFromUrl(p.affiliateUrl || '', p.externalProductId);
+    if (itemId) idByProdId.set(p.id, itemId);
+  }
+  const fetched = await fetchShopeeImagesByItemIds(
+    store,
+    accountId || missing[0]?.accountId,
+    Array.from(idByProdId.values()),
+  );
+  if (fetched.size === 0) return 0;
+
+  let filled = 0;
+  const now = new Date().toISOString();
+  store.update((d) => {
+    for (const prod of d.products) {
+      if (prod.images && prod.images.length > 0 && prod.images[0]) continue;
+      const itemId = idByProdId.get(prod.id);
+      const img = itemId ? fetched.get(itemId) : undefined;
+      if (img) {
+        prod.images = [img];
+        prod.mainImageIndex = 0;
+        prod.updatedAt = now;
+        filled++;
+      }
+    }
+  });
+  return filled;
 }
 
 export interface HealShopeeLinkResult {
@@ -523,18 +687,20 @@ async function probeAffiliateLink(
  * Never bypasses login or CAPTCHA — stops cleanly if the user's session requires sign-in.
  */
 async function runSilentShopeeAffiliateRefresh(
+  store: StudioStore,
   accountId: string,
   targetProducts: Array<{
     product: ProductItem;
     canonicalUrl: string;
     itemId: string;
     needsLinkHeal: boolean;
+    needsImage: boolean;
   }>,
 ): Promise<{
   loggedIn: boolean;
   refreshedByProductId: Map<
     string,
-    { affiliateUrl?: string; price?: number; commissionRate?: number; resolvedItemId?: string }
+    { affiliateUrl?: string; price?: number; commissionRate?: number; resolvedItemId?: string; imageUrl?: string }
   >;
   outOfStockByProductId: Map<string, string>;
   stockCheckedIds: Set<string>;
@@ -542,7 +708,7 @@ async function runSilentShopeeAffiliateRefresh(
 }> {
   const refreshedByProductId = new Map<
     string,
-    { affiliateUrl?: string; price?: number; commissionRate?: number; resolvedItemId?: string }
+    { affiliateUrl?: string; price?: number; commissionRate?: number; resolvedItemId?: string; imageUrl?: string }
   >();
   const outOfStockByProductId = new Map<string, string>();
   const stockCheckedIds = new Set<string>();
@@ -761,12 +927,16 @@ async function runSilentShopeeAffiliateRefresh(
       }
     }
 
-    // Pass 3: Live stock check + REAL link healing ("ดูสินค้า" real shopId + "เอา ลิงก์" official short link)
+    // Pass 3: Live stock check + REAL link healing + missing-image repair ("ดูสินค้า" real shopId + "เอา ลิงก์" + product thumbnail)
     // on Shopee Affiliate product_offer/<itemId> (up to 20 items per cycle!).
-    // Heals broken portal short links & legacy `product/0/<id>` items AND auto-deletes out-of-stock items with ZERO false positives!
+    const sess = electron.session.fromPartition(partition);
     const stockCandidates = targetProducts
       .filter((t) => Boolean(t.itemId) && !outOfStockByProductId.has(t.product.id))
-      .sort((a, b) => (a.needsLinkHeal === b.needsLinkHeal ? 0 : a.needsLinkHeal ? -1 : 1))
+      .sort((a, b) => {
+        if (a.needsImage !== b.needsImage) return a.needsImage ? -1 : 1;
+        if (a.needsLinkHeal !== b.needsLinkHeal) return a.needsLinkHeal ? -1 : 1;
+        return 0;
+      })
       .slice(0, 20);
     for (const target of stockCandidates) {
       if (win.isDestroyed()) break;
@@ -788,11 +958,16 @@ async function runSilentShopeeAffiliateRefresh(
           const healedUrl =
             inspected.mintedShortUrl ||
             (target.needsLinkHeal && inspected.canonicalProductUrl ? inspected.canonicalProductUrl : undefined);
+          let cachedImg: string | undefined;
+          if (target.needsImage && inspected.productImageUrl) {
+            cachedImg = (await cacheShopeeProductImage(store, sess, inspected.productImageUrl)) || undefined;
+          }
           refreshedByProductId.set(target.product.id, {
             ...prev,
             affiliateUrl: healedUrl || prev.affiliateUrl,
             price: inspected.livePrice > 0 ? inspected.livePrice : prev.price,
             resolvedItemId: target.itemId,
+            imageUrl: cachedImg || prev.imageUrl,
           });
         }
       }
@@ -838,6 +1013,10 @@ export async function refreshAffiliateLinks(
       const ea = a.linkStatus === 'expired' ? 0 : 1;
       const eb = b.linkStatus === 'expired' ? 0 : 1;
       if (ea !== eb) return ea - eb;
+      // Priority 0.5: Products missing a product photo (backfill real Shopee thumbnails right away!)
+      const noImgA = !a.images || a.images.length === 0 || !a.images[0] ? 0 : 1;
+      const noImgB = !b.images || b.images.length === 0 || !b.images[0] ? 0 : 1;
+      if (noImgA !== noImgB) return noImgA - noImgB;
       // Priority 1: Fair round-robin by oldest linkUpdatedAt (so 100% of the library gets stock-checked, never starving later products!)
       const ta = a.linkUpdatedAt ? new Date(a.linkUpdatedAt).getTime() : 0;
       const tb = b.linkUpdatedAt ? new Date(b.linkUpdatedAt).getTime() : 0;
@@ -906,7 +1085,7 @@ export async function refreshAffiliateLinks(
   let loggedInShopee = false;
   let refreshedMap = new Map<
     string,
-    { affiliateUrl?: string; price?: number; commissionRate?: number; resolvedItemId?: string }
+    { affiliateUrl?: string; price?: number; commissionRate?: number; resolvedItemId?: string; imageUrl?: string }
   >();
   let shopeeOutOfStockMap = new Map<string, string>();
   let stockCheckedIds = new Set<string>();
@@ -931,17 +1110,19 @@ export async function refreshAffiliateLinks(
         Boolean(probed?.isBrokenPortalOrZero) ||
         /affiliate\.shopee\.co\.th|shopee\.co\.th\/(?:product|opaanlp)\/0\//i.test(rawUrl) ||
         !/^https?:\/\/s\.shopee\.co\.th\//i.test(rawUrl);
+      const needsImage = !p.images || p.images.length === 0 || !p.images[0];
       return {
         product: p,
         canonicalUrl,
         itemId,
         needsLinkHeal,
+        needsImage,
       };
     })
     .filter((t) => Boolean(t.canonicalUrl || t.itemId));
 
   if (shopeeAcct && shopeeTargets.length > 0) {
-    const shRes = await runSilentShopeeAffiliateRefresh(shopeeAcct.id, shopeeTargets);
+    const shRes = await runSilentShopeeAffiliateRefresh(store, shopeeAcct.id, shopeeTargets);
     loggedInShopee = shRes.loggedIn;
     refreshedMap = shRes.refreshedByProductId;
     shopeeOutOfStockMap = shRes.outOfStockByProductId;
@@ -994,6 +1175,11 @@ export async function refreshAffiliateLinks(
       }
       if (fresh?.commissionRate && fresh.commissionRate > 0 && fresh.commissionRate !== prod.commissionRate) {
         prod.commissionRate = fresh.commissionRate;
+        changed = true;
+      }
+      if (fresh?.imageUrl && (!prod.images || prod.images.length === 0 || !prod.images[0])) {
+        prod.images = [fresh.imageUrl];
+        prod.mainImageIndex = 0;
         changed = true;
       }
 
