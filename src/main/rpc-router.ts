@@ -72,9 +72,11 @@ import {
 } from './adb-tools';
 import { planAiVideoEdit } from './ai-editor';
 import {
+  addBlockedProductKeys,
   backfillMissingShopeeImages,
   createAutomationStockVerifier,
   healSingleShopeeAffiliateLink,
+  isProductBlocked,
   refreshAffiliateLinks,
 } from './link-refresher';
 import { STUDIO_MCP_TOOLS, StudioMcpServer } from './mcp-server';
@@ -413,6 +415,7 @@ export class StudioRpcRouter {
     if (!prod) return null;
     const label = prod.shortName || prod.name.slice(0, 42);
     this.store.update((d) => {
+      addBlockedProductKeys(d, prod.sourcePlatform, prod.externalProductId, prod.affiliateUrl);
       d.products = d.products.filter((x) => x.id !== productId);
     });
     this.store.logHistory(
@@ -503,6 +506,45 @@ export class StudioRpcRouter {
       }
       if (dedupedProducts.length < d.products.length) {
         d.products = dedupedProducts;
+      }
+      // Seed persistent blacklist from any historical [UNAVAILABLE_ON_SHOPEE] post failures & purge matching products
+      const purgedBlocked: string[] = [];
+      for (const po of d.posts) {
+        if (!/\[UNAVAILABLE_ON_SHOPEE\]/.test(po.resultNote || '')) continue;
+        const noteUrlMatch = (po.resultNote || '').match(
+          /https?:\/\/(?:www\.)?shopee\.co\.th\/(?:product|opaanlp)\/\d+\/(\d{7,19})/i,
+        );
+        if (noteUrlMatch) {
+          addBlockedProductKeys(d, 'shopee', noteUrlMatch[1], noteUrlMatch[0]);
+        }
+        if (po.affiliateLink) {
+          addBlockedProductKeys(d, po.platform === 'tiktok' ? 'tiktok' : 'shopee', undefined, po.affiliateLink);
+        }
+        if (po.productId) {
+          const matchedProd = d.products.find((pr) => pr.id === po.productId);
+          if (matchedProd) {
+            addBlockedProductKeys(d, matchedProd.sourcePlatform, matchedProd.externalProductId, matchedProd.affiliateUrl);
+          }
+        }
+      }
+      if (Array.isArray(d.blockedProductIds) && d.blockedProductIds.length > 0) {
+        d.products = d.products.filter((pr) => {
+          if (isProductBlocked(d.blockedProductIds, pr.sourcePlatform, pr.externalProductId, pr.affiliateUrl)) {
+            purgedBlocked.push(pr.shortName || pr.name.slice(0, 36));
+            return false;
+          }
+          return true;
+        });
+      }
+      if (purgedBlocked.length > 0) {
+        d.history.unshift({
+          id: newId('hist'),
+          kind: 'system',
+          title: `ล้างสินค้าที่เคยนำเข้า Shopee ไม่สำเร็จออกจากคลัง (${purgedBlocked.length} รายการ)`,
+          detail: purgedBlocked.slice(0, 8).join(' • '),
+          status: 'ok',
+          createdAt: new Date().toISOString(),
+        });
       }
       if (d.settings?.automation) {
         const sc = Math.max(1, Math.min(4, Number(d.settings.automation.sceneCount ?? 2)));
@@ -803,6 +845,9 @@ export class StudioRpcRouter {
                 let incUpdated = 0;
                 this.store.update((d) => {
                   for (const raw of items) {
+                    if (isProductBlocked(d.blockedProductIds, srcPlat, raw.externalProductId, raw.affiliateUrl)) {
+                      continue;
+                    }
                     const normRawName = (raw.name || '').replace(/\s+/g, ' ').trim();
                     const rawExt = (raw.externalProductId || '').trim();
                     const exists = d.products.find(
@@ -886,6 +931,9 @@ export class StudioRpcRouter {
             if (pulled.items.length > 0) {
               this.store.update((d) => {
                 for (const raw of pulled.items) {
+                  if (isProductBlocked(d.blockedProductIds, platform, raw.externalProductId, raw.affiliateUrl)) {
+                    continue;
+                  }
                   const exists = d.products.find(
                     (x) =>
                       (raw.externalProductId && x.externalProductId === raw.externalProductId) ||
@@ -972,6 +1020,9 @@ export class StudioRpcRouter {
 
           this.store.update((d) => {
             for (const mk of matching) {
+              if (isProductBlocked(d.blockedProductIds, mk.source, mk.externalProductId, mk.productUrl)) {
+                continue;
+              }
               const exists = d.products.find(
                 (x) => x.externalProductId === mk.externalProductId || x.name === mk.title,
               );
@@ -1034,6 +1085,9 @@ export class StudioRpcRouter {
 
         this.store.update((d) => {
           for (const row of parsed) {
+            if (isProductBlocked(d.blockedProductIds, row.sourcePlatform, row.externalProductId, row.affiliateUrl)) {
+              continue;
+            }
             const exists = d.products.find(
               (x) =>
                 (row.externalProductId && x.externalProductId === row.externalProductId) ||
@@ -3382,9 +3436,13 @@ export class StudioRpcRouter {
 
       const db = this.store.getState();
 
-      // Stage 1: Smart Random Product Selection
-      let pool = db.products.filter((pr) => {
-        if (!pr) return false;
+      // Stage 1: Smart Random Product Selection (NEVER include permanently blocked unavailable products!)
+      const activeLibrary = db.products.filter(
+        (pr) =>
+          pr &&
+          !isProductBlocked(db.blockedProductIds, pr.sourcePlatform, pr.externalProductId, pr.affiliateUrl),
+      );
+      let pool = activeLibrary.filter((pr) => {
         if (cfg.categoryFilter && cfg.categoryFilter !== 'ALL' && pr.category !== cfg.categoryFilter) {
           return false;
         }
@@ -3401,9 +3459,9 @@ export class StudioRpcRouter {
         return true;
       });
 
-      // Fallback to all products if strict filter had zero matches
+      // Fallback to all non-blocked products if strict filter had zero matches
       if (pool.length === 0) {
-        pool = [...db.products];
+        pool = [...activeLibrary];
       }
 
       // Exclude demo Unsplash seed products & links already marked expired/unimportable whenever real products exist!
@@ -3462,9 +3520,11 @@ export class StudioRpcRouter {
       const candidateQueue = [...freshPool, ...fallbackPool];
 
       // Pre-pick live stock check: verify EVERY candidate BEFORE generating AI video!
-      // Confirmed out-of-stock / unavailable / excluded items are deleted immediately and NEVER picked.
+      // Confirmed out-of-stock / unavailable / excluded items are deleted immediately, blacklisted, and NEVER picked.
+      // Strictly prefer live-verified (`checkedLive === true`) items so unverified timeouts never waste 4-min video gen!
       const pickedProducts: ProductItem[] = [];
-      const maxChecks = Math.min(candidateQueue.length, Math.max(cfg.clipsPerRun * 5, 15));
+      const unverifiedFallbacks: ProductItem[] = [];
+      const maxChecks = Math.min(candidateQueue.length, Math.max(cfg.clipsPerRun * 6, 20));
       const shopeeAcctId =
         (cfg.platformAccountIds?.shopee
           ? db.accounts.find((a) => a.id === cfg.platformAccountIds.shopee)?.id
@@ -3473,7 +3533,9 @@ export class StudioRpcRouter {
         null;
       const verifier = createAutomationStockVerifier(this.store, shopeeAcctId);
       let captchaWarned = false;
+      let anyCheckedLive = false;
       let removedBeforePick = 0;
+      let skippedUnverified = 0;
 
       try {
         for (let ci = 0; ci < maxChecks && pickedProducts.length < cfg.clipsPerRun; ci++) {
@@ -3497,7 +3559,7 @@ export class StudioRpcRouter {
               stockRes.reason || 'สินค้าหมดสต็อก/ไม่พร้อมจำหน่าย (ตรวจก่อนสุ่ม Automation)',
             );
             this.pushAutomationLog(
-              `🗑️ หมดสต็อก/ถูกเว้น: ลบ "${removedLabel || cand.name.slice(0, 28)}" ออกจากคลังแล้ว — ไม่นำมาสุ่มและข้ามไปสินค้าถัดไป`,
+              `🗑️ หมดสต็อก/ถูกเว้น: ลบ & บล็อกถาวร "${removedLabel || cand.name.slice(0, 28)}" ออกจากคลังแล้ว — ไม่นำมาสุ่มและข้ามไปสินค้าถัดไป`,
             );
             continue;
           }
@@ -3538,15 +3600,38 @@ export class StudioRpcRouter {
           }
 
           const latestProd = this.store.getState().products.find((pr) => pr.id === cand.id) || cand;
-          pickedProducts.push(latestProd);
           if (stockRes.checkedLive) {
+            anyCheckedLive = true;
+            pickedProducts.push(latestProd);
             this.pushAutomationLog(
               `✅ สต็อกพร้อมขาย (${pickedProducts.length}/${cfg.clipsPerRun}): ${latestProd.shortName || latestProd.name.slice(0, 28)}`,
+            );
+          } else {
+            skippedUnverified++;
+            unverifiedFallbacks.push(latestProd);
+            this.pushAutomationLog(
+              `⏭️ ข้ามสินค้าที่ยังยืนยันสต็อกสดไม่สำเร็จ: ${latestProd.shortName || latestProd.name.slice(0, 28)} (กันเสียเวลาเจนคลิปฟรี)`,
             );
           }
         }
       } finally {
         verifier.close();
+      }
+
+      // Only fall back to unverified candidates if Shopee Affiliate verification was unavailable (CAPTCHA/no login)
+      if (!this.automationState.stopRequested && pickedProducts.length < cfg.clipsPerRun && (captchaWarned || !anyCheckedLive)) {
+        const needed = cfg.clipsPerRun - pickedProducts.length;
+        const addedFallback = unverifiedFallbacks.slice(0, needed);
+        pickedProducts.push(...addedFallback);
+        if (addedFallback.length > 0) {
+          this.pushAutomationLog(
+            `ℹ️ ใช้รายการสำรอง ${addedFallback.length} ชิ้น เนื่องจากยังเช็กหน้า Shopee Offer สดไม่ได้ในรอบนี้`,
+          );
+        }
+      } else if (skippedUnverified > 0 && pickedProducts.length > 0 && pickedProducts.length < cfg.clipsPerRun) {
+        this.pushAutomationLog(
+          `ℹ️ ใช้เฉพาะสินค้าที่ยืนยันสต็อกสดผ่าน ${pickedProducts.length} ชิ้น (ข้ามที่ยืนยันไม่ทัน ${skippedUnverified} ชิ้น)`,
+        );
       }
 
       if (this.automationState.stopRequested) {

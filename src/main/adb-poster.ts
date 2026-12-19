@@ -1403,19 +1403,39 @@ export async function publishShopeeVideoViaAdb(
           let verifiedImportAttempts = 0;
           let shopeeRejectReason = '';
 
-          // Up to 2 full import cycles:
-          // Cycle 0: paste exact `safeUrl` atomically via ADB_INPUT_B64 / Clipboard Paste (ZERO spaces, exact case!)
-          // Cycle 1: if short link (s.shopee.co.th) didn't import, resolve canonical shopee.co.th/product/<shop>/<item> and retry cleanly!
-          for (let importCycle = 0; importCycle < 2 && !hasProduct; importCycle++) {
-            let urlToPaste = safeUrl;
-            if (importCycle === 1) {
-              const canonical =
-                (cleanFallbackUrl && cleanFallbackUrl !== safeUrl ? cleanFallbackUrl : null) ||
-                (await resolveShopeeCanonicalUrl(safeUrl));
-              if (canonical && canonical !== safeUrl) {
-                urlToPaste = canonical;
-              }
+          // Up to 3 distinct import cycles:
+          // Cycle 0: paste exact `safeUrl` atomically (e.g. s.shopee.co.th/...)
+          // Cycle 1: canonical https://shopee.co.th/product/<shopId>/<itemId>
+          // Cycle 2: https://shopee.co.th/opaanlp/<shopId>/<itemId> (Shopee's actual 301 redirect format)
+          const importUrlCandidates: string[] = [safeUrl];
+          const addImportCandidate = (candidate: string | null | undefined) => {
+            const clean = (candidate || '').replace(/[\s\u200B-\u200D\uFEFF]+/g, '');
+            if (clean && /^https?:\/\//i.test(clean) && !importUrlCandidates.includes(clean)) {
+              importUrlCandidates.push(clean);
             }
+          };
+          const resolvedCanonical =
+            (cleanFallbackUrl && cleanFallbackUrl !== safeUrl ? cleanFallbackUrl : null) ||
+            (await resolveShopeeCanonicalUrl(safeUrl));
+          if (resolvedCanonical) {
+            addImportCandidate(resolvedCanonical);
+            const realShopItem = resolvedCanonical.match(/shopee\.co\.th\/(?:product|opaanlp)\/([1-9]\d{3,14})\/(\d{7,19})/i);
+            if (realShopItem) {
+              addImportCandidate(`https://shopee.co.th/product/${realShopItem[1]}/${realShopItem[2]}`);
+              addImportCandidate(`https://shopee.co.th/opaanlp/${realShopItem[1]}/${realShopItem[2]}`);
+            }
+          } else {
+            const directRealShopItem = safeUrl.match(/shopee\.co\.th\/(?:product|opaanlp)\/([1-9]\d{3,14})\/(\d{7,19})/i);
+            if (directRealShopItem) {
+              addImportCandidate(`https://shopee.co.th/product/${directRealShopItem[1]}/${directRealShopItem[2]}`);
+              addImportCandidate(`https://shopee.co.th/opaanlp/${directRealShopItem[1]}/${directRealShopItem[2]}`);
+            }
+          }
+          const totalImportCycles = Math.max(2, Math.min(3, importUrlCandidates.length));
+          let sawEmptyPlaceholderOnly = false;
+
+          for (let importCycle = 0; importCycle < totalImportCycles && !hasProduct; importCycle++) {
+            const urlToPaste = importUrlCandidates[Math.min(importCycle, importUrlCandidates.length - 1)] || safeUrl;
             activeUrlForLog = urlToPaste;
 
             linkPageNodes = await dumpUiNodes(adb, req.serial);
@@ -1532,23 +1552,35 @@ export async function publishShopeeVideoViaAdb(
             );
             if (importBtn) {
               verifiedImportAttempts++;
-              // Poll up to 9s for Shopee server to resolve the Affiliate link into a product card
-              for (let waitImp = 0; waitImp < 6; waitImp++) {
+              let lastSawEmptyPlaceholder = false;
+              let explicitRejectText = '';
+              // Poll up to 12s (8 x 1.5s) for Shopee server to resolve the Affiliate link into a product card
+              for (let waitImp = 0; waitImp < 8; waitImp++) {
                 importedNodes = await dumpUiNodes(adb, req.serial);
                 hasProduct =
                   importedNodes.length > 0 &&
                   !importedNodes.some((n) => /ไม่มีสินค้า/i.test(n.text)) &&
                   importedNodes.some((n) => /฿|ค่าคอม|ขายแล้ว/i.test(n.text));
                 if (hasProduct) break;
-                const errNode = importedNodes.find((n) =>
-                  /ลิงก์ไม่ถูกต้อง|ไม่พบสินค้า|สินค้าหมด|ไม่รองรับ|ไม่มีค่าคอม|ไม่สามารถเพิ่ม|ไม่สามารถนำเข้า|ไม่เข้าร่วม|ไม่ได้เข้าร่วม|ไม่ร่วมรายการ|ไม่ได้รับสิทธิ์|ถูกเว้น|ถูกระงับ|สินค้านี้ถูกปิด|หมดอายุ|หยุดแคมเปญ|invalid|not eligible|ineligible|out of stock|not available|no longer available|cannot import|restricted|excluded|ไม่มีสินค้า/i.test(
+                const hardErrNode = importedNodes.find((n) =>
+                  /ลิงก์ไม่ถูกต้อง|ไม่พบสินค้า|สินค้าหมด|ไม่รองรับ|ไม่มีค่าคอม|ไม่สามารถเพิ่ม|ไม่สามารถนำเข้า|ไม่เข้าร่วม|ไม่ได้เข้าร่วม|ไม่ร่วมรายการ|ไม่ได้รับสิทธิ์|ถูกเว้น|ถูกระงับ|สินค้านี้ถูกปิด|หมดอายุ|หยุดแคมเปญ|invalid|not eligible|ineligible|out of stock|not available|no longer available|cannot import|restricted|excluded/i.test(
                     n.text,
                   ),
                 );
-                if (errNode) {
-                  shopeeRejectReason = errNode.text.trim().slice(0, 72);
+                if (hardErrNode) {
+                  explicitRejectText = hardErrNode.text.trim().slice(0, 72);
+                } else if (importedNodes.some((n) => /ไม่มีสินค้า/i.test(n.text))) {
+                  lastSawEmptyPlaceholder = true;
                 }
                 await sleep(1500);
+              }
+              if (!hasProduct) {
+                if (explicitRejectText) {
+                  shopeeRejectReason = explicitRejectText;
+                  sawEmptyPlaceholderOnly = false;
+                } else if (lastSawEmptyPlaceholder && !shopeeRejectReason) {
+                  sawEmptyPlaceholderOnly = true;
+                }
               }
             }
           }
@@ -1629,12 +1661,17 @@ export async function publishShopeeVideoViaAdb(
               affiliateFailReason = `กดเพิ่มสินค้าแล้วแต่ยังไม่กลับหน้าโพสต์ Shopee (${afterAddAct || 'unknown'})`;
             }
           } else {
-            const detail = shopeeRejectReason ? ` (${shopeeRejectReason})` : '';
+            const finalReason = shopeeRejectReason || (sawEmptyPlaceholderOnly ? 'ไม่มีสินค้า' : '');
+            const detail = finalReason ? ` (${finalReason})` : '';
             const explicitUnavailable = /ไม่มีสินค้า|ไม่พบสินค้า|สินค้าหมด|ไม่รองรับ|ไม่มีค่าคอม|ไม่เข้าร่วม|ไม่ได้เข้าร่วม|ถูกเว้น|ถูกระงับ|หมดอายุ|หยุดแคมเปญ|not eligible|ineligible|out of stock|not available|no longer available|restricted|excluded/i.test(
-              shopeeRejectReason,
+              finalReason,
             );
-            const tag = verifiedImportAttempts >= 2 || explicitUnavailable ? ' [UNAVAILABLE_ON_SHOPEE]' : '';
-            affiliateFailReason = `Shopee ไม่พบ/นำเข้าสินค้าจากลิงก์ ${activeUrlForLog} ไม่สำเร็จหลังลอง 2 รอบ${detail}${tag}`;
+            const tag =
+              verifiedImportAttempts >= totalImportCycles || verifiedImportAttempts >= 2 || explicitUnavailable
+                ? ' [UNAVAILABLE_ON_SHOPEE]'
+                : '';
+            const triesLabel = verifiedImportAttempts > 0 ? verifiedImportAttempts : totalImportCycles;
+            affiliateFailReason = `Shopee ไม่พบ/นำเข้าสินค้าจากลิงก์ ${activeUrlForLog} ไม่สำเร็จหลังลอง ${triesLabel} รอบ${detail}${tag}`;
           }
         } else {
           affiliateFailReason = 'ไม่สามารถเปิดหน้ากรอกลิงก์สินค้า (🔗) ใน Shopee ได้';

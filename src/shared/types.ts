@@ -387,6 +387,7 @@ export interface StudioDatabase {
   posts: PostItem[];
   history: HistoryEntry[];
   automationRuns?: AutomationRunSummary[];
+  blockedProductIds?: string[];
   settings: StudioSettings;
 }
 

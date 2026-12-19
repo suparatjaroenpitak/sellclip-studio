@@ -30,6 +30,66 @@ function isRealCanonicalShopeeProductUrl(url: string): boolean {
   return /^https?:\/\/(?:www\.)?shopee\.co\.th\/(?:product|opaanlp)\/[1-9]\d{3,14}\/\d{7,19}/i.test(url || '');
 }
 
+const MAX_BLOCKED_PRODUCT_KEYS = 2500;
+
+export function buildBlockedProductKeys(
+  platform: string | null | undefined,
+  externalProductId?: string | null,
+  url?: string | null,
+): string[] {
+  const plat = String(platform || 'shopee').trim().toLowerCase() || 'shopee';
+  const keys = new Set<string>();
+  const cleanExt = String(externalProductId || '').trim();
+  if (cleanExt) {
+    keys.add(`${plat}:${cleanExt}`);
+  }
+  if (plat === 'shopee') {
+    const itemId = extractShopeeItemIdFromUrl(String(url || ''), cleanExt);
+    if (itemId) {
+      keys.add(`shopee:${itemId}`);
+    }
+  }
+  return Array.from(keys);
+}
+
+export function addBlockedProductKeys(
+  db: { blockedProductIds?: string[] },
+  platform: string | null | undefined,
+  externalProductId?: string | null,
+  url?: string | null,
+): number {
+  const newKeys = buildBlockedProductKeys(platform, externalProductId, url);
+  if (newKeys.length === 0) return 0;
+  const current = Array.isArray(db.blockedProductIds) ? db.blockedProductIds : [];
+  const existingSet = new Set(current);
+  let added = 0;
+  for (const key of newKeys) {
+    if (!existingSet.has(key)) {
+      existingSet.add(key);
+      current.push(key);
+      added++;
+    }
+  }
+  db.blockedProductIds =
+    current.length > MAX_BLOCKED_PRODUCT_KEYS
+      ? current.slice(current.length - MAX_BLOCKED_PRODUCT_KEYS)
+      : current;
+  return added;
+}
+
+export function isProductBlocked(
+  blockedIds: string[] | undefined | null,
+  platform: string | null | undefined,
+  externalProductId?: string | null,
+  url?: string | null,
+): boolean {
+  if (!Array.isArray(blockedIds) || blockedIds.length === 0) return false;
+  const keys = buildBlockedProductKeys(platform, externalProductId, url);
+  if (keys.length === 0) return false;
+  const blockedSet = new Set(blockedIds);
+  return keys.some((k) => blockedSet.has(k));
+}
+
 export interface ShopeeLinkTargetCheck {
   isBrokenPortalOrZero: boolean;
   canonicalProductUrl: string;
@@ -200,6 +260,128 @@ async function inspectShopeeOfferPageOnWindow(
   };
   if (!itemId || win.isDestroyed()) return empty;
 
+  const offerHookScript = `(() => {
+    const targetId = ${JSON.stringify(itemId)};
+    if (window.__sellclipOfferInspectId === targetId && window.__sellclipOfferInspectHooked) return;
+    window.__sellclipOfferInspectId = targetId;
+    window.__sellclipOfferInspectHooked = true;
+    const state = {
+      matched: false,
+      soldOut: false,
+      ineligible: false,
+      sawCommField: false,
+      maxCommSeen: -1,
+      price: 0,
+      reason: '',
+    };
+    window.__sellclipOfferInspect = state;
+    const parseNum = (v) => {
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+      if (typeof v === 'string') {
+        const cleaned = v.replace(/,/g, '').replace(/%/g, '').trim();
+        if (cleaned !== '' && /^-?\\d+(?:\\.\\d+)?$/.test(cleaned)) {
+          const n = Number(cleaned);
+          if (Number.isFinite(n)) return n;
+        }
+      }
+      return undefined;
+    };
+    const inspectTargetNode = (node) => {
+      state.matched = true;
+      const rawStock = node.stock ?? node.normalStock ?? node.normal_stock ?? node.availableStock ?? node.available_stock;
+      const stockNum = parseNum(rawStock);
+      const statusStr = String(node.itemStatus ?? node.item_status ?? node.productStatus ?? node.product_status ?? '').toUpperCase();
+      if (
+        node.isSoldOut === true ||
+        node.is_sold_out === true ||
+        stockNum === 0 ||
+        /DELETED|BANNED|UNLIST|SOLDOUT|SOLD_OUT|OUT_OF_STOCK|INACTIVE|SUSPENDED|INVALID|UNAVAILABLE/.test(statusStr)
+      ) {
+        state.soldOut = true;
+        state.reason = statusStr ? 'status:' + statusStr : 'stock:0';
+      }
+      if (
+        node.isEligible === false ||
+        node.eligible === false ||
+        node.canGetLink === false ||
+        node.isExcluded === true ||
+        node.excluded === true
+      ) {
+        state.ineligible = true;
+      }
+      const commFields = [
+        node.commissionRate,
+        node.defaultCommissionRate,
+        node.sellerCommissionRate,
+        node.shopeeCommissionRate,
+        node.socialCommissionRate,
+        node.videoCommissionRate,
+      ];
+      for (const cf of commFields) {
+        const cv = parseNum(cf);
+        if (cv !== undefined) {
+          state.sawCommField = true;
+          if (cv > state.maxCommSeen) state.maxCommSeen = cv;
+        }
+      }
+      const rawPrice = parseNum(node.price ?? node.priceMin ?? node.price_min);
+      if (rawPrice !== undefined && rawPrice > 0) {
+        state.price = rawPrice > 5000000 ? Math.round(rawPrice / 100000) : rawPrice;
+      }
+    };
+    const scan = (node, depth = 0) => {
+      if (!node || typeof node !== 'object' || depth > 8) return;
+      if (Array.isArray(node)) {
+        for (let i = 0; i < Math.min(node.length, 120); i++) scan(node[i], depth + 1);
+        return;
+      }
+      const id = node.itemId ?? node.item_id ?? node.productId ?? node.product_id;
+      if (id !== undefined && id !== null && String(id) === targetId) {
+        inspectTargetNode(node);
+      }
+      for (const k of Object.keys(node)) {
+        if (typeof node[k] === 'object' && node[k] !== null) scan(node[k], depth + 1);
+      }
+    };
+    const origFetch = window.fetch;
+    if (typeof origFetch === 'function') {
+      window.fetch = function (...args) {
+        return origFetch.apply(this, args).then((res) => {
+          try {
+            if ((res.headers?.get('content-type') || '').includes('json')) {
+              res.clone().json().then((j) => scan(j, 0)).catch(() => {});
+            }
+          } catch {}
+          return res;
+        });
+      };
+    }
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+      this.__sellclipUrl = String(url || '');
+      return origOpen.call(this, method, url, ...rest);
+    };
+    XMLHttpRequest.prototype.send = function (...args) {
+      this.addEventListener('load', function () {
+        try {
+          const ct = this.getResponseHeader('content-type') || '';
+          if (ct.includes('json') && typeof this.responseText === 'string' && this.responseText.includes(targetId)) {
+            scan(JSON.parse(this.responseText), 0);
+          }
+        } catch {}
+      });
+      return origSend.apply(this, args);
+    };
+  })()`;
+
+  const onDomReady = () => {
+    if (!win.isDestroyed()) {
+      void win.webContents.executeJavaScript(offerHookScript, true).catch(() => {});
+    }
+  };
+  win.webContents.on('dom-ready', onDomReady);
+
   try {
     await win.loadURL(`https://affiliate.shopee.co.th/offer/product_offer/${itemId}`);
     interface OfferPageState {
@@ -209,13 +391,26 @@ async function inspectShopeeOfferPageOnWindow(
       blankOffer: boolean;
       explicitOutOfStock: boolean;
       livePrice: number;
+      hasEnabledGetLinkBtn: boolean;
+      hasDisabledGetLinkBtn: boolean;
       viewProductHref: string;
       productImageUrl: string;
+      jsonOffer?: {
+        matched: boolean;
+        soldOut: boolean;
+        ineligible: boolean;
+        sawCommField: boolean;
+        maxCommSeen: number;
+        price: number;
+        reason: string;
+      } | null;
     }
     let pageState: OfferPageState | null = null;
+    let lastTick = 0;
 
-    for (let tick = 0; tick < 5; tick++) {
-      await sleep(950);
+    for (let tick = 0; tick < 6; tick++) {
+      lastTick = tick;
+      await sleep(900);
       if (win.isDestroyed()) return empty;
       pageState = (await win.webContents
         .executeJavaScript(
@@ -223,18 +418,28 @@ async function inspectShopeeOfferPageOnWindow(
             const url = location.href || '';
             const txt = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim();
             const loginOrCaptcha = /\\/login|verify|captcha/i.test(url) || (/เข้าสู่ระบบ|log in|verify to continue|captcha/i.test(txt.slice(0, 500)) && !/รายละเอียดข้อเสนอสินค้า|Product Offer Details/i.test(txt));
-            if (loginOrCaptcha) return { loginOrCaptcha: true, hasSection: false, spinning: false, blankOffer: false, explicitOutOfStock: false, livePrice: 0, viewProductHref: '', productImageUrl: '' };
+            if (loginOrCaptcha) return { loginOrCaptcha: true, hasSection: false, spinning: false, blankOffer: false, explicitOutOfStock: false, livePrice: 0, hasEnabledGetLinkBtn: false, hasDisabledGetLinkBtn: false, viewProductHref: '', productImageUrl: '', jsonOffer: null };
+            const jsonOffer = window.__sellclipOfferInspect || null;
             const idx = txt.search(/รายละเอียดข้อเสนอสินค้า|Product Offer Details/i);
             const spinning = Boolean(document.querySelector('.ant-spin-spinning, [aria-busy="true"]'));
-            if (idx < 0) return { loginOrCaptcha: false, hasSection: false, spinning, blankOffer: false, explicitOutOfStock: false, livePrice: 0, viewProductHref: '', productImageUrl: '' };
-            const section = txt.slice(idx, idx + 700);
+            if (idx < 0) return { loginOrCaptcha: false, hasSection: false, spinning, blankOffer: false, explicitOutOfStock: false, livePrice: 0, hasEnabledGetLinkBtn: false, hasDisabledGetLinkBtn: false, viewProductHref: '', productImageUrl: '', jsonOffer };
+            const section = txt.slice(idx, idx + 1600);
             const priceM = section.match(/฿\\s*([\\d,]+(?:\\.\\d+)?)/);
             const livePrice = priceM ? Number(priceM[1].replace(/,/g, '')) : 0;
             const hasDashPrice = /฿\\s*-/.test(section);
             const hasDashTitle = /(?:รายละเอียดข้อเสนอสินค้า|Product Offer Details)\\s*-\\s*(?:ดูสินค้า|View Product)/i.test(section);
             const hasEmptyComm = /โซเชียลมีเดีย\\s*--\\s*--|Social Media\\s*--\\s*--/i.test(section);
-            const explicitOutOfStock = /สินค้าหมด|หมดสต็อก|out of stock|sold out|สินค้าถูกลบ|ไม่พบสินค้า|สินค้าไม่พร้อมจำหน่าย|รายการนี้ถูกลบ|no longer available|product unavailable|ไม่เข้าร่วม|ไม่ได้เข้าร่วม|ไม่ร่วมรายการ|ถูกเว้น|ถูกระงับ|หยุดแคมเปญ|หมดอายุ|ไม่สามารถรับลิงก์|ineligible|campaign ended|suspended/i.test(section);
+            const explicitOutOfStock = /สินค้าหมด|หมดสต็อก|out of stock|sold out|สินค้าถูกลบ|ไม่พบสินค้า|สินค้าไม่พร้อมจำหน่าย|รายการนี้ถูกลบ|no longer available|product unavailable|ไม่เข้าร่วม|ไม่ได้เข้าร่วม|ไม่ร่วมรายการ|ถูกเว้น|ถูกระงับ|หยุดแคมเปญ|หมดอายุ|ไม่สามารถรับลิงก์|ineligible|campaign ended|suspended|excluded/i.test(section);
             const blankOffer = livePrice === 0 && (hasDashPrice || hasEmptyComm) && (hasDashTitle || hasEmptyComm);
+            const actionBtns = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter((b) =>
+              /เอา\\s*ลิงก์|รับลิงก์|get\\s*link/i.test((b.innerText || '').trim()),
+            );
+            const isBtnDisabled = (b) =>
+              Boolean(b.disabled) ||
+              b.getAttribute('aria-disabled') === 'true' ||
+              /\\bdisabled\\b/i.test(String(b.className || ''));
+            const hasEnabledGetLinkBtn = actionBtns.some((b) => !isBtnDisabled(b));
+            const hasDisabledGetLinkBtn = actionBtns.length > 0 && actionBtns.every((b) => isBtnDisabled(b));
             const prodAnchor = Array.from(document.querySelectorAll('a[href]')).find((a) =>
               /shopee\\.co\\.th\\/(?:product|opaanlp)\\/[1-9]\\d{3,14}\\/\\d{7,19}|shopee\\.co\\.th\\/[^?#]*-i\\.[1-9]\\d{3,14}\\.\\d{7,19}/i.test(a.href || ''),
             );
@@ -265,17 +470,25 @@ async function inspectShopeeOfferPageOnWindow(
                 productImageUrl = src;
               }
             }
-            return { loginOrCaptcha: false, hasSection: true, spinning, blankOffer, explicitOutOfStock, livePrice, viewProductHref, productImageUrl };
+            return { loginOrCaptcha: false, hasSection: true, spinning, blankOffer, explicitOutOfStock, livePrice, hasEnabledGetLinkBtn, hasDisabledGetLinkBtn, viewProductHref, productImageUrl, jsonOffer };
           })()`,
           true,
         )
         .catch(() => null)) as OfferPageState | null;
 
-      // Break early ONLY when confirmed live price > 0 (and wait 1 extra tick if image/viewProductHref isn't rendered yet)
       if (pageState?.loginOrCaptcha) break;
+      if (
+        pageState?.jsonOffer?.soldOut ||
+        pageState?.jsonOffer?.ineligible ||
+        pageState?.explicitOutOfStock
+      ) {
+        break;
+      }
+      // Break early ONLY when confirmed live price > 0 AND enabled Get Link button is hydrated
       if (
         pageState &&
         pageState.livePrice > 0 &&
+        pageState.hasEnabledGetLinkBtn &&
         ((pageState.viewProductHref && pageState.productImageUrl) || tick >= 2)
       ) {
         break;
@@ -289,28 +502,73 @@ async function inspectShopeeOfferPageOnWindow(
       return empty;
     }
 
-    if (pageState.livePrice === 0 && (pageState.blankOffer || pageState.explicitOutOfStock)) {
+    const jsonOffer = pageState.jsonOffer;
+    const jsonZeroComm = Boolean(jsonOffer?.matched && jsonOffer.sawCommField && jsonOffer.maxCommSeen === 0);
+    if (jsonOffer?.soldOut) {
+      return {
+        ...empty,
+        checked: true,
+        outOfStock: true,
+        outOfStockReason: `สินค้าหมดสต็อก/ถูกลบ (Shopee Offer JSON${jsonOffer.reason ? `: ${jsonOffer.reason}` : ''})`,
+      };
+    }
+    if (jsonOffer?.ineligible) {
+      return {
+        ...empty,
+        checked: true,
+        outOfStock: true,
+        outOfStockReason: 'สินค้าไม่เข้าร่วม/ไม่สามารถรับลิงก์ได้ (Shopee Offer JSON)',
+      };
+    }
+    if (jsonZeroComm) {
+      return {
+        ...empty,
+        checked: true,
+        outOfStock: true,
+        outOfStockReason: 'สินค้าไม่มีค่าคอมมิชชัน/ถูกเว้นจากแคมเปญ (Shopee Offer JSON)',
+      };
+    }
+    if (pageState.blankOffer || pageState.explicitOutOfStock) {
       return {
         ...empty,
         checked: true,
         outOfStock: true,
         outOfStockReason: pageState.blankOffer
           ? 'สินค้าหมดสต็อก/ไม่พร้อมจำหน่ายบน Shopee (฿-)'
-          : 'สินค้าหมดสต็อก/ถูกลบจาก Shopee',
+          : 'สินค้าหมดสต็อก/ไม่เข้าร่วม/ถูกเว้นบน Shopee',
+      };
+    }
+    if (pageState.hasDisabledGetLinkBtn && !pageState.hasEnabledGetLinkBtn && lastTick >= 3) {
+      return {
+        ...empty,
+        checked: true,
+        outOfStock: true,
+        outOfStockReason: 'ปุ่มรับลิงก์ถูกปิด (สินค้าหมดสต็อก/ไม่เข้าร่วมแคมเปญ)',
+      };
+    }
+    if (!pageState.hasEnabledGetLinkBtn && pageState.livePrice === 0 && lastTick >= 3) {
+      return {
+        ...empty,
+        checked: true,
+        outOfStock: true,
+        outOfStockReason: 'ไม่พบปุ่มรับลิงก์และไม่มีราคาสินค้าบน Shopee Offer',
       };
     }
 
+    const effectivePrice = pageState.livePrice > 0 ? pageState.livePrice : jsonOffer?.price || 0;
     let mintedShortUrl = '';
     const canonicalProductUrl = isRealCanonicalShopeeProductUrl(pageState.viewProductHref)
       ? pageState.viewProductHref
       : '';
 
-    if (mintShortLinkIfLive && (pageState.livePrice > 0 || canonicalProductUrl) && !win.isDestroyed()) {
+    if (mintShortLinkIfLive && (effectivePrice > 0 || canonicalProductUrl) && !win.isDestroyed()) {
       const clicked = Boolean(
         await win.webContents
           .executeJavaScript(
             `(() => {
-              const btns = Array.from(document.querySelectorAll('button')).filter((b) => !b.disabled);
+              const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(
+                (b) => !b.disabled && b.getAttribute('aria-disabled') !== 'true',
+              );
               const btn = btns.find((b) => /เอา\\s*ลิงก์|รับลิงก์|get\\s*link/i.test((b.innerText || '').trim()));
               if (!btn) return false;
               btn.click();
@@ -363,15 +621,22 @@ async function inspectShopeeOfferPageOnWindow(
     return {
       loginOrCaptcha: false,
       checked: true,
-      live: pageState.livePrice > 0 || Boolean(canonicalProductUrl),
+      live:
+        effectivePrice > 0 &&
+        !pageState.hasDisabledGetLinkBtn &&
+        (pageState.hasEnabledGetLinkBtn || Boolean(canonicalProductUrl)),
       outOfStock: false,
-      livePrice: pageState.livePrice,
+      livePrice: effectivePrice,
       canonicalProductUrl,
       mintedShortUrl,
       productImageUrl: pageState.productImageUrl || '',
     };
   } catch {
     return empty;
+  } finally {
+    if (!win.isDestroyed()) {
+      win.webContents.removeListener('dom-ready', onDomReady);
+    }
   }
 }
 
@@ -1401,6 +1666,11 @@ export async function refreshAffiliateLinks(
     }
 
     if (toRemoveIds.size > 0) {
+      for (const prod of d.products) {
+        if (toRemoveIds.has(prod.id)) {
+          addBlockedProductKeys(d, prod.sourcePlatform, prod.externalProductId, prod.affiliateUrl);
+        }
+      }
       d.products = d.products.filter((p) => !toRemoveIds.has(p.id));
     }
 
