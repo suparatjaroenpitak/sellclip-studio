@@ -6,6 +6,7 @@ import type {
   ProductItem,
   StylePreset,
 } from '@shared/types';
+import { inferThaiCategory } from '@shared/product-pull';
 import {
   classifyProductDomain,
   cleanDisplayTextForVideo,
@@ -349,6 +350,7 @@ export function formatShopeeCaptionWithHashtags(
 function inferCategoryHashtag(product: ProductItem | null, title: string): string {
   const hay = `${product?.category || ''} ${product?.name || ''} ${title}`.toLowerCase();
   if (/ความงาม|บิวตี้|beauty|สเปรย์|เมคอัพ|เซรั่ม|ครีม|ลิป|กันแดด|เครื่องสำอาง/.test(hay)) return '#ป้ายยาบิวตี้';
+  if (/จักรยาน|e-?bike|เสือภูเขา|เสือหมอบ/.test(hay)) return '#สายปั่น';
   if (/แฟชั่น|เสื้อ|กางเกง|รองเท้า|กระเป๋า|fashion/.test(hay)) return '#แฟชั่นบอกต่อ';
   if (/อาหาร|ขนม|เครื่องดื่ม|กาแฟ|food/.test(hay)) return '#อร่อยบอกต่อ';
   if (/แกดเจ็ต|gadget|ไอที|มือถือ|พาวเวอร์|ไวไฟ|หูฟัง|โน๊ตบุ๊ค|แบต|โซลาร์/.test(hay)) return '#แกดเจ็ตน่าใช้';
@@ -442,13 +444,7 @@ export async function suggestProductImprovements(
   product: ProductItem,
 ): Promise<{ shortName: string; category: string; sellingPoints: string[]; usedLlm: boolean }> {
   const cleanShort = product.name.trim().slice(0, 38);
-  const guessCategory = /เซรั่ม|กันแดด|ครีม|ลิป|ผิว/i.test(product.name)
-    ? 'Beauty'
-    : /เสื้อ|กางเกง|ชุด|รองเท้า|กระเป๋า/i.test(product.name)
-      ? 'Fashion'
-      : /พัดลม|ไฟ|หูฟัง|สายชาร์จ|มือถือ/i.test(product.name)
-        ? 'Gadgets'
-        : 'Home & Living';
+  const guessCategory = inferThaiCategory(product.name);
 
   const fallbackPoints = product.sellingPoints.length
     ? product.sellingPoints
@@ -461,7 +457,7 @@ export async function suggestProductImprovements(
   try {
     const raw = await callLlmText(
       config,
-      'Return strictly JSON: {"shortName": "concise Thai hook product name <= 32 chars", "category": "Gadgets|Beauty|Home & Living|Fashion|Creator Gear|Food & Drink", "sellingPoints": ["point 1", "point 2", "point 3"]}.',
+      'Return strictly JSON: {"shortName": "concise Thai hook product name <= 32 chars", "category": "จักรยานและจักรยานไฟฟ้า|ยานยนต์และอุปกรณ์รถ|Game|Accessories|อุปกรณ์อิเล็กทรอนิกส์และไอที|ความงามและของใช้ส่วนตัว|แฟชั่นและเครื่องแต่งกาย|กีฬาและออกกำลังกาย|อาหารและเครื่องดื่ม|เครื่องมือและกิจกรรมกลางแจ้ง|เครื่องครัว|อุปกรณ์เครื่องใช้ภายในบ้าน|ทองคำและเครื่องประดับ|งานพิมพ์และหนังสือ", "sellingPoints": ["point 1", "point 2", "point 3"]}.',
       `Product Name: ${product.name}\nDescription: ${product.description}\nPrice: ${product.price} THB`,
     );
     if (raw) {

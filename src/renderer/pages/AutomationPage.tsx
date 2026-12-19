@@ -199,7 +199,7 @@ export const AutomationPage: React.FC = () => {
   ];
 
   const categories = useMemo(() => {
-    const set = new Set<string>(['ALL', 'Game', 'Accessories']);
+    const set = new Set<string>(['ALL', 'Game', 'Accessories', 'จักรยานและจักรยานไฟฟ้า']);
     (db?.products || []).forEach((p) => {
       if (p.category) set.add(p.category);
     });

@@ -1272,7 +1272,10 @@ export class StudioRpcRouter {
               : undefined,
           name: String(p.name || 'Untitled Product'),
           shortName: String(p.shortName || String(p.name || 'Untitled').slice(0, 36)),
-          category: String(p.category || 'General'),
+          category: (() => {
+            const rawCat = String(p.category || '').trim();
+            return !rawCat || rawCat === 'General' ? inferThaiCategory(String(p.name || '')) : rawCat;
+          })(),
           price: Number(p.price || 0),
           commissionRate: Number(p.commissionRate || 10),
           affiliateUrl: String(p.affiliateUrl || ''),
