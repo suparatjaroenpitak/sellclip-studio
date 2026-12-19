@@ -599,20 +599,11 @@ export function resolveDisplayText(
 }
 
 /**
- * Strips any legacy "reading \"...\"" / baked-in AI text commands from prompts sent to Meta.ai / Veo
- * so diffusion models NEVER render garbled Thai letters — real typography is overlaid cleanly by FFmpeg!
+ * Pass-through helper retained for API compatibility.
+ * Text headlines and callout badges are now generated directly by Meta.ai (not stripped or burned via FFmpeg).
  */
 export function stripBakedTextInstructionsForAiModel(prompt: string): string {
-  return String(prompt || '')
-    .replace(
-      /,?\s*(?:clean|subtle|sleek|refined|prominent|modern|minimal|editorial|floating|bold-clean)?\s*(?:upper|top|minimal|modern|editorial|floating|soft|rounded|aesthetic|fashion)?\s*(?:safe zone|negative space|space|area|third|margin)?\s*(?:with\s+)?(?:subtle\s+|modern\s+|clean\s+|crisp\s+|prominent\s+|refined\s+|rounded\s+pill\s+)?(?:editorial\s+|fashion\s+|floating\s+|display\s+|caption\s+|title\s+|headline\s+|callout\s+|overlay\s+|top\s+)?(?:typography|headline|title|text|caption|label|badge|banner)\s*(?:overlay\s*)?reading\s*"[^"]*"(?:\s*(?:in|at)\s+(?:upper|top)[^.,]*)?/gi,
-      '',
-    )
-    .replace(/\breading\s*"[^"]*"/gi, '')
-    .replace(/\s+,/g, ',')
-    .replace(/,\s*,+/g, ',')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return String(prompt || '').replace(/\s+/g, ' ').trim();
 }
 
 export interface ResolvedPromptBundle {
@@ -666,14 +657,15 @@ export function resolveStylePrompts(opts: {
     ? resolveDisplayText(opts.style, opts.product, opts.customDisplayText, language)
     : '';
 
-  // For built-in styles, compose a crisp, focused, product-authentic prompt (no bloated nested parentheses!).
-  // For user-created custom styles, respect their custom template placeholders cleanly.
-  const isCustomUserStyle = Boolean(opts.style && !opts.style.builtIn);
+  // Honor the active style's actual image/video prompt templates (both built-in Meta.ai templates and custom styles!)
+  const hasStyleTemplate = Boolean(
+    opts.style && (opts.style.imagePromptTemplate?.trim() || opts.style.promptTemplate?.trim()),
+  );
 
   let imagePrompt: string;
   let videoPrompt: string;
 
-  if (isCustomUserStyle && opts.style) {
+  if (hasStyleTemplate && opts.style) {
     const fillVars = (tpl: string): string =>
       tpl
         .replaceAll('{{product}}', productName)
@@ -686,15 +678,19 @@ export function resolveStylePrompts(opts: {
         .replaceAll('{{aspect_ratio}}', aspectRatio)
         .replaceAll('{{duration}}', String(durationSec));
 
-    imagePrompt = sanitizeForAiMediaPrompt(stripBakedTextInstructionsForAiModel(fillVars(opts.style.imagePromptTemplate || '')));
-    videoPrompt = sanitizeForAiMediaPrompt(stripBakedTextInstructionsForAiModel(fillVars(opts.style.promptTemplate || '')));
+    imagePrompt = sanitizeForAiMediaPrompt(fillVars(opts.style.imagePromptTemplate || ''));
+    videoPrompt = sanitizeForAiMediaPrompt(fillVars(opts.style.promptTemplate || ''));
   } else {
     const styleMood = opts.style?.name || 'Authentic Lifestyle Showcase';
+    const textClause =
+      wantDisplayText && displayText
+        ? `Include clean bold modern Thai headline text "${displayText}" and matching short rounded pill callout badges highlighting ${sellingPoint} directly inside the frame, high contrast and readable, no watermark.`
+        : 'Strictly no text, no banners, no store logos, no watermark.';
     imagePrompt = sanitizeForAiMediaPrompt(
-      `Photorealistic vertical ${aspectRatio} ${styleMood} photo of ${productName} in ${dom.scene}. ${presenterCue}. Exact original product shape, details, and colors. Crisp natural daylight, clean uncluttered upper space, strictly no text, no banners, no store logos, no watermark.`,
+      `Photorealistic vertical ${aspectRatio} ${styleMood} photo of ${productName} in ${dom.scene}. ${presenterCue}. Exact original product shape, details, and colors. Crisp natural daylight. ${textClause}`,
     );
     videoPrompt = sanitizeForAiMediaPrompt(
-      `Vertical ${aspectRatio} realistic ${styleMood} video (${durationSec}s) of ${productName} in ${dom.scene}. ${dom.action}. ${presenterCue}. ${motionHint}, true natural daylight and realistic physics. ${speechCue} Clean uncluttered upper space, strictly no baked-in text, no captions, no banners, no watermark.`,
+      `Vertical ${aspectRatio} realistic ${styleMood} video (${durationSec}s) of ${productName} in ${dom.scene}. ${dom.action}. ${presenterCue}. ${motionHint}, true natural daylight and realistic physics. ${speechCue} ${textClause}`,
     );
   }
 

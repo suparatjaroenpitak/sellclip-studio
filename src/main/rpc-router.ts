@@ -9,7 +9,6 @@ import {
   classifyProductDomain,
   inferRealSellingPointsFromProduct,
   resolveStylePrompts,
-  stripBakedTextInstructionsForAiModel,
   trimAtWordBoundary,
 } from '@shared/prompt-templates';
 import type {
@@ -49,7 +48,6 @@ import {
   testLlmConnection,
 } from './llm';
 import {
-  burnDisplayTextOverlay,
   burnWatermarkOnVideo,
   concatVideoClips,
   extractPosterFrame,
@@ -1685,15 +1683,13 @@ export class StudioRpcRouter {
               // Expand any {{product}} / {{selling_point}} / {{display_text}} / {{presenter}} placeholders in custom prompts too!
               const interpolateCustom = (raw: string): string =>
                 sanitizeForAiMediaPrompt(
-                  stripBakedTextInstructionsForAiModel(
-                    raw
-                      .replaceAll('{{product}}', resolvedBundle.productName)
-                      .replaceAll('{{selling_point}}', resolvedBundle.sellingPoint)
-                      .replaceAll('{{display_text}}', resolvedBundle.displayText || trimAtWordBoundary(resolvedBundle.productName, 24))
-                      .replaceAll('{{presenter}}', presenter ? `${presenter.name} (${presenter.promptDescriptor})` : 'clean tabletop composition')
-                      .replaceAll('{{aspect_ratio}}', job.aspectRatio)
-                      .replaceAll('{{duration}}', String(job.durationSec)),
-                  ),
+                  raw
+                    .replaceAll('{{product}}', resolvedBundle.productName)
+                    .replaceAll('{{selling_point}}', resolvedBundle.sellingPoint)
+                    .replaceAll('{{display_text}}', resolvedBundle.displayText || trimAtWordBoundary(resolvedBundle.productName, 24))
+                    .replaceAll('{{presenter}}', presenter ? `${presenter.name} (${presenter.promptDescriptor})` : 'clean tabletop composition')
+                    .replaceAll('{{aspect_ratio}}', job.aspectRatio)
+                    .replaceAll('{{duration}}', String(job.durationSec)),
                 );
 
               if (imgPrompt) imgPrompt = interpolateCustom(imgPrompt);
@@ -1773,6 +1769,8 @@ export class StudioRpcRouter {
                   noLaugh: Boolean(job.noLaugh),
                   imagePrompt: imgPrompt,
                   videoPrompt: vidPrompt,
+                  displayText: resolvedBundle.hasDisplayText ? finalDisplayText : undefined,
+                  allowAiTextOverlay: resolvedBundle.hasDisplayText,
                   presenterImageRef: presenterImg,
                   productImageRef: productImg,
                   isCancelled: () => this.cancelledJobs.has(job.id),
@@ -1808,29 +1806,7 @@ export class StudioRpcRouter {
               const originalPath = result.videoFilePath;
               let appliedWmId: string | null = null;
 
-              // Overlay crisp, typo-free Thai headline via FFmpeg libass (HarfBuzz) instead of letting Meta.ai garble Thai text!
-              if (resolvedBundle.hasDisplayText && finalDisplayText) {
-                updateJob({
-                  currentStep: 4,
-                  progress: 96,
-                  stageMessage: `ขั้นตอน 4/4: กำลังวางข้อความหัวข้อคมชัดบนคลิป ("${finalDisplayText.slice(0, 28)}")...`,
-                  generatedImagePath: result.generatedImagePath,
-                });
-                try {
-                  const withHeadline = await burnDisplayTextOverlay(
-                    this.store,
-                    finalPath,
-                    finalDisplayText,
-                    vidId,
-                  );
-                  if (withHeadline?.filePath) {
-                    finalPath = withHeadline.filePath;
-                  }
-                } catch {
-                  // keep clean video if FFmpeg overlay unavailable
-                }
-              }
-
+              // Headline text & feature callout badges are now generated natively by Meta.ai (never burned via FFmpeg).
               if (watermark && watermarkPngPath) {
                 try {
                   const burned = await burnWatermarkOnVideo(

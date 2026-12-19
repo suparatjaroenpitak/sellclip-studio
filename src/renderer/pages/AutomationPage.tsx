@@ -876,7 +876,7 @@ export const AutomationPage: React.FC = () => {
                 )}
               </div>
               <p className="mt-0.5 text-[11px] text-[var(--studio-muted)]">
-                เลือกเทมเพลตพร้อมข้อความ + โครงสร้างฉาก + เสียงพูดให้ Meta.ai คิดอัตโนมัติ (ข้อความหัวข้อไทยซ้อนด้วย FFmpeg ให้คมชัดไม่เพี้ยน)
+                เลือกเทมเพลตพร้อมข้อความ + ป้ายจุดขาย + โครงสร้างฉาก + เสียงพูด ให้ Meta.ai เจนมาในภาพและวิดีโอโดยตรง (ไม่ใช้ FFmpeg ซ้อนข้อความ)
               </p>
             </div>
             <Button size="sm" variant="secondary" onClick={() => navigate('/styles')}>
@@ -950,7 +950,7 @@ export const AutomationPage: React.FC = () => {
                       onChange={(e) => setTplShowText(e.target.checked)}
                       className="accent-teal-600"
                     />
-                    <span>แสดงข้อความหัวข้อบนคลิป</span>
+                    <span>ให้ Meta.ai ใส่ข้อความหัวข้อ + ป้ายจุดขาย</span>
                   </label>
                 </div>
               </div>

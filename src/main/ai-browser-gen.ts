@@ -7,7 +7,6 @@ import type { ImageGenerationEngine, PlatformId, VideoItem } from '@shared/types
 import { newId, type StudioStore } from './store';
 import { inspectSystemTools, extractPosterFrame, extractLastFrame, concatVideoClips, probeVideo } from './media';
 import { sanitizeForAiMediaPrompt } from './llm';
-import { stripBakedTextInstructionsForAiModel } from '@shared/prompt-templates';
 import { PLATFORM_LOGIN_URLS } from './sessions';
 
 const execFileAsync = promisify(execFile);
@@ -27,6 +26,8 @@ export interface BrowserGenRequest {
   noLaugh: boolean;
   imagePrompt: string;
   videoPrompt: string;
+  displayText?: string;
+  allowAiTextOverlay?: boolean;
   presenterImageRef: string | null;
   productImageRef: string | null;
   isCancelled: () => boolean;
@@ -2250,11 +2251,15 @@ export async function runAiBrowserGeneration(
           : req.aspectRatio === '16:9'
             ? 'สัดส่วน 16:9 แนวนอน'
             : 'สัดส่วน 1:1 จัตุรัส';
-      const cleanImgPrompt =
-        sanitizeForAiMediaPrompt(stripBakedTextInstructionsForAiModel(req.imagePrompt)) || req.imagePrompt;
+      const headlineHint = (req.displayText || '').trim();
+      const wantAiText = Boolean(req.allowAiTextOverlay || headlineHint);
+      const cleanImgPrompt = sanitizeForAiMediaPrompt(req.imagePrompt) || req.imagePrompt;
+      const imgTextDirective = wantAiText
+        ? `พร้อมให้สร้างข้อความหัวข้อและป้ายจุดขาย/สติ๊กเกอร์ข้อความภาษาไทยสวยคมชัดเข้ากับสินค้าบนภาพ${headlineHint ? ` (เช่น "${headlineHint}")` : ''} จัดวางอ่านง่าย ไม่มีลายน้ำ`
+        : 'ห้ามมีตัวหนังสือ ข้อความลอย ป้ายโฆษณา โลโก้ร้าน หรือลายน้ำใดๆ บนภาพ';
       const fullImgPrompt = cleanImgPrompt.startsWith('สร้างภาพ')
         ? cleanImgPrompt
-        : `สร้างภาพสมจริง (${ratioLabel}) เหมือนถ่ายด้วยกล้องจริง รักษาสัดส่วนและหน้าตาสินค้าตามรูปอ้างอิง ห้ามมีตัวหนังสือ ข้อความลอย ป้ายโฆษณา โลโก้ร้าน หรือลายน้ำใดๆ บนภาพ: ${cleanImgPrompt}`;
+        : `สร้างภาพสมจริง (${ratioLabel}) เหมือนถ่ายด้วยกล้องจริง รักษาสัดส่วนและหน้าตาสินค้าตามรูปอ้างอิง ${imgTextDirective}: ${cleanImgPrompt}`;
       const imgPromptMarker = fullImgPrompt.slice(0, 26);
 
       const beforeImgSidebar: MetaSidebarSnapshot =
@@ -2411,7 +2416,10 @@ export async function runAiBrowserGeneration(
           imgRetryAt = Date.now();
           req.onProgress(2, 46, 'Meta.ai ปฏิเสธบรีฟเดิม — กำลังปรับบรีฟภาพสินค้าแบบคลีนและลองใหม่ให้อัตโนมัติ...');
           await dismissMetaPopups(win);
-          const safeRetryImgPrompt = `สร้างภาพ (${ratioLabel}): Clean natural tabletop product photography featuring the product from the attached reference photo with exact original shape and colors, soft daylight studio setting, clean focus, no text, no watermark, no promotional badges.`;
+          const safeTextClause = wantAiText
+            ? `include clean legible Thai headline text${headlineHint ? ` "${headlineHint}"` : ''} and matching minimal rounded pill feature badges, no watermark.`
+            : 'no text, no watermark, no promotional badges.';
+          const safeRetryImgPrompt = `สร้างภาพ (${ratioLabel}): Clean natural tabletop product photography featuring the product from the attached reference photo with exact original shape and colors, soft daylight studio setting, clean focus, ${safeTextClause}`;
           await fillPromptAndSubmit(win, safeRetryImgPrompt);
           await sleep(3000);
           imgRetryBodyLen = await safeEval<number>(win, `(() => (document.body?.innerText || '').length)()`, 5_000, imgHealth.bodyLen + 120);
@@ -2612,9 +2620,19 @@ export async function runAiBrowserGeneration(
     const noLaughClause = req.noLaugh
       ? ' ห้ามคนในวิดีโอหัวเราะ ให้สีหน้าเป็นธรรมชาติและสงบ (no laughing, calm natural expression).'
       : '';
+    const headlineHintVid = (req.displayText || '').trim();
+    const wantAiTextVid = Boolean(req.allowAiTextOverlay || headlineHintVid);
+    const vidTextDirective = wantAiTextVid
+      ? `พร้อมให้สร้างข้อความหัวข้อและป้ายจุดขาย/สติ๊กเกอร์ข้อความภาษาไทยสวยคมชัดเข้ากับสินค้าบนวิดีโอโดยตรง${headlineHintVid ? ` (เช่น "${headlineHintVid}")` : ''} ไม่มีลายน้ำ`
+      : 'ห้ามสร้างตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือโลโก้ใดๆ ในภาพ';
+    const vidTextDirectiveShort = wantAiTextVid
+      ? `พร้อมให้ใส่ข้อความหัวข้อและป้ายจุดขายภาษาไทยสวยคมชัดเข้ากับสินค้าในวิดีโอ${headlineHintVid ? ` (เช่น "${headlineHintVid}")` : ''} ไม่มีลายน้ำ`
+      : 'ห้ามมีตัวหนังสือหรือป้ายข้อความในภาพ';
     const cleanVidPrompt =
-      sanitizeForAiMediaPrompt(stripBakedTextInstructionsForAiModel(req.videoPrompt)) ||
-      'Authentic realistic vertical lifestyle showcase video with smooth natural motion, true daylight, crisp focus, strictly no baked-in text, no captions, no store signs, no watermark.';
+      sanitizeForAiMediaPrompt(req.videoPrompt) ||
+      (wantAiTextVid
+        ? `Authentic realistic vertical lifestyle showcase video with smooth natural motion, true daylight, crisp focus, modern readable Thai headline${headlineHintVid ? ` "${headlineHintVid}"` : ''} and matching rounded pill callout badges, no watermark.`
+        : 'Authentic realistic vertical lifestyle showcase video with smooth natural motion, true daylight, crisp focus, strictly no baked-in text, no captions, no store signs, no watermark.');
     const isSilentStyle = /no speech|no speaking|no voiceover|ambient.*only/i.test(cleanVidPrompt);
     const hasAutoSpeechAlready = /ให้คุณคิดและกำหนดคำพูด|spontaneously improvise/i.test(cleanVidPrompt);
     const autoSpeechClause = isSilentStyle
@@ -2639,16 +2657,16 @@ export async function runAiBrowserGeneration(
       const clipNum = clipIdx + 1;
       if (totalClips === 1) {
         return stayLockedInActiveChat
-          ? `สร้างวิดีโอสมจริงจากภาพที่เพิ่งสร้างด้านบน (ใช้ภาพนั้นเป็นเฟรมแรก ไม่ต้องสร้างภาพใหม่ รักษาสัดส่วนและหน้าตาสินค้าให้เหมือนจริง ห้ามสร้างตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือโลโก้ใดๆ ในภาพ)${headerSpeechClause} ความยาว ${perClipDurationSec} วินาที: ${cleanVidPrompt}${noLaughClause}`.trim()
-          : `สร้างวิดีโอสมจริงสัดส่วน ${req.aspectRatio} ความยาว ${perClipDurationSec} วินาที แบบถ่ายไลฟ์สไตล์ธรรมชาติ รักษาหน้าตาสินค้าตามรูปอ้างอิง ห้ามมีตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือลายน้ำใดๆ ในภาพ${headerSpeechClause}: ${cleanVidPrompt}${noLaughClause}`.trim();
+          ? `สร้างวิดีโอสมจริงจากภาพที่เพิ่งสร้างด้านบน (ใช้ภาพนั้นเป็นเฟรมแรก ไม่ต้องสร้างภาพใหม่ รักษาสัดส่วนและหน้าตาสินค้าให้เหมือนจริง ${vidTextDirective})${headerSpeechClause} ความยาว ${perClipDurationSec} วินาที: ${cleanVidPrompt}${noLaughClause}`.trim()
+          : `สร้างวิดีโอสมจริงสัดส่วน ${req.aspectRatio} ความยาว ${perClipDurationSec} วินาที แบบถ่ายไลฟ์สไตล์ธรรมชาติ รักษาหน้าตาสินค้าตามรูปอ้างอิง ${vidTextDirective}${headerSpeechClause}: ${cleanVidPrompt}${noLaughClause}`.trim();
       }
       if (clipIdx === 0) {
         const openArc = isSilentStyle
           ? ' (คลิปที่ 1 ช่วงเปิดฉากและเปิดตัวสินค้าอย่างน่าสนใจ)'
           : ' (คลิปที่ 1 ช่วงเปิดคลิปแนะนำสินค้าและจุดเด่นแรกให้ชวนติดตาม ยังไม่ต้องพูดปิดท้าย)';
         return stayLockedInActiveChat
-          ? `สร้างวิดีโอสมจริงคลิปที่ 1/${totalClips} จากภาพที่เพิ่งสร้างด้านบน (ใช้ภาพนั้นเป็นเฟรมแรก ไม่ต้องสร้างภาพใหม่ รักษาสัดส่วนและหน้าตาสินค้าให้เหมือนจริง ห้ามสร้างตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือโลโก้ใดๆ ในภาพ)${headerSpeechClause}${openArc} ความยาว ${perClipDurationSec} วินาที: ${cleanVidPrompt}${noLaughClause}`.trim()
-          : `สร้างวิดีโอสมจริงคลิปที่ 1/${totalClips} สัดส่วน ${req.aspectRatio} ความยาว ${perClipDurationSec} วินาที แบบถ่ายไลฟ์สไตล์ธรรมชาติ รักษาหน้าตาสินค้าตามรูปอ้างอิง ห้ามมีตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือลายน้ำใดๆ ในภาพ${headerSpeechClause}${openArc}: ${cleanVidPrompt}${noLaughClause}`.trim();
+          ? `สร้างวิดีโอสมจริงคลิปที่ 1/${totalClips} จากภาพที่เพิ่งสร้างด้านบน (ใช้ภาพนั้นเป็นเฟรมแรก ไม่ต้องสร้างภาพใหม่ รักษาสัดส่วนและหน้าตาสินค้าให้เหมือนจริง ${vidTextDirective})${headerSpeechClause}${openArc} ความยาว ${perClipDurationSec} วินาที: ${cleanVidPrompt}${noLaughClause}`.trim()
+          : `สร้างวิดีโอสมจริงคลิปที่ 1/${totalClips} สัดส่วน ${req.aspectRatio} ความยาว ${perClipDurationSec} วินาที แบบถ่ายไลฟ์สไตล์ธรรมชาติ รักษาหน้าตาสินค้าตามรูปอ้างอิง ${vidTextDirective}${headerSpeechClause}${openArc}: ${cleanVidPrompt}${noLaughClause}`.trim();
       }
       const isFinalPart = clipNum === totalClips;
       const partArc = isFinalPart
@@ -2657,7 +2675,7 @@ export async function runAiBrowserGeneration(
       const frameHint = prevClipLastFramePath
         ? 'ใช้ภาพเฟรมสุดท้ายของคลิปก่อนหน้าที่แนบเป็นเฟรมเปิดของคลิปนี้โดยตรง'
         : 'ต่อจากช่วงท้ายของวิดีโอก่อนหน้าด้านบนทันที';
-      return `สร้างวิดีโอต่อเนื่องคลิปที่ ${clipNum}/${totalClips} (${partArc}) สัดส่วน ${req.aspectRatio} ความยาว ${perClipDurationSec} วินาที (${frameHint} รักษาหน้าตาพรีเซนเตอร์ ชุด สินค้า มุมแสง และฉากให้ต่อเนื่องสมจริงเหมือนถ่ายวิดีโอเดียวกัน ห้ามสร้างตัวหนังสือ ข้อความลอย ป้ายร้านค้า หรือลายน้ำใดๆ ในภาพ)${continuationSpeechClause}: ${cleanVidPrompt}${noLaughClause}`.trim();
+      return `สร้างวิดีโอต่อเนื่องคลิปที่ ${clipNum}/${totalClips} (${partArc}) สัดส่วน ${req.aspectRatio} ความยาว ${perClipDurationSec} วินาที (${frameHint} รักษาหน้าตาพรีเซนเตอร์ ชุด สินค้า มุมแสง และฉากให้ต่อเนื่องสมจริงเหมือนถ่ายวิดีโอเดียวกัน ${vidTextDirective})${continuationSpeechClause}: ${cleanVidPrompt}${noLaughClause}`.trim();
     };
 
     try {
@@ -2898,8 +2916,8 @@ export async function runAiBrowserGeneration(
               await dismissMetaPopups(vidWin);
               const retryPrompt =
                 clipIdx === 0
-                  ? `สร้างวิดีโอสั้นแนวตั้ง ${req.aspectRatio} ความยาว ${perClipDurationSec} วินาที จากภาพที่สร้างด้านบน ให้ภาพเคลื่อนไหวสมจริงเป็นธรรมชาติ${autoSpeechClause} ห้ามมีตัวหนังสือหรือป้ายข้อความในภาพ${noLaughClause}`
-                  : `สร้างวิดีโอต่อเนื่องคลิปที่ ${clipNum}/${totalClips} แนวตั้ง ${req.aspectRatio} ความยาว ${perClipDurationSec} วินาที ต่อจากภาพเฟรมสุดท้ายของคลิปแรก ให้ภาพเคลื่อนไหวสมจริงต่อเนื่องเป็นเรื่องเดียวกัน${continuationSpeechClause} ห้ามมีตัวหนังสือหรือป้ายข้อความในภาพ${noLaughClause}`;
+                  ? `สร้างวิดีโอสั้นแนวตั้ง ${req.aspectRatio} ความยาว ${perClipDurationSec} วินาที จากภาพที่สร้างด้านบน ให้ภาพเคลื่อนไหวสมจริงเป็นธรรมชาติ${autoSpeechClause} ${vidTextDirectiveShort}${noLaughClause}`
+                  : `สร้างวิดีโอต่อเนื่องคลิปที่ ${clipNum}/${totalClips} แนวตั้ง ${req.aspectRatio} ความยาว ${perClipDurationSec} วินาที ต่อจากภาพเฟรมสุดท้ายของคลิปแรก ให้ภาพเคลื่อนไหวสมจริงต่อเนื่องเป็นเรื่องเดียวกัน${continuationSpeechClause} ${vidTextDirectiveShort}${noLaughClause}`;
               activePromptForChat = retryPrompt;
               if (clipIdx > 0 && prevClipLastFramePath && fs.existsSync(prevClipLastFramePath)) {
                 await attachImagesToComposer(vidWin, [prevClipLastFramePath]);
@@ -2949,7 +2967,7 @@ export async function runAiBrowserGeneration(
               if (freshFiles.length > 0) {
                 await attachImagesToComposer(vidWin, freshFiles);
               }
-              const freshPrompt = `สร้างวิดีโอสมจริงแนวตั้ง ${req.aspectRatio} ความยาว ${perClipDurationSec} วินาที โดยใช้ภาพที่แนบเป็นเฟรมแรกเพื่อเล่าเรื่องต่อจากคลิปก่อนหน้าแบบเนียนต่อเนื่อง รักษาหน้าตาพรีเซนเตอร์ ชุด และสินค้าให้เหมือนภาพต้นฉบับ${continuationSpeechClause} ห้ามมีตัวหนังสือหรือลายน้ำในภาพ${noLaughClause}`;
+              const freshPrompt = `สร้างวิดีโอสมจริงแนวตั้ง ${req.aspectRatio} ความยาว ${perClipDurationSec} วินาที โดยใช้ภาพที่แนบเป็นเฟรมแรกเพื่อเล่าเรื่องต่อจากคลิปก่อนหน้าแบบเนียนต่อเนื่อง รักษาหน้าตาพรีเซนเตอร์ ชุด และสินค้าให้เหมือนภาพต้นฉบับ${continuationSpeechClause} ${vidTextDirectiveShort}${noLaughClause}`;
               activePromptForChat = freshPrompt;
               await fillPromptAndSubmit(vidWin, freshPrompt);
               await sleep(2800);

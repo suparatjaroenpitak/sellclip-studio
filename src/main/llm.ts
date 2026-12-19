@@ -12,7 +12,6 @@ import {
   extractCleanSellingPoint,
   resolveStylePrompts,
   sanitizeForAiMediaPrompt,
-  stripBakedTextInstructionsForAiModel,
   trimAtWordBoundary,
 } from '@shared/prompt-templates';
 
@@ -249,7 +248,7 @@ export async function generateCreativePromptAndScript(
   try {
     const raw = await callLlmText(
       config,
-      'You are an expert 2026 short-form vertical lifestyle video director. Return strictly valid JSON with keys: "hookText" (short natural word-safe display headline <= 30 chars, NO marketplace/warehouse/commission/affiliate words), "imagePrompt" (hyper-realistic 9:16 photo prompt keeping true physical scale of the product with uncluttered upper negative space and strictly NO baked-in text, NO captions, NO banners, NO store logos), "prompt" (realistic cinematic English video prompt for Meta.ai / Veo with authentic natural motion and true product scale, explicitly instructing the video AI to spontaneously improvise its own natural Thai dialogue matching the product and scene atmosphere — or ambient foley only if silent style — with strictly NO baked-in text, NO floating words, NO marketplace/warehouse/affiliate phrasing), and "script" (short note summarizing the scene and mood).',
+      'You are an expert 2026 short-form vertical lifestyle video director. Return strictly valid JSON with keys: "hookText" (short natural word-safe display headline <= 30 chars, NO marketplace/warehouse/commission/affiliate words), "imagePrompt" (hyper-realistic 9:16 photo prompt keeping true physical scale of the product and rendering clean modern Thai headline text and sleek rounded pill feature badges directly inside the frame, NO watermarks or store logos), "prompt" (realistic cinematic English video prompt for Meta.ai / Veo with authentic natural motion and true product scale, rendering clean bold Thai headline text and matching rounded pill callout badges directly inside the video, explicitly instructing the video AI to spontaneously improvise its own natural Thai dialogue matching the product and scene atmosphere — or ambient foley only if silent style — with NO watermarks and NO marketplace/warehouse/affiliate phrasing), and "script" (short note summarizing the scene and mood).',
       `Product: ${productName}\nHighlights: ${points}\nStyle: ${styleDesc}\nDisplay Text Suggestion: ${fallbackHook}\nPresenter: ${presenterDesc}\nOutput language for hookText & script: ${language === 'th' ? 'Thai' : 'English'}.`,
     );
     if (raw) {
@@ -267,9 +266,9 @@ export async function generateCreativePromptAndScript(
             hookText: cleanHook,
             displayText: cleanHook,
             imagePrompt: parsed.imagePrompt
-              ? sanitizeForAiMediaPrompt(stripBakedTextInstructionsForAiModel(parsed.imagePrompt))
+              ? sanitizeForAiMediaPrompt(parsed.imagePrompt)
               : resolved.imagePrompt,
-            prompt: sanitizeForAiMediaPrompt(stripBakedTextInstructionsForAiModel(parsed.prompt)),
+            prompt: sanitizeForAiMediaPrompt(parsed.prompt),
             script: parsed.script,
             usedLlm: true,
           };
