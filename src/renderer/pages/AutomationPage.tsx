@@ -705,6 +705,9 @@ export const AutomationPage: React.FC = () => {
               <option value="2">2 คลิป / รอบ</option>
               <option value="3">3 คลิป / รอบ</option>
               <option value="5">5 คลิป / รอบ</option>
+              <option value="10">10 คลิป / รอบ</option>
+              <option value="15">15 คลิป / รอบ</option>
+              <option value="20">20 คลิป / รอบ</option>
             </Select>
           </div>
 

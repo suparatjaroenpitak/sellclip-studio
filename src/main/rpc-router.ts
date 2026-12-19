@@ -2734,7 +2734,7 @@ export class StudioRpcRouter {
           ...incoming,
           dailyTimes: nextDaily.length > 0 ? nextDaily : ['09:00', '13:00', '19:00'],
           platforms: nextPlatforms.length > 0 ? nextPlatforms : ['shopee'],
-          clipsPerRun: Math.max(1, Math.min(10, Number(incoming.clipsPerRun ?? prev.clipsPerRun ?? 1))),
+          clipsPerRun: Math.max(1, Math.min(20, Number(incoming.clipsPerRun ?? prev.clipsPerRun ?? 1))),
           sceneCount: nextSceneCount,
           sceneDurationSec: nextSceneDurationSec,
           durationSec: nextSceneCount * nextSceneDurationSec,
@@ -3492,7 +3492,7 @@ export class StudioRpcRouter {
           !/affiliate\.shopee\.co\.th\/offer\/product_offer/i.test(pr.affiliateUrl) &&
           !/shopee\.co\.th\/(?:product|opaanlp)\/0\//i.test(pr.affiliateUrl),
       );
-      if (withShortAff.length >= Math.min(cfg.clipsPerRun, 3)) pool = withShortAff;
+      if (withShortAff.length >= cfg.clipsPerRun) pool = withShortAff;
       else if (withAff.length > 0) pool = withAff;
 
       if (pool.length === 0) {
