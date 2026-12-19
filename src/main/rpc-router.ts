@@ -75,6 +75,7 @@ import {
 import { planAiVideoEdit } from './ai-editor';
 import {
   backfillMissingShopeeImages,
+  createAutomationStockVerifier,
   healSingleShopeeAffiliateLink,
   refreshAffiliateLinks,
 } from './link-refresher';
@@ -3461,11 +3462,110 @@ export class StudioRpcRouter {
         ? shuffle(pool.filter((pr) => !recentlyPostedProductIds.has(pr.id)))
         : shuffle(pool);
       const fallbackPool = shuffle(pool.filter((pr) => recentlyPostedProductIds.has(pr.id)));
-      const pickedProducts = [...freshPool, ...fallbackPool].slice(0, cfg.clipsPerRun);
+      const candidateQueue = [...freshPool, ...fallbackPool];
+
+      // Pre-pick live stock check: verify EVERY candidate BEFORE generating AI video!
+      // Confirmed out-of-stock / unavailable / excluded items are deleted immediately and NEVER picked.
+      const pickedProducts: ProductItem[] = [];
+      const maxChecks = Math.min(candidateQueue.length, Math.max(cfg.clipsPerRun * 5, 15));
+      const shopeeAcctId =
+        (cfg.platformAccountIds?.shopee
+          ? db.accounts.find((a) => a.id === cfg.platformAccountIds.shopee)?.id
+          : null) ||
+        db.accounts.find((a) => a.platform === 'shopee')?.id ||
+        null;
+      const verifier = createAutomationStockVerifier(this.store, shopeeAcctId);
+      let captchaWarned = false;
+      let removedBeforePick = 0;
+
+      try {
+        for (let ci = 0; ci < maxChecks && pickedProducts.length < cfg.clipsPerRun; ci++) {
+          if (this.automationState.stopRequested) break;
+          const cand = candidateQueue[ci];
+          this.automationState.statusMessage = `🔎 ตรวจสต็อกก่อนสุ่ม (${pickedProducts.length}/${cfg.clipsPerRun}): ${cand.shortName || cand.name.slice(0, 30)}...`;
+          this.emitAutomation();
+
+          const stockRes = await verifier.checkProduct(cand);
+          if (stockRes.loginOrCaptcha && !captchaWarned) {
+            captchaWarned = true;
+            this.pushAutomationLog(
+              '⚠️ บัญชี Shopee Affiliate ต้องเข้าสู่ระบบ/ยืนยันตัวตน — ข้ามการเช็กหน้า Offer ชั่วคราวและตรวจเฉพาะลิงก์ปกติ',
+            );
+          }
+
+          if (stockRes.outOfStock) {
+            removedBeforePick++;
+            const removedLabel = this.removeOutOfStockProduct(
+              cand.id,
+              stockRes.reason || 'สินค้าหมดสต็อก/ไม่พร้อมจำหน่าย (ตรวจก่อนสุ่ม Automation)',
+            );
+            this.pushAutomationLog(
+              `🗑️ หมดสต็อก/ถูกเว้น: ลบ "${removedLabel || cand.name.slice(0, 28)}" ออกจากคลังแล้ว — ไม่นำมาสุ่มและข้ามไปสินค้าถัดไป`,
+            );
+            continue;
+          }
+
+          const nowIso = new Date().toISOString();
+          const hasLinkOrMetaUpdate = Boolean(
+            stockRes.affiliateUrl ||
+              (stockRes.livePrice && stockRes.livePrice > 0) ||
+              stockRes.imageUrl ||
+              (stockRes.checkedLive && stockRes.itemId),
+          );
+          if (hasLinkOrMetaUpdate) {
+            this.store.update((d) => {
+              const target = d.products.find((pr) => pr.id === cand.id);
+              if (!target) return;
+              if (stockRes.affiliateUrl && stockRes.affiliateUrl !== target.affiliateUrl) {
+                target.affiliateUrl = stockRes.affiliateUrl;
+              }
+              if (stockRes.itemId && !target.externalProductId) {
+                target.externalProductId = stockRes.itemId;
+              }
+              if (stockRes.livePrice && stockRes.livePrice > 0) {
+                target.price = stockRes.livePrice;
+              }
+              if (stockRes.imageUrl && (!target.images || target.images.length === 0 || !target.images[0])) {
+                target.images = [stockRes.imageUrl];
+                target.mainImageIndex = 0;
+              }
+              if (stockRes.checkedLive) {
+                const stillBroken =
+                  target.sourcePlatform === 'shopee' &&
+                  /affiliate\.shopee\.co\.th|shopee\.co\.th\/(?:product|opaanlp)\/0\//i.test(target.affiliateUrl || '');
+                target.linkStatus = stillBroken ? 'unknown' : 'ok';
+                target.linkUpdatedAt = nowIso;
+              }
+              target.updatedAt = nowIso;
+            });
+          }
+
+          const latestProd = this.store.getState().products.find((pr) => pr.id === cand.id) || cand;
+          pickedProducts.push(latestProd);
+          if (stockRes.checkedLive) {
+            this.pushAutomationLog(
+              `✅ สต็อกพร้อมขาย (${pickedProducts.length}/${cfg.clipsPerRun}): ${latestProd.shortName || latestProd.name.slice(0, 28)}`,
+            );
+          }
+        }
+      } finally {
+        verifier.close();
+      }
+
+      if (this.automationState.stopRequested) {
+        return;
+      }
+      if (pickedProducts.length === 0) {
+        throw new Error(
+          removedBeforePick > 0
+            ? `ไม่พบสินค้าที่พร้อมจำหน่ายสำหรับสุ่ม (ตรวจเจอของหมดสต็อกและลบออก ${removedBeforePick} ชิ้นแล้ว)`
+            : 'ไม่พบสินค้าที่พร้อมจำหน่ายสำหรับสุ่มในรอบนี้',
+        );
+      }
 
       this.automationState.totalClips = pickedProducts.length;
       this.pushAutomationLog(
-        `🎲 สุ่มเลือกสินค้าได้ ${pickedProducts.length} รายการ: ${pickedProducts.map((x) => x.shortName || x.name.slice(0, 24)).join(', ')}`,
+        `🎲 สุ่มเลือกสินค้าพร้อมขายได้ ${pickedProducts.length} รายการ${removedBeforePick > 0 ? ` (ตัดของหมดออก ${removedBeforePick} ชิ้น)` : ''}: ${pickedProducts.map((x) => x.shortName || x.name.slice(0, 24)).join(', ')}`,
       );
 
       // Process strictly 1 product -> generate clip -> publish -> cooldown -> next product!

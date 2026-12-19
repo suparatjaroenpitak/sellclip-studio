@@ -592,6 +592,177 @@ export async function healSingleShopeeAffiliateLink(
   }
 }
 
+export interface AutomationStockCheckResult {
+  ok: boolean;
+  checkedLive: boolean;
+  outOfStock: boolean;
+  loginOrCaptcha?: boolean;
+  reason?: string;
+  affiliateUrl?: string;
+  canonicalProductUrl?: string;
+  itemId?: string;
+  livePrice?: number;
+  imageUrl?: string;
+}
+
+/**
+ * Reusable hidden BrowserWindow stock verifier for Automation pre-pick checks.
+ * Lazily opens at most ONE hidden window for the entire selection loop so checking
+ * 5–10 candidates takes only seconds, deletes confirmed out-of-stock/unavailable items
+ * before wasting AI video generation time, and heals broken portal / product/0/ links inline.
+ */
+export function createAutomationStockVerifier(
+  store: StudioStore,
+  accountId: string | null | undefined,
+): {
+  checkProduct: (prod: ProductItem) => Promise<AutomationStockCheckResult>;
+  close: () => void;
+} {
+  let win: import('electron').BrowserWindow | null = null;
+  let sess: import('electron').Session | null = null;
+  let sessionDisabled = false;
+  let windowInitTried = false;
+
+  const ensureWindow = (): import('electron').BrowserWindow | null => {
+    if (sessionDisabled) return null;
+    if (win && !win.isDestroyed()) return win;
+    if (windowInitTried) return null;
+    windowInitTried = true;
+
+    const resolvedAcctId =
+      accountId || store.getState().accounts.find((a) => a.platform === 'shopee')?.id || null;
+    if (!resolvedAcctId) {
+      sessionDisabled = true;
+      return null;
+    }
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const electron = require('electron') as typeof import('electron');
+      const partition = `persist:sellclip-acct-${resolvedAcctId}`;
+      sess = electron.session.fromPartition(partition);
+      win = new electron.BrowserWindow({
+        width: 1180,
+        height: 800,
+        show: false,
+        webPreferences: {
+          partition,
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          backgroundThrottling: false,
+        },
+      });
+      return win;
+    } catch {
+      sessionDisabled = true;
+      return null;
+    }
+  };
+
+  const close = (): void => {
+    try {
+      if (win && !win.isDestroyed()) win.close();
+    } catch {
+      // ignore
+    }
+    win = null;
+  };
+
+  const checkProduct = async (prod: ProductItem): Promise<AutomationStockCheckResult> => {
+    const rawUrl = (prod.affiliateUrl || '').replace(/[\s\u200B-\u200D\uFEFF]+/g, '');
+    if (prod.sourcePlatform !== 'shopee') {
+      if (!rawUrl) {
+        return { ok: true, checkedLive: false, outOfStock: false };
+      }
+      const probed = await probeAffiliateLink(rawUrl, fetch);
+      if (probed.outOfStock) {
+        return {
+          ok: false,
+          checkedLive: true,
+          outOfStock: true,
+          reason: probed.reason || 'สินค้าหมดสต็อก/ถูกลบ',
+        };
+      }
+      return { ok: true, checkedLive: true, outOfStock: false };
+    }
+
+    const linkCheck = await verifyShopeeShortLinkTarget(rawUrl, prod.externalProductId);
+    const itemId = linkCheck.itemId || extractShopeeItemIdFromUrl(rawUrl, prod.externalProductId);
+    const needsLinkHeal =
+      linkCheck.isBrokenPortalOrZero ||
+      /affiliate\.shopee\.co\.th|shopee\.co\.th\/(?:product|opaanlp)\/0\//i.test(rawUrl) ||
+      !/^https?:\/\/s\.shopee\.co\.th\//i.test(rawUrl);
+
+    const activeWin = itemId ? ensureWindow() : null;
+    if (activeWin && itemId) {
+      const inspected = await inspectShopeeOfferPageOnWindow(activeWin, itemId, needsLinkHeal);
+      if (inspected.loginOrCaptcha) {
+        sessionDisabled = true;
+        return {
+          ok: true,
+          checkedLive: false,
+          outOfStock: false,
+          loginOrCaptcha: true,
+          itemId,
+          canonicalProductUrl: linkCheck.canonicalProductUrl,
+        };
+      }
+      if (inspected.checked) {
+        if (inspected.outOfStock) {
+          return {
+            ok: false,
+            checkedLive: true,
+            outOfStock: true,
+            reason: inspected.outOfStockReason || 'สินค้าหมดสต็อก/ไม่พร้อมจำหน่ายบน Shopee',
+            itemId,
+          };
+        }
+        const bestUrl =
+          inspected.mintedShortUrl ||
+          (needsLinkHeal && inspected.canonicalProductUrl ? inspected.canonicalProductUrl : undefined);
+        let cachedImg: string | undefined;
+        if ((!prod.images || prod.images.length === 0 || !prod.images[0]) && inspected.productImageUrl) {
+          cachedImg = (await cacheShopeeProductImage(store, sess, inspected.productImageUrl)) || undefined;
+        }
+        return {
+          ok: true,
+          checkedLive: inspected.live,
+          outOfStock: false,
+          affiliateUrl: bestUrl || undefined,
+          canonicalProductUrl: inspected.canonicalProductUrl || linkCheck.canonicalProductUrl || undefined,
+          itemId,
+          livePrice: inspected.livePrice > 0 ? inspected.livePrice : undefined,
+          imageUrl: cachedImg,
+        };
+      }
+    }
+
+    // Fallback lightweight HTTP probe when not logged in or offer page timed out
+    if (rawUrl) {
+      const fetcher = sess ? (sess.fetch.bind(sess) as unknown as typeof fetch) : fetch;
+      const probed = await probeAffiliateLink(rawUrl, fetcher);
+      if (probed.outOfStock) {
+        return {
+          ok: false,
+          checkedLive: true,
+          outOfStock: true,
+          reason: probed.reason || 'สินค้าหมดสต็อก/ถูกลบ',
+          itemId: probed.resolvedItemId || itemId,
+        };
+      }
+    }
+    return {
+      ok: true,
+      checkedLive: false,
+      outOfStock: false,
+      itemId,
+      canonicalProductUrl: linkCheck.canonicalProductUrl || undefined,
+    };
+  };
+
+  return { checkProduct, close };
+}
+
 /**
  * Probes a short Affiliate URL (e.g. https://s.shopee.co.th/...) to verify reachability,
  * detect broken portal/shopId=0 redirects, resolve its canonical Shopee product URL / itemId,
