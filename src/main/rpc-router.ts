@@ -185,9 +185,14 @@ export class StudioRpcRouter {
       adbDeviceSerial: null,
       platformAccountIds: {},
     };
+    const mergedSceneCount = Math.max(1, Math.min(4, Number(saved?.sceneCount ?? defaults.sceneCount ?? 2)));
+    const mergedSceneDur = Math.max(5, Math.min(15, Number(saved?.sceneDurationSec ?? defaults.sceneDurationSec ?? 10)));
     const merged: AutomationConfig = {
       ...defaults,
       ...(saved || {}),
+      sceneCount: mergedSceneCount,
+      sceneDurationSec: mergedSceneDur,
+      durationSec: mergedSceneCount * mergedSceneDur,
       dailyTimes:
         Array.isArray(saved?.dailyTimes) && saved.dailyTimes.length > 0
           ? saved.dailyTimes.filter((t) => /^\d{2}:\d{2}$/.test(t)).sort()
@@ -500,7 +505,17 @@ export class StudioRpcRouter {
       if (dedupedProducts.length < d.products.length) {
         d.products = dedupedProducts;
       }
+      if (d.settings?.automation) {
+        const sc = Math.max(1, Math.min(4, Number(d.settings.automation.sceneCount ?? 2)));
+        const sd = Math.max(5, Math.min(15, Number(d.settings.automation.sceneDurationSec ?? 10)));
+        d.settings.automation.durationSec = sc * sd;
+      }
     });
+    const persistedRuns = this.store.getState().automationRuns;
+    if (Array.isArray(persistedRuns) && persistedRuns.length > 0) {
+      this.automationState.recentRuns = persistedRuns.slice(0, 20);
+      this.automationState.lastRunAt = persistedRuns[0]?.finishedAt || null;
+    }
     this.scheduleLinkAutoRefresh();
     this.startAutomationScheduler();
   }
@@ -2538,6 +2553,7 @@ export class StudioRpcRouter {
         const maxPostRetries = autoSubmit ? 10 : 0;
         const maxAttempts = 1 + maxPostRetries;
         let lastRes: PostItem | undefined;
+        let lastFailTxt = '';
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
           if (!this.store.getState().posts.some((x) => x.id === id)) break;
           lastRes = await this.executeSinglePostPublish(id, {
@@ -2549,9 +2565,11 @@ export class StudioRpcRouter {
             adbDeviceSerial:
               typeof p.adbDeviceSerial === 'string' && p.adbDeviceSerial ? p.adbDeviceSerial : undefined,
             revealFile: p.revealFile !== false,
+            resetAppFirst: attempt >= 2 && /HomeActivity|ยังไม่สามารถเข้าหน้าเลือกคลิป/.test(lastFailTxt),
           });
           if (lastRes?.status === 'published') break;
           const failTxt = lastRes?.resultNote || '';
+          lastFailTxt = failTxt;
           if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว/.test(failTxt)) break;
           if (attempt >= 2 && /\[UNAVAILABLE_ON_SHOPEE\]/.test(failTxt)) {
             this.removeOutOfStockProduct(post.productId, 'สินค้าหมดสต็อก/ไม่พร้อมจำหน่ายบน Shopee Video');
@@ -2620,14 +2638,17 @@ export class StudioRpcRouter {
           ? (incoming.platforms.filter((pl) => pl === 'shopee' || pl === 'tiktok' || pl === 'facebook') as PostPlatform[])
           : prev.platforms;
 
+        const nextSceneCount = Math.max(1, Math.min(4, Number(incoming.sceneCount ?? prev.sceneCount ?? 2)));
+        const nextSceneDurationSec = Math.max(5, Math.min(15, Number(incoming.sceneDurationSec ?? prev.sceneDurationSec ?? 10)));
         const merged: AutomationConfig = {
           ...prev,
           ...incoming,
           dailyTimes: nextDaily.length > 0 ? nextDaily : ['09:00', '13:00', '19:00'],
           platforms: nextPlatforms.length > 0 ? nextPlatforms : ['shopee'],
           clipsPerRun: Math.max(1, Math.min(10, Number(incoming.clipsPerRun ?? prev.clipsPerRun ?? 1))),
-          sceneCount: Math.max(1, Math.min(4, Number(incoming.sceneCount ?? prev.sceneCount ?? 2))),
-          sceneDurationSec: Math.max(5, Math.min(15, Number(incoming.sceneDurationSec ?? prev.sceneDurationSec ?? 10))),
+          sceneCount: nextSceneCount,
+          sceneDurationSec: nextSceneDurationSec,
+          durationSec: nextSceneCount * nextSceneDurationSec,
           intervalMinutes: Math.max(15, Math.min(1440, Number(incoming.intervalMinutes ?? prev.intervalMinutes ?? 120))),
           delayBetweenPostsSec: Math.max(10, Math.min(600, Number(incoming.delayBetweenPostsSec ?? prev.delayBetweenPostsSec ?? 40))),
           timeoutMinutes: Math.max(2, Math.min(20, Number(incoming.timeoutMinutes ?? prev.timeoutMinutes ?? 8))),
@@ -2887,6 +2908,7 @@ export class StudioRpcRouter {
       disableWhatsappShare?: boolean;
       adbDeviceSerial?: string;
       revealFile?: boolean;
+      resetAppFirst?: boolean;
     },
   ): Promise<PostItem | undefined> {
     const state = this.store.getState();
@@ -3066,6 +3088,7 @@ export class StudioRpcRouter {
               ? opts.disableWhatsappShare
               : state.settings.disableShopeeWhatsappShare !== false,
           autoSubmit: opts.autoSubmit !== false,
+          resetAppFirst: opts.resetAppFirst,
           onStep: (stepMsg) => {
             this.store.update((d) => {
               const target = d.posts.find((x) => x.id === id);
@@ -3197,6 +3220,7 @@ export class StudioRpcRouter {
         const maxPostRetries = 10;
         const maxPostAttempts = 1 + maxPostRetries;
         let publishedOk = false;
+        let lastQFailTxt = '';
 
         for (let postTry = 1; postTry <= maxPostAttempts && !this.postQueue.cancelRequested; postTry++) {
           if (postTry > 1) {
@@ -3210,6 +3234,7 @@ export class StudioRpcRouter {
               disableWhatsappShare: opts.disableWhatsappShare,
               adbDeviceSerial: opts.adbDeviceSerial,
               revealFile: false,
+              resetAppFirst: postTry >= 2 && /HomeActivity|ยังไม่สามารถเข้าหน้าเลือกคลิป/.test(lastQFailTxt),
             });
           } catch {
             result = undefined;
@@ -3220,6 +3245,7 @@ export class StudioRpcRouter {
             break;
           }
           const qFailTxt = result?.resultNote || '';
+          lastQFailTxt = qFailTxt;
           if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว/.test(qFailTxt)) {
             break;
           }
@@ -3626,6 +3652,7 @@ export class StudioRpcRouter {
                 disableWhatsappShare: cfg.disableWhatsappShare,
                 adbDeviceSerial: cfg.adbDeviceSerial || undefined,
                 revealFile: false,
+                resetAppFirst: postTry >= 2 && /HomeActivity|ยังไม่สามารถเข้าหน้าเลือกคลิป/.test(lastPostNote),
               });
             } catch (pubErr) {
               publishThrewErr = pubErr instanceof Error ? pubErr.message : String(pubErr);
@@ -3722,6 +3749,9 @@ export class StudioRpcRouter {
       this.automationState.lastRunAt = finishedAt;
       this.automationState.nextRunAt = this.computeNextAutomationRun(this.getAutomationConfig());
       this.automationState.recentRuns = [runRec, ...this.automationState.recentRuns].slice(0, 20);
+      this.store.update((d) => {
+        d.automationRuns = [...this.automationState.recentRuns];
+      });
       this.pushAutomationLog(`🏁 ${summary}`);
 
       this.emit({

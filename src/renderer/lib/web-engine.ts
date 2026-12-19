@@ -1920,11 +1920,17 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
 
     case 'automation.saveConfig': {
       const incoming = (p.config || p) as Partial<AutomationConfig>;
-      db.settings.automation = {
+      const merged: AutomationConfig = {
         ...DEFAULT_AUTOMATION_CONFIG,
         ...(db.settings.automation || {}),
         ...incoming,
       };
+      const sc = Math.max(1, Math.min(4, Number(merged.sceneCount ?? 2)));
+      const sd = Math.max(5, Math.min(15, Number(merged.sceneDurationSec ?? 10)));
+      merged.sceneCount = sc;
+      merged.sceneDurationSec = sd;
+      merged.durationSec = sc * sd;
+      db.settings.automation = merged;
       saveDb(db);
       return dispatchWebRpc('automation.getState');
     }

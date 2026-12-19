@@ -386,6 +386,7 @@ export interface StudioDatabase {
   videos: VideoItem[];
   posts: PostItem[];
   history: HistoryEntry[];
+  automationRuns?: AutomationRunSummary[];
   settings: StudioSettings;
 }
 

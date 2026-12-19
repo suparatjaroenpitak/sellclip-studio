@@ -614,6 +614,7 @@ export interface AdbShopeePostRequest {
   aiLabel: boolean;
   disableWhatsappShare?: boolean;
   autoSubmit?: boolean;
+  resetAppFirst?: boolean;
   onStep?: (stepMsg: string) => void;
 }
 
@@ -666,6 +667,22 @@ export async function publishShopeeVideoViaAdb(
     // Also remove any legacy /sdcard/DCIM/SellClip folder so Shopee NEVER shows two duplicate "SellClip" albums!
     logStep(`📱 เชื่อมต่อมือถือ ${req.serial} (${screen.w}x${screen.h} • Android ${diag.androidVersion})`);
     await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', 'KEYCODE_WAKEUP']).catch(() => {});
+    await runAdb(adb, req.serial, ['shell', 'wm', 'dismiss-keyguard']).catch(() => {});
+    const keyguardDump = await runAdb(adb, req.serial, ['shell', 'dumpsys', 'window'], 8_000).catch(() => '');
+    if (/mDreamingLockscreen=true|isKeyguardShowing=true|mShowingLockscreen=true/i.test(keyguardDump)) {
+      logStep('🔓 ตรวจพบหน้าจอล็อก — กำลังปลุกและปัดเปิดหน้าจอ...');
+      await runAdb(adb, req.serial, [
+        'shell',
+        'input',
+        'swipe',
+        String(Math.round(screen.w * 0.5)),
+        String(Math.round(screen.h * 0.82)),
+        String(Math.round(screen.w * 0.5)),
+        String(Math.round(screen.h * 0.25)),
+        '250',
+      ]).catch(() => {});
+      await sleep(900);
+    }
     await runAdb(adb, req.serial, ['shell', 'rm', '-rf', '/sdcard/DCIM/SellClip']).catch(() => {});
     await runAdb(adb, req.serial, [
       'shell',
@@ -784,6 +801,11 @@ export async function publishShopeeVideoViaAdb(
     }
 
     // 3. Bring Shopee TH to foreground & navigate cleanly to SSZMediaActivity (Gallery Picker)
+    if (req.resetAppFirst) {
+      logStep('🔄 รีสตาร์ทแอป Shopee ใหม่เพื่อให้หลุดจากหน้าค้าง/Popup...');
+      await runAdb(adb, req.serial, ['shell', 'am', 'force-stop', 'com.shopee.th']).catch(() => {});
+      await sleep(1200);
+    }
     logStep('🛍️ เปิดแอป Shopee บนมือถือ...');
     await runAdb(adb, req.serial, [
       'shell',
@@ -794,7 +816,7 @@ export async function publishShopeeVideoViaAdb(
       'android.intent.category.LAUNCHER',
       '1',
     ]);
-    await sleep(2800);
+    await sleep(req.resetAppFirst ? 4200 : 2800);
 
     const findPostVideoBtn = (nodes: UiNode[]) =>
       nodes.find((n) =>
@@ -803,6 +825,8 @@ export async function publishShopeeVideoViaAdb(
 
     let inGalleryPicker = false;
     let emptySszCount = 0;
+    let emptyHomeCount = 0;
+    let homeMissCount = 0;
     for (let attempt = 0; attempt < 9 && !inGalleryPicker; attempt++) {
       const act = await getCurrentActivity(adb, req.serial);
 
@@ -924,11 +948,13 @@ export async function publishShopeeVideoViaAdb(
         continue;
       }
 
-      // Case B: Bottom tab "Live & Video" on Shopee Home
+      // Case B: Bottom tab "Live & Video" on Shopee Home (matches English, Thai, desc, and resource-id)
       const liveVideoTab = nodes.find(
         (n) =>
           n.cy > screen.h * 0.85 &&
-          /tab_bar_button_video_and_live|live\s*&\s*video/i.test(`${n.text} ${n.desc}`),
+          /tab_bar_button_video_and_live|tab_bar_.*video|live\s*&\s*video|live\s*&\s*วิดีโอ|ไลฟ์\s*&\s*วิดีโอ|ไลฟ์และวิดีโอ|^(วิดีโอ|video|live)$/i.test(
+            `${n.resId} ${n.text.trim()} ${n.desc.trim()}`,
+          ),
       );
       if (liveVideoTab) {
         logStep('🎬 แตะแท็บ Live & Video...');
@@ -941,12 +967,59 @@ export async function publishShopeeVideoViaAdb(
         continue;
       }
 
-      // Case C: Dismiss popup, recover cleanly to HomeActivity if stuck after an earlier post, or press Back
-      const closeBtn = nodes.find((n) => /^(ปิด|close|ข้าม|skip|ทีหลัง|later)$/i.test(n.text.trim()));
+      // Case C: Dismiss popup/overlay (check text, content-desc, and close resource-ids),
+      // fallback tap bottom-center "Live & Video" when HomeActivity blocks uiautomator (e.g. autoplay banner),
+      // and force-restart Shopee if still stuck!
+      const closeBtn = nodes.find((n) => {
+        if (n.cy > screen.h * 0.92) return false;
+        const label = `${n.text.trim()} ${n.desc.trim()}`.trim();
+        return (
+          /^(ปิด|close|ข้าม|skip|ทีหลัง|ไว้ทีหลัง|later|not now|×|✕|x)$/i.test(n.text.trim()) ||
+          /^(ปิด|close|dismiss|ข้าม|skip)$/i.test(n.desc.trim()) ||
+          (/(?:^|\/|_)(?:iv_close|btn_close|dialog_close|popup_close|close_btn|close_button|ic_close)$/i.test(n.resId) &&
+            n.x2 - n.x1 < screen.w * 0.25 &&
+            n.y2 - n.y1 < screen.h * 0.12 &&
+            label.length < 16)
+        );
+      });
       if (closeBtn) {
+        logStep(`✖️ ปิดป๊อปอัปบนหน้า Shopee (${closeBtn.text.trim() || closeBtn.desc.trim() || 'close'})...`);
         await safeTap(adb, req.serial, closeBtn.cx, closeBtn.cy);
         await sleep(1200);
+      } else if (/HomeActivity/i.test(act)) {
+        if (nodes.length === 0) emptyHomeCount++;
+        homeMissCount++;
+        if (emptyHomeCount === 1 || homeMissCount === 2) {
+          logStep(
+            nodes.length === 0
+              ? '🎬 หน้าหลัก Shopee ไม่ตอบสนอง UI dump (อาจมีแบนเนอร์/วิดีโอเล่นเอง) — ลองแตะแท็บ Live & Video กลางจอล่างโดยตรง...'
+              : '🎬 ไม่พบแท็บ Live & Video จากข้อความ — ลองแตะตำแหน่งแท็บกลางจอล่างโดยตรง...',
+          );
+          await safeTap(adb, req.serial, screen.w * 0.5, screen.h * 0.935);
+          await sleep(2500);
+          logStep('🎥 แตะไอคอนสร้างวิดีโอมุมขวาบน (Live & Video)...');
+          await safeTap(adb, req.serial, screen.w * 0.932, screen.h * 0.068);
+          await sleep(2400);
+        } else if (attempt === 4 || attempt === 7) {
+          logStep('🔄 รีสตาร์ทแอป Shopee สดใหม่ (หลุดจากหน้าหลักค้าง/Popup)...');
+          await runAdb(adb, req.serial, ['shell', 'am', 'force-stop', 'com.shopee.th']).catch(() => {});
+          await sleep(1200);
+          await runAdb(adb, req.serial, [
+            'shell',
+            'monkey',
+            '-p',
+            'com.shopee.th',
+            '-c',
+            'android.intent.category.LAUNCHER',
+            '1',
+          ]).catch(() => {});
+          await sleep(4200);
+        } else {
+          await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', 'KEYCODE_BACK']).catch(() => {});
+          await sleep(1500);
+        }
       } else if (attempt === 3 || attempt === 6) {
+        logStep('🔄 กลับหน้าหลัก Shopee เพื่อเริ่มเข้าเมนูวิดีโอใหม่...');
         await runAdb(adb, req.serial, [
           'shell',
           'am',
@@ -956,7 +1029,7 @@ export async function publishShopeeVideoViaAdb(
           '-n',
           'com.shopee.th/com.shopee.app.biz.home.ui.home.HomeActivity',
         ]).catch(() => {});
-        await sleep(2200);
+        await sleep(2400);
       } else {
         await runAdb(adb, req.serial, ['shell', 'input', 'keyevent', 'KEYCODE_BACK']).catch(() => {});
         await sleep(1500);

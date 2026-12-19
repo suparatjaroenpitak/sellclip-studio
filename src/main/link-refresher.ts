@@ -236,9 +236,16 @@ async function inspectShopeeOfferPageOnWindow(
             const explicitOutOfStock = /สินค้าหมด|หมดสต็อก|out of stock|sold out|สินค้าถูกลบ|ไม่พบสินค้า|สินค้าไม่พร้อมจำหน่าย|รายการนี้ถูกลบ|no longer available|product unavailable/i.test(section);
             const blankOffer = livePrice === 0 && hasDashPrice && (hasDashTitle || hasEmptyComm);
             const prodAnchor = Array.from(document.querySelectorAll('a[href]')).find((a) =>
-              /shopee\\.co\\.th\\/product\\/[1-9]\\d{3,14}\\/\\d{7,19}/i.test(a.href || ''),
+              /shopee\\.co\\.th\\/(?:product|opaanlp)\\/[1-9]\\d{3,14}\\/\\d{7,19}|shopee\\.co\\.th\\/[^?#]*-i\\.[1-9]\\d{3,14}\\.\\d{7,19}/i.test(a.href || ''),
             );
-            const viewProductHref = prodAnchor ? (prodAnchor.href || '').split('?')[0] : '';
+            let viewProductHref = '';
+            if (prodAnchor) {
+              const rawHref = (prodAnchor.href || '').split('?')[0];
+              const mPath = rawHref.match(/shopee\\.co\\.th\\/(?:product|opaanlp)\\/([1-9]\\d{3,14})\\/(\\d{7,19})/i);
+              const mSlug = rawHref.match(/-i\\.([1-9]\\d{3,14})\\.(\\d{7,19})/);
+              if (mPath) viewProductHref = 'https://shopee.co.th/product/' + mPath[1] + '/' + mPath[2];
+              else if (mSlug) viewProductHref = 'https://shopee.co.th/product/' + mSlug[1] + '/' + mSlug[2];
+            }
             // Harvest main product photo (largest susercontent.com / cf.shopee image inside the offer header, excluding logos/avatars/icons)
             let productImageUrl = '';
             let bestArea = 0;
@@ -832,8 +839,6 @@ async function runSilentShopeeAffiliateRefresh(
           const freshUrl = mintedLinks[k];
           if (freshUrl && freshUrl !== chunk[k].product.affiliateUrl) {
             refreshedByProductId.set(chunk[k].product.id, { affiliateUrl: freshUrl });
-          } else if (freshUrl) {
-            refreshedByProductId.set(chunk[k].product.id, { affiliateUrl: freshUrl });
           }
         }
       }
@@ -1023,6 +1028,18 @@ export async function refreshAffiliateLinks(
       const noImgA = !a.images || a.images.length === 0 || !a.images[0] ? 0 : 1;
       const noImgB = !b.images || b.images.length === 0 || !b.images[0] ? 0 : 1;
       if (noImgA !== noImgB) return noImgA - noImgB;
+      // Priority 0.75: Broken Shopee portal or synthetic product/0/ links (must heal into real shopId + s.shopee.co.th!)
+      const brokenA =
+        a.sourcePlatform === 'shopee' &&
+        /affiliate\.shopee\.co\.th|shopee\.co\.th\/(?:product|opaanlp)\/0\//i.test(a.affiliateUrl || '')
+          ? 0
+          : 1;
+      const brokenB =
+        b.sourcePlatform === 'shopee' &&
+        /affiliate\.shopee\.co\.th|shopee\.co\.th\/(?:product|opaanlp)\/0\//i.test(b.affiliateUrl || '')
+          ? 0
+          : 1;
+      if (brokenA !== brokenB) return brokenA - brokenB;
       // Priority 1: Fair round-robin by oldest linkUpdatedAt (so 100% of the library gets stock-checked, never starving later products!)
       const ta = a.linkUpdatedAt ? new Date(a.linkUpdatedAt).getTime() : 0;
       const tb = b.linkUpdatedAt ? new Date(b.linkUpdatedAt).getTime() : 0;
@@ -1190,17 +1207,25 @@ export async function refreshAffiliateLinks(
       }
 
       // Stamp linkUpdatedAt ONLY when actually stock-verified (for Shopee when logged in) or probed (for non-Shopee)
-      // so unchecked Shopee items stay at the front of the round-robin queue for the next cycle!
+      // AND never mark unresolved product/0/ or affiliate.shopee.co.th portal URLs as healthy 'ok'!
+      const stillBrokenShopee =
+        prod.sourcePlatform === 'shopee' &&
+        /affiliate\.shopee\.co\.th|shopee\.co\.th\/(?:product|opaanlp)\/0\//i.test(prod.affiliateUrl || '');
       const verifiedThisCycle =
         prod.sourcePlatform === 'shopee' && loggedInShopee
           ? stockCheckedIds.has(prod.id) || Boolean(fresh?.affiliateUrl)
           : Boolean(check || fresh);
 
+      if (changed) {
+        updatedProducts++;
+        prod.updatedAt = now;
+      }
       if (verifiedThisCycle) {
         prod.linkUpdatedAt = now;
-        prod.linkStatus = 'ok';
+        prod.linkStatus = stillBrokenShopee ? 'unknown' : 'ok';
         prod.updatedAt = now;
-        if (changed || fresh?.affiliateUrl) updatedProducts++;
+      } else if (stillBrokenShopee && prod.linkStatus === 'ok') {
+        prod.linkStatus = 'unknown';
       }
     }
 
