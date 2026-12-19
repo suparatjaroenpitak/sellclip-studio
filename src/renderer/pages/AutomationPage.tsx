@@ -139,8 +139,16 @@ export const AutomationPage: React.FC = () => {
     return () => window.clearInterval(t);
   }, [state?.running, refresh]);
 
+  const categoryCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    (db?.products || []).forEach((p) => {
+      if (p.category) counts.set(p.category, (counts.get(p.category) || 0) + 1);
+    });
+    return counts;
+  }, [db]);
+
   const categories = useMemo(() => {
-    const set = new Set<string>(['ALL']);
+    const set = new Set<string>(['ALL', 'Game', 'Accessories']);
     (db?.products || []).forEach((p) => {
       if (p.category) set.add(p.category);
     });
@@ -674,7 +682,9 @@ export const AutomationPage: React.FC = () => {
             >
               {categories.map((c) => (
                 <option key={c} value={c}>
-                  {c === 'ALL' ? 'ทุกหมวดหมู่' : c}
+                  {c === 'ALL'
+                    ? `ทุกหมวดหมู่ (${db.products.length})`
+                    : `${c} (${categoryCounts.get(c) || 0})`}
                 </option>
               ))}
             </Select>
