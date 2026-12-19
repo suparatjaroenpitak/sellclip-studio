@@ -1541,7 +1541,7 @@ export async function publishShopeeVideoViaAdb(
                   importedNodes.some((n) => /฿|ค่าคอม|ขายแล้ว/i.test(n.text));
                 if (hasProduct) break;
                 const errNode = importedNodes.find((n) =>
-                  /ลิงก์ไม่ถูกต้อง|ไม่พบสินค้า|สินค้าหมด|ไม่รองรับ|ไม่มีค่าคอม|ไม่สามารถเพิ่ม|ไม่สามารถนำเข้า|invalid|not eligible|out of stock|ไม่มีสินค้า/i.test(
+                  /ลิงก์ไม่ถูกต้อง|ไม่พบสินค้า|สินค้าหมด|ไม่รองรับ|ไม่มีค่าคอม|ไม่สามารถเพิ่ม|ไม่สามารถนำเข้า|ไม่เข้าร่วม|ไม่ได้เข้าร่วม|ไม่ร่วมรายการ|ไม่ได้รับสิทธิ์|ถูกเว้น|ถูกระงับ|สินค้านี้ถูกปิด|หมดอายุ|หยุดแคมเปญ|invalid|not eligible|ineligible|out of stock|not available|no longer available|cannot import|restricted|excluded|ไม่มีสินค้า/i.test(
                     n.text,
                   ),
                 );
@@ -1630,7 +1630,10 @@ export async function publishShopeeVideoViaAdb(
             }
           } else {
             const detail = shopeeRejectReason ? ` (${shopeeRejectReason})` : '';
-            const tag = verifiedImportAttempts >= 2 ? ' [UNAVAILABLE_ON_SHOPEE]' : '';
+            const explicitUnavailable = /ไม่มีสินค้า|ไม่พบสินค้า|สินค้าหมด|ไม่รองรับ|ไม่มีค่าคอม|ไม่เข้าร่วม|ไม่ได้เข้าร่วม|ถูกเว้น|ถูกระงับ|หมดอายุ|หยุดแคมเปญ|not eligible|ineligible|out of stock|not available|no longer available|restricted|excluded/i.test(
+              shopeeRejectReason,
+            );
+            const tag = verifiedImportAttempts >= 2 || explicitUnavailable ? ' [UNAVAILABLE_ON_SHOPEE]' : '';
             affiliateFailReason = `Shopee ไม่พบ/นำเข้าสินค้าจากลิงก์ ${activeUrlForLog} ไม่สำเร็จหลังลอง 2 รอบ${detail}${tag}`;
           }
         } else {

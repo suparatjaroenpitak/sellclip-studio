@@ -233,8 +233,8 @@ async function inspectShopeeOfferPageOnWindow(
             const hasDashPrice = /฿\\s*-/.test(section);
             const hasDashTitle = /(?:รายละเอียดข้อเสนอสินค้า|Product Offer Details)\\s*-\\s*(?:ดูสินค้า|View Product)/i.test(section);
             const hasEmptyComm = /โซเชียลมีเดีย\\s*--\\s*--|Social Media\\s*--\\s*--/i.test(section);
-            const explicitOutOfStock = /สินค้าหมด|หมดสต็อก|out of stock|sold out|สินค้าถูกลบ|ไม่พบสินค้า|สินค้าไม่พร้อมจำหน่าย|รายการนี้ถูกลบ|no longer available|product unavailable/i.test(section);
-            const blankOffer = livePrice === 0 && hasDashPrice && (hasDashTitle || hasEmptyComm);
+            const explicitOutOfStock = /สินค้าหมด|หมดสต็อก|out of stock|sold out|สินค้าถูกลบ|ไม่พบสินค้า|สินค้าไม่พร้อมจำหน่าย|รายการนี้ถูกลบ|no longer available|product unavailable|ไม่เข้าร่วม|ไม่ได้เข้าร่วม|ไม่ร่วมรายการ|ถูกเว้น|ถูกระงับ|หยุดแคมเปญ|หมดอายุ|ไม่สามารถรับลิงก์|ineligible|campaign ended|suspended/i.test(section);
+            const blankOffer = livePrice === 0 && (hasDashPrice || hasEmptyComm) && (hasDashTitle || hasEmptyComm);
             const prodAnchor = Array.from(document.querySelectorAll('a[href]')).find((a) =>
               /shopee\\.co\\.th\\/(?:product|opaanlp)\\/[1-9]\\d{3,14}\\/\\d{7,19}|shopee\\.co\\.th\\/[^?#]*-i\\.[1-9]\\d{3,14}\\.\\d{7,19}/i.test(a.href || ''),
             );
@@ -948,7 +948,7 @@ async function runSilentShopeeAffiliateRefresh(
         if (a.needsLinkHeal !== b.needsLinkHeal) return a.needsLinkHeal ? -1 : 1;
         return 0;
       })
-      .slice(0, 20);
+      .slice(0, 30);
     for (const target of stockCandidates) {
       if (win.isDestroyed()) break;
       const inspected = await inspectShopeeOfferPageOnWindow(win, target.itemId, target.needsLinkHeal);
@@ -1089,7 +1089,7 @@ export async function refreshAffiliateLinks(
       reason?: string;
     }
   >();
-  const toCheck = allWithLinks.slice(0, 25);
+  const toCheck = allWithLinks.slice(0, 40);
 
   for (let i = 0; i < toCheck.length; i += 5) {
     const chunk = toCheck.slice(i, i + 5);

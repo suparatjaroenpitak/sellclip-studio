@@ -2584,7 +2584,7 @@ export class StudioRpcRouter {
           );
         }
         const autoSubmit = p.autoSubmit !== false;
-        const maxPostRetries = autoSubmit ? 10 : 0;
+        const maxPostRetries = autoSubmit ? 2 : 0;
         const maxAttempts = 1 + maxPostRetries;
         let lastRes: PostItem | undefined;
         let lastFailTxt = '';
@@ -2605,13 +2605,13 @@ export class StudioRpcRouter {
           const failTxt = lastRes?.resultNote || '';
           lastFailTxt = failTxt;
           if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว|ตรวจสอบแล้วไม่พบแพ็กเกจ/.test(failTxt)) break;
-          if (attempt >= 2 && /\[UNAVAILABLE_ON_SHOPEE\]/.test(failTxt)) {
-            this.removeOutOfStockProduct(post.productId, 'สินค้าหมดสต็อก/ไม่พร้อมจำหน่ายบน Shopee Video');
+          if (/\[UNAVAILABLE_ON_SHOPEE\]/.test(failTxt)) {
+            this.removeOutOfStockProduct(post.productId, 'สินค้าหมดสต็อก/ถูกเว้นหรือนำเข้าไม่ได้บน Shopee Video');
             break;
           }
           if (attempt < maxAttempts) {
             const retryIdx = attempt;
-            const waitSec = retryIdx >= 5 ? 10 : 6;
+            const waitSec = 6;
             this.store.update((d) => {
               const target = d.posts.find((x) => x.id === id);
               if (target) {
@@ -3251,7 +3251,7 @@ export class StudioRpcRouter {
         this.postQueue.statusMessage = `🚀 กำลังทยอยโพสต์คิว ${stepNum}/${this.postQueue.total}: ${post.title}`;
         this.emitQueue();
 
-        const maxPostRetries = 10;
+        const maxPostRetries = 2;
         const maxPostAttempts = 1 + maxPostRetries;
         let publishedOk = false;
         let lastQFailTxt = '';
@@ -3283,12 +3283,12 @@ export class StudioRpcRouter {
           if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว|ตรวจสอบแล้วไม่พบแพ็กเกจ/.test(qFailTxt)) {
             break;
           }
-          if (postTry >= 2 && /\[UNAVAILABLE_ON_SHOPEE\]/.test(qFailTxt)) {
-            this.removeOutOfStockProduct(post.productId, 'สินค้าหมดสต็อก/ไม่พร้อมจำหน่ายบน Shopee Video (คิวโพสต์)');
+          if (/\[UNAVAILABLE_ON_SHOPEE\]/.test(qFailTxt)) {
+            this.removeOutOfStockProduct(post.productId, 'สินค้าหมดสต็อก/ถูกเว้นหรือนำเข้าไม่ได้บน Shopee Video (คิวโพสต์)');
             break;
           }
           if (postTry < maxPostAttempts && !this.postQueue.cancelRequested) {
-            const waitSec = postTry >= 5 ? 10 : 6;
+            const waitSec = 6;
             for (let s = waitSec; s > 0 && !this.postQueue.cancelRequested; s--) {
               this.postQueue.statusMessage = `⏳ โพสต์ยังไม่สำเร็จ — พัก ${s} วิ ก่อนลองซ้ำครั้งที่ ${postTry}/${maxPostRetries}: ${post.title}`;
               this.emitQueue();
@@ -3430,7 +3430,8 @@ export class StudioRpcRouter {
       const withAff = pool.filter(
         (pr) =>
           Boolean(pr.affiliateUrl?.trim()) &&
-          !/affiliate\.shopee\.co\.th\/offer\/product_offer/i.test(pr.affiliateUrl),
+          !/affiliate\.shopee\.co\.th\/offer\/product_offer/i.test(pr.affiliateUrl) &&
+          !/shopee\.co\.th\/(?:product|opaanlp)\/0\//i.test(pr.affiliateUrl),
       );
       if (withShortAff.length >= Math.min(cfg.clipsPerRun, 3)) pool = withShortAff;
       else if (withAff.length > 0) pool = withAff;
@@ -3663,7 +3664,7 @@ export class StudioRpcRouter {
           this.automationState.phase = 'posting';
           let postPublished = false;
           let lastPostNote = '';
-          const maxPostRetries = 10;
+          const maxPostRetries = 2;
           const maxPostAttempts = 1 + maxPostRetries;
 
           for (let postTry = 1; postTry <= maxPostAttempts; postTry++) {
@@ -3705,20 +3706,20 @@ export class StudioRpcRouter {
             }
             lastPostNote = pubRes?.resultNote || publishThrewErr || 'ไม่ทราบสาเหตุ';
             if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว|ตรวจสอบแล้วไม่พบแพ็กเกจ/.test(lastPostNote)) break;
-            if (postTry >= 2 && /\[UNAVAILABLE_ON_SHOPEE\]/.test(lastPostNote)) {
+            if (/\[UNAVAILABLE_ON_SHOPEE\]/.test(lastPostNote)) {
               const removedLabel = this.removeOutOfStockProduct(
                 freshProd.id,
-                'สินค้าหมดสต็อก/ไม่พร้อมจำหน่ายบน Shopee Video (Automation)',
+                'สินค้าหมดสต็อก/ถูกเว้นหรือนำเข้าไม่ได้บน Shopee Video (Automation)',
               );
               this.pushAutomationLog(
-                `🗑️ [${i + 1}/${pickedProducts.length}] ลบสินค้าหมดสต็อกออกจากคลังอัตโนมัติแล้ว${removedLabel ? ` (${removedLabel})` : ''} — ข้ามไปสินค้าถัดไป`,
+                `🗑️ [${i + 1}/${pickedProducts.length}] ลบสินค้าหมดสต็อก/นำเข้าไม่ได้ออกจากคลังอัตโนมัติแล้ว${removedLabel ? ` (${removedLabel})` : ''} — ข้ามไปสินค้าถัดไป`,
               );
               break;
             }
 
             if (postTry < maxPostAttempts && !this.automationState.stopRequested) {
               const retryNum = postTry;
-              const waitSec = retryNum >= 5 ? 10 : 6;
+              const waitSec = 6;
               this.pushAutomationLog(
                 `⚠️ [${i + 1}/${pickedProducts.length}] โพสต์ไม่สำเร็จ (${lastPostNote}) — พัก ${waitSec} วิ แล้วลองซ้ำครั้งที่ ${retryNum}/${maxPostRetries}...`,
               );
