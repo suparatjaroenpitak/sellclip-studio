@@ -27,7 +27,7 @@ import type {
 } from '@shared/types';
 import { isElectronEnv, rpc, subscribeEvents } from '@renderer/lib/api';
 import { useStudio } from '@renderer/lib/store';
-import { Badge, Button, Card, FieldLabel, Input, PageHeader, Select } from '@renderer/components/ui';
+import { Badge, Button, Card, FieldLabel, Input, PageHeader, Select, Textarea } from '@renderer/components/ui';
 
 const PLATFORM_CARDS: Array<{
   id: PostPlatform;
@@ -95,6 +95,12 @@ export const AutomationPage: React.FC = () => {
   const [state, setState] = useState<AutomationState | null>(null);
   const [newTimeInput, setNewTimeInput] = useState('20:00');
   const [saving, setSaving] = useState(false);
+  const [savingStyleTpl, setSavingStyleTpl] = useState(false);
+  const [tplShowText, setTplShowText] = useState(true);
+  const [tplDisplayText, setTplDisplayText] = useState('');
+  const [tplImagePrompt, setTplImagePrompt] = useState('');
+  const [tplVideoPrompt, setTplVideoPrompt] = useState('');
+  const [tplAudioMode, setTplAudioMode] = useState<'talking' | 'voiceover' | 'silent'>('talking');
   const [adbInfo, setAdbInfo] = useState<{
     available: boolean;
     devices: Array<{ serial: string; state: string; model: string }>;
@@ -146,6 +152,51 @@ export const AutomationPage: React.FC = () => {
     });
     return counts;
   }, [db]);
+
+  const selectedStyle = useMemo(
+    () =>
+      config?.styleMode === 'pick' && config.styleId
+        ? db?.styles.find((st) => st.id === config.styleId) || null
+        : null,
+    [config?.styleMode, config?.styleId, db?.styles],
+  );
+
+  useEffect(() => {
+    if (!selectedStyle) return;
+    setTplShowText(selectedStyle.showDisplayText !== false);
+    setTplDisplayText(selectedStyle.displayTextTemplate || '{{product}} • คุ้มเกินราคา');
+    setTplImagePrompt(selectedStyle.imagePromptTemplate || '');
+    setTplVideoPrompt(selectedStyle.promptTemplate || '');
+    setTplAudioMode(selectedStyle.audioMode || 'talking');
+  }, [selectedStyle?.id]);
+
+  const handleSaveStyleTemplate = async () => {
+    if (!selectedStyle) return;
+    setSavingStyleTpl(true);
+    try {
+      await rpc('styles.update', {
+        id: selectedStyle.id,
+        showDisplayText: tplShowText,
+        displayTextTemplate: tplDisplayText.trim(),
+        imagePromptTemplate: tplImagePrompt.trim(),
+        promptTemplate: tplVideoPrompt.trim(),
+        audioMode: tplAudioMode,
+      });
+      await refresh();
+      notify(`บันทึก Template Prompt ของสไตล์ "${selectedStyle.nameTh}" แล้ว!`, 'ok');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setSavingStyleTpl(false);
+    }
+  };
+
+  const quickMetaStyleIds = [
+    'st-meta-headline-cta',
+    'st-meta-3sec-hook-list',
+    'st-meta-compare-value',
+    'st-meta-gaming-showcase',
+  ];
 
   const categories = useMemo(() => {
     const set = new Set<string>(['ALL', 'Game', 'Accessories']);
@@ -806,6 +857,146 @@ export const AutomationPage: React.FC = () => {
               <option value="120">2 นาที</option>
             </Select>
           </div>
+        </div>
+
+        {/* Style Prompt Template Panel for Meta.ai */}
+        <div className="mt-4 rounded-2xl border border-teal-500/30 bg-[var(--studio-surface-2)]/60 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-bold">
+                📝 Template Prompt สำหรับสร้างวิดีโอพร้อม Meta.ai{' '}
+                {selectedStyle ? (
+                  <span className="text-teal-600 dark:text-teal-400">
+                    — {selectedStyle.emoji} {selectedStyle.nameTh}
+                  </span>
+                ) : (
+                  <span className="text-[var(--studio-muted)]">
+                    — โหมดสุ่มอัตโนมัติ ({db.styles.filter((s) => s.showDisplayText !== false).length}/{db.styles.length} สไตล์มีข้อความหัวข้อ)
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-[11px] text-[var(--studio-muted)]">
+                เลือกเทมเพลตพร้อมข้อความ + โครงสร้างฉาก + เสียงพูดให้ Meta.ai คิดอัตโนมัติ (ข้อความหัวข้อไทยซ้อนด้วย FFmpeg ให้คมชัดไม่เพี้ยน)
+              </p>
+            </div>
+            <Button size="sm" variant="secondary" onClick={() => navigate('/styles')}>
+              จัดการสไตล์ทั้งหมด
+            </Button>
+          </div>
+
+          <div className="mt-3 flex flex-wrap gap-1.5">
+            {quickMetaStyleIds
+              .map((sid) => db.styles.find((st) => st.id === sid))
+              .filter((st): st is NonNullable<typeof st> => Boolean(st))
+              .map((st) => {
+                const isActive = config.styleMode === 'pick' && config.styleId === st.id;
+                return (
+                  <button
+                    key={st.id}
+                    type="button"
+                    onClick={() => void persistPatch({ styleMode: 'pick', styleId: st.id })}
+                    className={`rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold transition cursor-pointer ${
+                      isActive
+                        ? 'border-teal-500 bg-teal-500/15 text-teal-700 dark:text-teal-300'
+                        : 'border-[var(--studio-border)] bg-[var(--studio-surface)] hover:border-teal-500/50'
+                    }`}
+                  >
+                    {st.emoji} {st.nameTh}
+                  </button>
+                );
+              })}
+            <button
+              type="button"
+              onClick={() => void persistPatch({ styleMode: 'random', styleId: null })}
+              className={`rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold transition cursor-pointer ${
+                config.styleMode === 'random'
+                  ? 'border-teal-500 bg-teal-500/15 text-teal-700 dark:text-teal-300'
+                  : 'border-[var(--studio-border)] bg-[var(--studio-surface)] hover:border-teal-500/50'
+              }`}
+            >
+              🎲 สุ่มสไตล์เอง
+            </button>
+          </div>
+
+          {selectedStyle && (
+            <div className="mt-3 space-y-3 border-t border-[var(--studio-border)] pt-3">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-12">
+                <div className="md:col-span-6">
+                  <FieldLabel>ข้อความหัวข้อบนคลิป (Display Text Template)</FieldLabel>
+                  <Input
+                    value={tplDisplayText}
+                    onChange={(e) => setTplDisplayText(e.target.value)}
+                    placeholder="เช่น {{product}} • คุ้มเกินราคา"
+                    className="text-xs"
+                  />
+                </div>
+                <div className="md:col-span-3">
+                  <FieldLabel>รูปแบบเสียงพูด (Meta.ai)</FieldLabel>
+                  <Select
+                    value={tplAudioMode}
+                    onChange={(e) => setTplAudioMode(e.target.value as 'talking' | 'voiceover' | 'silent')}
+                    className="text-xs"
+                  >
+                    <option value="talking">🗣️ ให้ Meta.ai พูดไทยเอง</option>
+                    <option value="voiceover">🎙️ เสียงพากย์อัตโนมัติ</option>
+                    <option value="silent">🤫 ไร้เสียงพูด (ASMR)</option>
+                  </Select>
+                </div>
+                <div className="flex items-end md:col-span-3">
+                  <label className="inline-flex h-9 cursor-pointer items-center gap-2 text-xs font-medium">
+                    <input
+                      type="checkbox"
+                      checked={tplShowText}
+                      onChange={(e) => setTplShowText(e.target.checked)}
+                      className="accent-teal-600"
+                    />
+                    <span>แสดงข้อความหัวข้อบนคลิป</span>
+                  </label>
+                </div>
+              </div>
+
+              <div>
+                <FieldLabel>Prompt Template สร้างภาพ (Image Prompt)</FieldLabel>
+                <Textarea
+                  rows={2}
+                  value={tplImagePrompt}
+                  onChange={(e) => setTplImagePrompt(e.target.value)}
+                  placeholder="ใช้ตัวแปร {{product}}, {{scene_scale}}, {{presenter}}, {{aspect_ratio}}"
+                  className="font-mono text-[11px]"
+                />
+              </div>
+
+              <div>
+                <FieldLabel>Prompt Template สร้างวิดีโอ (Video Prompt สำหรับ Meta.ai)</FieldLabel>
+                <Textarea
+                  rows={3}
+                  value={tplVideoPrompt}
+                  onChange={(e) => setTplVideoPrompt(e.target.value)}
+                  placeholder="ใช้ตัวแปร {{product}}, {{selling_point}}, {{display_text}}, {{speech_cue}}, {{camera_motion}}, {{duration}}, {{aspect_ratio}}"
+                  className="font-mono text-[11px]"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[10px] text-[var(--studio-muted)]">
+                  ตัวแปรที่ใช้ได้: <code>{'{{product}}'}</code> <code>{'{{selling_point}}'}</code>{' '}
+                  <code>{'{{display_text}}'}</code> <code>{'{{presenter}}'}</code>{' '}
+                  <code>{'{{scene_scale}}'}</code> <code>{'{{speech_cue}}'}</code>{' '}
+                  <code>{'{{camera_motion}}'}</code> <code>{'{{duration}}'}</code>{' '}
+                  <code>{'{{aspect_ratio}}'}</code>
+                </div>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={savingStyleTpl}
+                  onClick={() => void handleSaveStyleTemplate()}
+                >
+                  {savingStyleTpl ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                  บันทึก Template ลงสไตล์นี้
+                </Button>
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="mt-4 flex flex-wrap gap-x-5 gap-y-2 border-t border-[var(--studio-border)] pt-3 text-xs">

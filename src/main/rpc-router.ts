@@ -1399,6 +1399,27 @@ export class StudioRpcRouter {
         return st;
       }
 
+      case 'styles.update': {
+        const id = String(p.id || '');
+        let updated: StylePreset | null = null;
+        this.store.update((d) => {
+          const st = d.styles.find((x) => x.id === id);
+          if (!st) return;
+          if (typeof p.name === 'string' && p.name.trim()) st.name = p.name.trim();
+          if (typeof p.nameTh === 'string' && p.nameTh.trim()) st.nameTh = p.nameTh.trim();
+          if (typeof p.description === 'string') st.description = p.description;
+          if (typeof p.displayTextTemplate === 'string') st.displayTextTemplate = p.displayTextTemplate;
+          if (p.showDisplayText !== undefined) st.showDisplayText = Boolean(p.showDisplayText);
+          if (typeof p.imagePromptTemplate === 'string') st.imagePromptTemplate = p.imagePromptTemplate;
+          if (typeof p.promptTemplate === 'string') st.promptTemplate = p.promptTemplate;
+          if (p.audioMode === 'talking' || p.audioMode === 'voiceover' || p.audioMode === 'silent') {
+            st.audioMode = p.audioMode;
+          }
+          updated = st;
+        });
+        return updated;
+      }
+
       case 'styles.toggleFavorite': {
         const id = String(p.id);
         this.store.update((d) => {
@@ -3591,6 +3612,15 @@ export class StudioRpcRouter {
         const suitableStyles = latestDb.styles.filter((st) => {
           // Never assign fashion try-on mirror style to non-fashion products (e.g. treadmill, gold bar, food!)
           if (st.category === 'fashion' && prodDomain !== 'fashion_sportswear') return false;
+          // Keep gaming desk showcase focused on Game, Accessories, or IT/electronics products during random pick
+          if (
+            st.id === 'st-meta-gaming-showcase' &&
+            prod.category !== 'Game' &&
+            prod.category !== 'Accessories' &&
+            prod.category !== 'อุปกรณ์อิเล็กทรอนิกส์และไอที'
+          ) {
+            return false;
+          }
           return true;
         });
         const stylePool = suitableStyles.length > 0 ? suitableStyles : latestDb.styles;

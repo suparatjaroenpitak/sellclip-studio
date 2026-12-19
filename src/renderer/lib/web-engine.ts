@@ -1183,6 +1183,24 @@ export async function dispatchWebRpc(method: string, rawParams: unknown = {}): P
       return st;
     }
 
+    case 'styles.update': {
+      const st = db.styles.find((x) => x.id === p.id);
+      if (st) {
+        if (typeof p.name === 'string' && p.name.trim()) st.name = p.name.trim();
+        if (typeof p.nameTh === 'string' && p.nameTh.trim()) st.nameTh = p.nameTh.trim();
+        if (typeof p.description === 'string') st.description = p.description;
+        if (typeof p.displayTextTemplate === 'string') st.displayTextTemplate = p.displayTextTemplate;
+        if (p.showDisplayText !== undefined) st.showDisplayText = Boolean(p.showDisplayText);
+        if (typeof p.imagePromptTemplate === 'string') st.imagePromptTemplate = p.imagePromptTemplate;
+        if (typeof p.promptTemplate === 'string') st.promptTemplate = p.promptTemplate;
+        if (p.audioMode === 'talking' || p.audioMode === 'voiceover' || p.audioMode === 'silent') {
+          st.audioMode = p.audioMode;
+        }
+        saveDb(db);
+      }
+      return st || null;
+    }
+
     case 'styles.toggleFavorite': {
       const st = db.styles.find((x) => x.id === p.id);
       if (st) st.favorite = !st.favorite;
