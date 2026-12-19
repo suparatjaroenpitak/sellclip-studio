@@ -286,6 +286,22 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
     return '';
   }
 
+  function urlQuality(u) {
+    const s = String(u || '').trim();
+    if (!s) return 0;
+    if (/^https?:\\/\\/(?:s\\.shopee\\.co\\.th|shp\\.ee|vt\\.tiktok\\.com)\\//i.test(s)) return 3;
+    if (/shopee\\.co\\.th\\/(?:product|opaanlp)\\/[1-9]\\d{3,14}\\//i.test(s) || /-i\\.[1-9]\\d{3,14}\\.\\d+/i.test(s)) return 2;
+    if (/shopee\\.co\\.th\\/(?:product|opaanlp)\\/0\\//i.test(s)) return 1;
+    if (/affiliate\\.shopee\\.co\\.th\\/(?:universal-link\\/)?offer\\//i.test(s)) return 0;
+    return /^https?:\\/\\//i.test(s) ? 2 : 0;
+  }
+
+  function pickBetterUrl(existingUrl, incomingUrl) {
+    return urlQuality(incomingUrl) >= urlQuality(existingUrl)
+      ? (incomingUrl || existingUrl || '')
+      : (existingUrl || '');
+  }
+
   function upsertEntry(entry) {
     if (!entry || (!entry.name && !entry.itemId)) return;
     const img = resolveShopeeImg(entry.imageUrl);
@@ -310,7 +326,7 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
         ...prev,
         ...clean,
         imageUrl: clean.imageUrl || prev?.imageUrl || '',
-        affiliateUrl: clean.affiliateUrl || prev?.affiliateUrl || '',
+        affiliateUrl: pickBetterUrl(prev?.affiliateUrl || '', clean.affiliateUrl),
         name: clean.name || prev?.name || '',
       };
     }
@@ -325,7 +341,7 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
         ...clean,
         itemId: clean.itemId || prev.itemId,
         imageUrl: clean.imageUrl || prev.imageUrl,
-        affiliateUrl: clean.affiliateUrl || prev.affiliateUrl,
+        affiliateUrl: pickBetterUrl(prev.affiliateUrl, clean.affiliateUrl),
         price: clean.price || prev.price,
         commissionRate: clean.commissionRate || prev.commissionRate,
         monthlySales: clean.monthlySales || prev.monthlySales,
@@ -369,7 +385,16 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
       if (typeof commVal === 'string') commVal = Number(commVal.replace(/[^\\d.]/g, '')) || 0;
       if (commVal > 0 && commVal < 1) commVal = Math.round(commVal * 1000) / 10;
       const salesVal = Number(node.sales ?? node.sold ?? node.monthlySales ?? 0) || 0;
-      const shopVal = node.shopId ?? node.shop_id ?? node.sellerId ?? node.seller_id ?? '';
+      const shopVal =
+        node.shopId ??
+        node.shop_id ??
+        node.shopid ??
+        node.sellerId ??
+        node.seller_id ??
+        node.item_basic?.shopid ??
+        node.offer?.shopId ??
+        node.shop?.shopId ??
+        '';
       let linkVal = node.offerLink ?? node.shortLink ?? node.affiliateUrl ?? node.productLink ?? '';
       if (
         (!linkVal || /affiliate\\.shopee\\.co\\.th\\/(?:universal-link\\/)?offer\\//i.test(String(linkVal))) &&

@@ -37,9 +37,45 @@ export interface AdbDeviceDiagnostics {
   androidVersion: string;
   resolution: string;
   shopeeInstalled: boolean;
+  shopeeCheckOk?: boolean;
   tiktokInstalled: boolean;
   adbKeyboardInstalled: boolean;
   message: string;
+}
+
+async function checkAndroidPackageInstalled(
+  adbPath: string,
+  serial: string,
+  pkg: string,
+): Promise<{ installed: boolean; checkedOk: boolean }> {
+  let sawSuccessfulCommand = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const pOut = await runAdb(adbPath, serial, ['shell', 'pm', 'path', pkg], 10_000);
+      sawSuccessfulCommand = true;
+      if (pOut.includes('package:')) return { installed: true, checkedOk: true };
+    } catch {
+      // transient ADB/pm hiccup -> try alternate commands below
+    }
+    try {
+      const cOut = await runAdb(adbPath, serial, ['shell', 'cmd', 'package', 'path', pkg], 10_000);
+      sawSuccessfulCommand = true;
+      if (cOut.includes('package:')) return { installed: true, checkedOk: true };
+    } catch {
+      // try pm list packages
+    }
+    try {
+      const lOut = await runAdb(adbPath, serial, ['shell', 'pm', 'list', 'packages', '--user', '0', pkg], 10_000);
+      if (lOut.includes(`package:${pkg}`)) return { installed: true, checkedOk: true };
+      if (lOut.trim().length > 0 || sawSuccessfulCommand) {
+        sawSuccessfulCommand = true;
+      }
+    } catch {
+      // retry after brief pause
+    }
+    if (attempt < 2) await sleep(800);
+  }
+  return { installed: false, checkedOk: sawSuccessfulCommand };
 }
 
 export async function inspectAdbDevice(
@@ -54,16 +90,17 @@ export async function inspectAdbDevice(
       androidVersion: '',
       resolution: '',
       shopeeInstalled: false,
+      shopeeCheckOk: false,
       tiktokInstalled: false,
       adbKeyboardInstalled: false,
       message: 'ไม่พบคำสั่ง adb ในเครื่อง กรุณาติดตั้ง Android Platform Tools หรือระบุ path ในหน้าตั้งค่า',
     };
   }
   try {
-    const [ver, size, shopeePkg, tiktokPkg, allImes, adbKbPkg] = await Promise.all([
+    const [ver, size, shopeeCheck, tiktokPkg, allImes, adbKbPkg] = await Promise.all([
       runAdb(tools.adbPath, serial, ['shell', 'getprop', 'ro.build.version.release']).catch(() => ''),
       runAdb(tools.adbPath, serial, ['shell', 'wm', 'size']).catch(() => ''),
-      runAdb(tools.adbPath, serial, ['shell', 'pm', 'path', 'com.shopee.th']).catch(() => ''),
+      checkAndroidPackageInstalled(tools.adbPath, serial, 'com.shopee.th'),
       runAdb(tools.adbPath, serial, ['shell', 'pm', 'path', 'com.ss.android.ugc.trill']).catch(() => ''),
       // Use `ime list -a -s` (ALL installed IMEs, not just enabled!) so HyperOS/Android 15 disabling an idle IME overnight never hides ADBKeyboard!
       runAdb(tools.adbPath, serial, ['shell', 'ime', 'list', '-a', '-s']).catch(() => ''),
@@ -71,18 +108,23 @@ export async function inspectAdbDevice(
     ]);
     const resMatch = size.match(/(\d+x\d+)/);
     const adbKb = /adbkeyboard/i.test(allImes) || adbKbPkg.includes('package:');
-    const hasShopee = shopeePkg.includes('package:');
+    const hasShopee = shopeeCheck.installed;
+    const deviceResponsive = Boolean(ver.trim() || resMatch?.[1]);
+    const reliableMissing = !hasShopee && shopeeCheck.checkedOk && deviceResponsive;
     return {
-      ok: true,
+      ok: deviceResponsive || hasShopee || shopeeCheck.checkedOk,
       serial,
       androidVersion: ver.trim() || 'Android',
       resolution: resMatch?.[1] || 'Unknown',
       shopeeInstalled: hasShopee,
+      shopeeCheckOk: shopeeCheck.checkedOk && deviceResponsive,
       tiktokInstalled: tiktokPkg.includes('package:'),
       adbKeyboardInstalled: adbKb,
       message: hasShopee
         ? `พร้อมใช้งาน (Android ${ver.trim()}${adbKb ? ' • ADBKeyboard พร้อมพิมพ์ไทย' : ''})`
-        : 'เชื่อมต่อมือถือสำเร็จ แต่ยังไม่พบแอป Shopee (com.shopee.th)',
+        : reliableMissing
+          ? 'เชื่อมต่อมือถือสำเร็จ แต่ยังไม่พบแอป Shopee (com.shopee.th)'
+          : `การเชื่อมต่อ ADB ขัดข้องชั่วคราวขณะตรวจสอบมือถือ ${serial} — กรุณาลองใหม่หรือเช็กสาย USB`,
     };
   } catch (err) {
     return {
@@ -91,6 +133,7 @@ export async function inspectAdbDevice(
       androidVersion: '',
       resolution: '',
       shopeeInstalled: false,
+      shopeeCheckOk: false,
       tiktokInstalled: false,
       adbKeyboardInstalled: false,
       message: err instanceof Error ? err.message : String(err),
@@ -651,12 +694,21 @@ export async function publishShopeeVideoViaAdb(
   }
 
   const adb = tools.adbPath;
-  const diag = await inspectAdbDevice(store, req.serial);
+  let diag = await inspectAdbDevice(store, req.serial);
+  if (!diag.ok || !diag.shopeeInstalled) {
+    // Give ADB one brief recovery pass in case USB/HyperOS momentarily dropped or pm was busy
+    await runAdb(adb, req.serial, ['wait-for-device'], 6_000).catch(() => {});
+    await sleep(1000);
+    diag = await inspectAdbDevice(store, req.serial);
+  }
   if (!diag.ok) {
     throw new Error(`ไม่สามารถเชื่อมต่อมือถือ ${req.serial}: ${diag.message}`);
   }
   if (!diag.shopeeInstalled) {
-    throw new Error(`ไม่พบแอป Shopee (com.shopee.th) บนมือถือ ${req.serial}`);
+    if (!diag.shopeeCheckOk) {
+      throw new Error(`การเชื่อมต่อ ADB ขัดข้องชั่วคราวขณะตรวจแอป Shopee บนมือถือ ${req.serial} — กรุณาลองใหม่หรือเช็กสาย USB`);
+    }
+    throw new Error(`ไม่พบแอป Shopee (com.shopee.th) บนมือถือ ${req.serial} (ตรวจสอบแล้วไม่พบแพ็กเกจ)`);
   }
 
   const screen = await getScreenDimensions(adb, req.serial);

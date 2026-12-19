@@ -62,7 +62,7 @@ export function abortAiBrowserJob(jobId: string): void {
 }
 
 function safeFocusWindow(win: import('electron').BrowserWindow | null): boolean {
-  if (!win || win.isDestroyed()) return false;
+  if (!win || win.isDestroyed() || win.webContents?.isDestroyed()) return false;
   try {
     if (win.isMinimized()) win.restore();
     win.show();
@@ -84,7 +84,7 @@ async function safeEval<T>(
   timeoutMs = 12_000,
   fallback: T,
 ): Promise<T> {
-  if (!win || win.isDestroyed()) return fallback;
+  if (!win || win.isDestroyed() || win.webContents?.isDestroyed()) return fallback;
   return new Promise<T>((resolve) => {
     let settled = false;
     const done = (val: T) => {
@@ -435,7 +435,7 @@ async function attachImagesToComposer(
       electron.clipboard.writeImage(img);
       await focusComposer();
       await sleep(300);
-      if (win.isDestroyed()) return false;
+      if (win.isDestroyed() || win.webContents?.isDestroyed()) return false;
       win.webContents.paste();
       await sleep(1800);
     }
@@ -907,34 +907,36 @@ interface MetaSidebarSnapshot {
  * contains EVERY existing chat UUID — preventing us from ever mistaking an old/lower chat for a new one!
  */
 async function snapshotMetaSidebarChats(win: import('electron').BrowserWindow): Promise<MetaSidebarSnapshot> {
-  if (win.isDestroyed()) return { count: 0, topHref: '', hrefs: [], keys: [] };
+  if (!win || win.isDestroyed() || win.webContents?.isDestroyed()) {
+    return { count: 0, topHref: '', hrefs: [], keys: [] };
+  }
   try {
     // Expand collapsed sidebar first so History links are rendered before taking the baseline snapshot
-    const expandBtn = (await win.webContents
-      .executeJavaScript(
-        `(() => {
-          const hasSidebarText = Array.from(document.querySelectorAll('div, span, a, button')).some((el) => {
-            const r = el.getBoundingClientRect();
-            if (r.left > 260 || r.width < 10) return false;
-            return /^(ประวัติ|แชทใหม่|ปักหมุดแล้ว|history|new chat)$/i.test((el.innerText || '').trim());
-          });
-          if (hasSidebarText) return null;
-          const toggle = Array.from(document.querySelectorAll('button, [role="button"]')).find((b) => {
-            if (b.closest?.('#sellclip-ai-hud')) return false;
-            const r = b.getBoundingClientRect();
-            if (r.left > 240 || r.top > 110 || r.width < 18 || r.width > 56 || r.height < 18 || r.height > 56) return false;
-            const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
-            return /sidebar|menu|expand|open|toggle|แถบด้านข้าง|เมนู|เปิด|ประวัติ/i.test(lbl) || r.left >= 44;
-          });
-          if (!toggle) return null;
-          const r = toggle.getBoundingClientRect();
-          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-        })()`,
-        true,
-      )
-      .catch(() => null)) as { x: number; y: number } | null;
+    const expandBtn = await safeEval<{ x: number; y: number } | null>(
+      win,
+      `(() => {
+        const hasSidebarText = Array.from(document.querySelectorAll('div, span, a, button')).some((el) => {
+          const r = el.getBoundingClientRect();
+          if (r.left > 260 || r.width < 10) return false;
+          return /^(ประวัติ|แชทใหม่|ปักหมุดแล้ว|history|new chat)$/i.test((el.innerText || '').trim());
+        });
+        if (hasSidebarText) return null;
+        const toggle = Array.from(document.querySelectorAll('button, [role="button"]')).find((b) => {
+          if (b.closest?.('#sellclip-ai-hud')) return false;
+          const r = b.getBoundingClientRect();
+          if (r.left > 240 || r.top > 110 || r.width < 18 || r.width > 56 || r.height < 18 || r.height > 56) return false;
+          const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
+          return /sidebar|menu|expand|open|toggle|แถบด้านข้าง|เมนู|เปิด|ประวัติ/i.test(lbl) || r.left >= 44;
+        });
+        if (!toggle) return null;
+        const r = toggle.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()`,
+      8_000,
+      null,
+    );
 
-    if (expandBtn) {
+    if (expandBtn && !win.isDestroyed()) {
       await trustedClickAt(win, expandBtn.x, expandBtn.y);
       await sleep(750);
     }
@@ -942,7 +944,9 @@ async function snapshotMetaSidebarChats(win: import('electron').BrowserWindow): 
     // Retry up to 3 times (max ~2.4s) if sidebar History links are still hydrating right after page load
     let lastSnap: MetaSidebarSnapshot = { count: 0, topHref: '', hrefs: [], keys: [] };
     for (let attempt = 0; attempt < 3; attempt++) {
-      lastSnap = (await win.webContents.executeJavaScript(
+      if (win.isDestroyed() || win.webContents?.isDestroyed()) break;
+      lastSnap = await safeEval<MetaSidebarSnapshot>(
+        win,
         `(() => {
           const NAV_SKIP_RE = /^(แชทใหม่|ค้นหา|สื่อ|อาร์ติแฟกต์|กำหนดเวลาแล้ว|vibes|new chat|search|media|artifacts|scheduled|ปักหมุดแล้ว|pinned|ประวัติ|history|recent|today|วันนี้|เพิ่มเติม|see more|more)$/i;
           const historyHeading = Array.from(document.querySelectorAll('div, span, h2, h3, p')).find((el) => {
@@ -988,8 +992,9 @@ async function snapshotMetaSidebarChats(win: import('electron').BrowserWindow): 
           const topHref = historyAnchors[0]?.getAttribute('href') || '';
           return { count: historyAnchors.length, topHref, hrefs, keys };
         })()`,
-        true,
-      )) as MetaSidebarSnapshot;
+        8_000,
+        lastSnap,
+      );
       if (lastSnap.hrefs.length > 0) return lastSnap;
       await sleep(800);
     }
@@ -2224,10 +2229,16 @@ export async function runAiBrowserGeneration(
       }
 
       const baseline = await snapshotMediaUrls(win);
+      if (req.isCancelled() || win.isDestroyed() || win.webContents?.isDestroyed()) {
+        throw new Error('ยกเลิกการสร้างวิดีโอ');
+      }
       req.onProgress(2, 34, `กำลังแนบรูปอ้างอิง (${refFiles.length} รูป) และส่ง Prompt สร้างภาพ...`);
 
       if (refFiles.length > 0) {
         await attachImagesToComposer(win, refFiles);
+      }
+      if (req.isCancelled() || win.isDestroyed() || win.webContents?.isDestroyed()) {
+        throw new Error('ยกเลิกการสร้างวิดีโอ');
       }
       // Snapshot attached thumbnail images too so we only pick Meta's newly GENERATED output image!
       const afterAttach = await snapshotMediaUrls(win);

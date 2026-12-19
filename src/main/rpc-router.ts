@@ -816,7 +816,23 @@ export class StudioRpcRouter {
                       if (raw.commissionRate > 0) exists.commissionRate = raw.commissionRate;
                       if (raw.monthlySales && raw.monthlySales > 0) exists.monthlySales = raw.monthlySales;
                       if (raw.soldLabel) exists.soldLabel = raw.soldLabel;
-                      if (raw.affiliateUrl) exists.affiliateUrl = raw.affiliateUrl;
+                      if (raw.affiliateUrl) {
+                        const rank = (u: string) =>
+                          /^https?:\/\/(?:s\.shopee\.co\.th|shp\.ee|vt\.tiktok\.com)\//i.test(u)
+                            ? 3
+                            : /shopee\.co\.th\/(?:product|opaanlp)\/[1-9]\d{3,14}\//i.test(u) || /-i\.[1-9]\d{3,14}\.\d+/i.test(u)
+                              ? 2
+                              : /shopee\.co\.th\/(?:product|opaanlp)\/0\//i.test(u)
+                                ? 1
+                                : /affiliate\.shopee\.co\.th\/(?:universal-link\/)?offer\//i.test(u)
+                                  ? 0
+                                  : /^https?:\/\//i.test(u)
+                                    ? 2
+                                    : 0;
+                        if (rank(raw.affiliateUrl) >= rank(exists.affiliateUrl || '')) {
+                          exists.affiliateUrl = raw.affiliateUrl;
+                        }
+                      }
                       if (raw.image && (!exists.images || exists.images.length === 0 || source === 'csv_intercept')) {
                         exists.images = [raw.image, ...(exists.images || []).filter((img) => img !== raw.image)];
                         exists.mainImageIndex = 0;
@@ -879,7 +895,23 @@ export class StudioRpcRouter {
                   if (exists) {
                     if (raw.price > 0) exists.price = raw.price;
                     if (raw.commissionRate > 0) exists.commissionRate = raw.commissionRate;
-                    if (raw.affiliateUrl) exists.affiliateUrl = raw.affiliateUrl;
+                    if (raw.affiliateUrl) {
+                      const rank = (u: string) =>
+                        /^https?:\/\/(?:s\.shopee\.co\.th|shp\.ee|vt\.tiktok\.com)\//i.test(u)
+                          ? 3
+                          : /shopee\.co\.th\/(?:product|opaanlp)\/[1-9]\d{3,14}\//i.test(u) || /-i\.[1-9]\d{3,14}\.\d+/i.test(u)
+                            ? 2
+                            : /shopee\.co\.th\/(?:product|opaanlp)\/0\//i.test(u)
+                              ? 1
+                              : /affiliate\.shopee\.co\.th\/(?:universal-link\/)?offer\//i.test(u)
+                                ? 0
+                                : /^https?:\/\//i.test(u)
+                                  ? 2
+                                  : 0;
+                      if (rank(raw.affiliateUrl) >= rank(exists.affiliateUrl || '')) {
+                        exists.affiliateUrl = raw.affiliateUrl;
+                      }
+                    }
                     if (raw.image && (!exists.images || exists.images.length === 0)) {
                       exists.images = [raw.image];
                       exists.mainImageIndex = 0;
@@ -1864,7 +1896,9 @@ export class StudioRpcRouter {
               });
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
-              const cancelled = this.cancelledJobs.has(job.id) || /ยกเลิกการสร้างวิดีโอ/.test(msg);
+              const cancelled =
+                this.cancelledJobs.has(job.id) ||
+                /ยกเลิกการสร้างวิดีโอ|Object has been destroyed|WebContents was destroyed/i.test(msg);
               updateJob({
                 status: cancelled ? 'cancelled' : 'failed',
                 errorMessage: cancelled ? null : msg,
@@ -2570,7 +2604,7 @@ export class StudioRpcRouter {
           if (lastRes?.status === 'published') break;
           const failTxt = lastRes?.resultNote || '';
           lastFailTxt = failTxt;
-          if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว/.test(failTxt)) break;
+          if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว|ตรวจสอบแล้วไม่พบแพ็กเกจ/.test(failTxt)) break;
           if (attempt >= 2 && /\[UNAVAILABLE_ON_SHOPEE\]/.test(failTxt)) {
             this.removeOutOfStockProduct(post.productId, 'สินค้าหมดสต็อก/ไม่พร้อมจำหน่ายบน Shopee Video');
             break;
@@ -3246,7 +3280,7 @@ export class StudioRpcRouter {
           }
           const qFailTxt = result?.resultNote || '';
           lastQFailTxt = qFailTxt;
-          if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว/.test(qFailTxt)) {
+          if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว|ตรวจสอบแล้วไม่พบแพ็กเกจ/.test(qFailTxt)) {
             break;
           }
           if (postTry >= 2 && /\[UNAVAILABLE_ON_SHOPEE\]/.test(qFailTxt)) {
@@ -3670,7 +3704,7 @@ export class StudioRpcRouter {
               break;
             }
             lastPostNote = pubRes?.resultNote || publishThrewErr || 'ไม่ทราบสาเหตุ';
-            if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว/.test(lastPostNote)) break;
+            if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว|ตรวจสอบแล้วไม่พบแพ็กเกจ/.test(lastPostNote)) break;
             if (postTry >= 2 && /\[UNAVAILABLE_ON_SHOPEE\]/.test(lastPostNote)) {
               const removedLabel = this.removeOutOfStockProduct(
                 freshProd.id,
