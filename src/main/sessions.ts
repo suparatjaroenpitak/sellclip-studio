@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { PlatformId, ProductSourcePlatform } from '@shared/types';
-import { parseImportedCatalogText } from '@shared/product-pull';
+import { mapPlatformCategoryToThai, parseImportedCatalogText, resolveImportedCategory } from '@shared/product-pull';
 import { fetchShopeeImagesByItemIds } from './link-refresher';
 import type { StudioStore } from './store';
 import { inspectSystemTools } from './media';
@@ -115,6 +115,7 @@ export interface PulledShowcaseItem {
   soldLabel?: string;
   affiliateUrl: string;
   image: string;
+  category?: string;
 }
 
 export interface ShopeeAutoPullOptions {
@@ -171,6 +172,7 @@ interface CatalogSnapshotEntry {
 interface CatalogSnapshot {
   byId: Record<string, CatalogSnapshotEntry>;
   cards: CatalogSnapshotEntry[];
+  activeTab?: string;
 }
 
 function normalizeMatchText(text: string): string {
@@ -687,7 +689,12 @@ export function createElectronSessionLauncher(
       const snap = (await win.webContents.executeJavaScript(
         `(() => {
           if (typeof window.__sellclipScanNow === 'function') window.__sellclipScanNow();
-          return window.__sellclipCatalog || { byId: {}, cards: [] };
+          const cat = window.__sellclipCatalog || { byId: {}, cards: [] };
+          const activeEl =
+            document.querySelector('[role="tab"][aria-selected="true"]') ||
+            document.querySelector('.ant-tabs-tab-active');
+          const activeTab = activeEl ? (activeEl.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 60) : '';
+          return { ...cat, activeTab };
         })()`,
         true,
       )) as CatalogSnapshot;
@@ -755,6 +762,11 @@ export function createElectronSessionLauncher(
     }
 
     // Match each CSV item with real product image captured from live page (or existing DB photo) & cache locally
+    const sourceTabCategory = mapPlatformCategoryToThai(
+      (ctx.callbacks?.autoPull?.pullType === 'category' ? ctx.callbacks.autoPull.categoryTab : '') ||
+        snapshot.activeTab ||
+        '',
+    );
     const enriched: PulledShowcaseItem[] = [];
     const batchSize = 6;
     for (let i = 0; i < rowsToProcess.length; i += batchSize) {
@@ -763,19 +775,21 @@ export function createElectronSessionLauncher(
         chunk.map(async (row) => {
           const matched = matchImageFromSnapshot(snapshot, row.externalProductId, row.name);
           const extId = row.externalProductId || matched?.itemId || String(Date.now()).slice(-10);
+          const itemName = row.name || matched?.name || 'สินค้าใหม่';
           const rawImg = row.images[0] || matched?.imageUrl || '';
           const cachedImg = rawImg
             ? await cacheImageLocally(sess, rawImg, referer)
             : existingImgByExtId.get(extId) || '';
           return {
             externalProductId: extId,
-            name: row.name || matched?.name || 'สินค้าใหม่',
+            name: itemName,
             price: row.price || matched?.price || 0,
             commissionRate: row.commissionRate || matched?.commissionRate || 8,
             monthlySales: row.monthlySales || matched?.monthlySales || 0,
             soldLabel: row.soldLabel || matched?.soldLabel || '',
             affiliateUrl: row.affiliateUrl || matched?.affiliateUrl || '',
             image: cachedImg,
+            category: resolveImportedCategory(itemName, sourceTabCategory || row.category),
           };
         }),
       );
@@ -885,6 +899,11 @@ export function createElectronSessionLauncher(
       ctx.platform !== 'manual'
         ? PLATFORM_LOGIN_URLS[ctx.platform].showcase
         : 'https://affiliate.shopee.co.th/';
+    const sourceTabCategory = mapPlatformCategoryToThai(
+      (ctx.callbacks?.autoPull?.pullType === 'category' ? ctx.callbacks.autoPull.categoryTab : '') ||
+        snapshot.activeTab ||
+        '',
+    );
     const items: PulledShowcaseItem[] = [];
     const batchSize = 6;
     for (let i = 0; i < validCards.length; i += batchSize) {
@@ -913,6 +932,7 @@ export function createElectronSessionLauncher(
             soldLabel: c.soldLabel || '',
             affiliateUrl: safeAffUrl,
             image: cachedImg,
+            category: resolveImportedCategory(c.name, sourceTabCategory),
           };
         }),
       );

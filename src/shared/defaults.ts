@@ -1046,7 +1046,7 @@ export function migrateStudioDatabase(
           : rawDesc;
       const prevVersion = Number(parsed.version || 0);
       const refreshedCategory =
-        prevVersion < 9 && !prod.aiCategorized ? inferThaiCategory(prod.name || '') : prod.category;
+        prevVersion < 10 && !prod.aiCategorized ? inferThaiCategory(prod.name || '') : prod.category;
 
       return {
         ...prod,
@@ -1089,7 +1089,7 @@ export function migrateStudioDatabase(
   return {
     ...defaults,
     ...parsed,
-    version: 9,
+    version: 10,
     styles: mergedStyles,
     market: mergedMarket,
     products: mergedProducts,

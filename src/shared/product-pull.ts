@@ -47,6 +47,65 @@ export function extractExternalProductId(urlOrId: string): string {
   return String(Date.now()).slice(-10);
 }
 
+export function mapPlatformCategoryToThai(rawCategory?: string | null): string | null {
+  const s = String(rawCategory || '').replace(/\s+/g, ' ').trim();
+  if (!s) return null;
+  if (
+    /^(?:all|ทั้งหมด|commissions?\s*xtra|ค่าคอม.*พิเศษ|top\s*performing|ขายดี|free\s*sample|ตัวอย่างฟรี|featured|แนะนำ|general|ทั่วไป)$/i.test(
+      s,
+    )
+  ) {
+    return null;
+  }
+  const knownThai = new Set([
+    'Game',
+    'Accessories',
+    'จักรยานและจักรยานไฟฟ้า',
+    'ยานยนต์และอุปกรณ์รถ',
+    'อุปกรณ์อิเล็กทรอนิกส์และไอที',
+    'ความงามและของใช้ส่วนตัว',
+    'แฟชั่นและเครื่องแต่งกาย',
+    'กีฬาและออกกำลังกาย',
+    'อาหารและเครื่องดื่ม',
+    'เครื่องมือและกิจกรรมกลางแจ้ง',
+    'เครื่องครัว',
+    'อุปกรณ์เครื่องใช้ภายในบ้าน',
+    'ทองคำและเครื่องประดับ',
+    'งานพิมพ์และหนังสือ',
+  ]);
+  if (knownThai.has(s)) return s;
+  const low = s.toLowerCase();
+  if (/cycl|bicycle|bicycl|e-?bike|จักรยาน/.test(low)) return 'จักรยานและจักรยานไฟฟ้า';
+  if (/auto|motor|vehicle|car\b|ยานยนต์|มอเตอร์|รถยนต์/.test(low)) return 'ยานยนต์และอุปกรณ์รถ';
+  if (/gam(?:e|ing)|console|เกม/.test(low)) return 'Game';
+  if (/accessor|อุปกรณ์เสริม/.test(low)) return 'Accessories';
+  if (/mobile|tablet|computer|laptop|electron|audio|camera|tech|gadget|มือถือ|แท็บเล็ต|คอม|อิเล็กทรอนิกส์|ไอที|กล้อง/.test(low))
+    return 'อุปกรณ์อิเล็กทรอนิกส์และไอที';
+  if (/sport|outdoor|fitness|กีฬา|ออกกำลัง/.test(low)) return 'กีฬาและออกกำลังกาย';
+  if (/beauty|health|personal\s*care|skincare|makeup|ความงาม|สุขภาพ|สกินแคร์|เครื่องสำอาง/.test(low))
+    return 'ความงามและของใช้ส่วนตัว';
+  if (/fashion|apparel|cloth|shoe|bag|wear|แฟชั่น|เสื้อผ้า|รองเท้า|กระเป๋า/.test(low))
+    return 'แฟชั่นและเครื่องแต่งกาย';
+  if (/food|beverag|drink|snack|grocery|อาหาร|เครื่องดื่ม|ขนม/.test(low))
+    return 'อาหารและเครื่องดื่ม';
+  if (/book|stationer|print|หนังสือ|เครื่องเขียน|สิ่งพิมพ์/.test(low)) return 'งานพิมพ์และหนังสือ';
+  if (/jewel|gold|watch|ทอง|เครื่องประดับ/.test(low)) return 'ทองคำและเครื่องประดับ';
+  if (/kitchen|cook|ครัว/.test(low)) return 'เครื่องครัว';
+  if (/tool|camp|garden|hardware|เครื่องมือ|แคมป์|กลางแจ้ง|ช่าง/.test(low))
+    return 'เครื่องมือและกิจกรรมกลางแจ้ง';
+  if (/home|living|appliance|furnitur|household|ในบ้าน|ของใช้/.test(low))
+    return 'อุปกรณ์เครื่องใช้ภายในบ้าน';
+  return null;
+}
+
+export function resolveImportedCategory(name: string, rawCategory?: string | null): string {
+  const inferred = inferThaiCategory(name);
+  const mapped = mapPlatformCategoryToThai(rawCategory);
+  if (inferred !== 'อุปกรณ์เครื่องใช้ภายในบ้าน') return inferred;
+  if (mapped) return mapped;
+  return inferred;
+}
+
 export function inferThaiCategory(text: string): string {
   const t = String(text || '');
   // Normalize decomposed Thai sara am (nikhahit + sara aa) so "สําหรับ" matches "สำหรับ"
@@ -56,7 +115,7 @@ export function inferThaiCategory(text: string): string {
     !/สวิตช์ไฟ|สวิทช์ไฟ|ไฟสูง|ไฟเลี้ยว|ผ่าหมาก|คอนโทรลเลอร์.*(?:จักร?ยาน|24\s*v|36\s*v|48\s*v|60\s*v|72\s*v)|จักร?ยาน.*คอนโทรลเลอร์/i.test(
       norm,
     ) &&
-    /ni?tendo|joy[\s-]?con|playstation|\bps[2-5]\b|xbox|steam\s*deck|ds\s*lite|\bpsp\b|game\s*boy|gta\s*(?:vi|v|iv|[4-6])|roblox|pubg|gaming|เล่นเกม|ถุงนิ้ว.*เกม|ปลอกนิ้ว.*เกม|อนาลอค|rocker\s*caps?|jsaux|aolion|จอยเกม|จอย\s*(?:ps|pubg|มือถือ|บลูทูธ|ไร้สาย)|คอนโทรลเลอร์|\bcontroller\b|switch\s*(?:1|2|oled|lite|case|rocker|dock)|(?:สวิตช์|สวิทช์)\s*(?:1|2|oled|lite)|(?:สำหรับ|สําหรับ)\s*(?:switch|สวิตช์|สวิทช์)/i.test(
+    /ni?tendo|joy[\s-]?con|playstation|\bps[2-5]\b|\bp[45]\b|xbox|steam\s*deck|ds\s*lite|\bpsp\b|game\s*boy|gta\s*(?:vi|v|iv|[4-6])|roblox|pubg|gaming|เล่นเกม|ถุงนิ้ว.*เกม|ปลอกนิ้ว.*เกม|อนาลอค|rocker\s*caps?|jsaux|aolion|จอยเกม|จอย\s*(?:ps|p[45]|pubg|มือถือ|บลูทูธ|ไร้สาย)|คอนโทรลเลอร์|\bcontroller\b|switch\s*(?:1|2|oled|lite|case|rocker|dock)|(?:สวิตช์|สวิทช์)\s*(?:1|2|oled|lite)|(?:สำหรับ|สําหรับ)\s*(?:switch|สวิตช์|สวิทช์)/i.test(
       norm,
     )
   ) {
@@ -65,12 +124,17 @@ export function inferThaiCategory(text: string): string {
   if (/ทองคำ|ทองแท่ง|ทองแผ่น|สร้อยทอง|แหวนทอง|กำไลทอง|aurora|เครื่องประดับ|เพชร/i.test(norm)) {
     return 'ทองคำและเครื่องประดับ';
   }
-  if (/การ์ดแต่งงาน|การ์ดงานแต่ง|พิมพ์การ์ด|นามบัตร|หนังสือ|คู่มือ|เจาะลึก|แบบบ้าน|สมุด|สติกเกอร์/i.test(norm)) {
+  if (
+    !/โต๊ะ|ชั้นวาง|เก้าอี้|แท็บเล็ต|\btablet\b|\bipad\b|tab\s*a\d|ebook\s*reader/i.test(norm) &&
+    /การ์ดแต่งงาน|การ์ดงานแต่ง|พิมพ์การ์ด|นามบัตร|หนังสือ|คู่มือ|เจาะลึก|แบบบ้าน|สรุปกฎหมาย|เตรียมสอบ|สมุด|สติกเกอร์/i.test(
+      norm,
+    )
+  ) {
     return 'งานพิมพ์และหนังสือ';
   }
   // Bicycle / E-Bike category (separated from ยานยนต์และอุปกรณ์รถ)
   const hasExplicitBike =
-    /จักร?ยาน(?!ยนต์)|เสือภูเขา|เสือหมอบ|\be-?bike\b|\bbicycle\b|\bbmx\b|\bmtb\b|ปั่นจักรยาน|ขี่จักรยาน|จักรยานทรงตัว|เบาะจักรยาน|อานจักรยาน|ตะกร้า.*จักรยาน|แฮนด์จักรยาน|กระดิ่งจักรยาน|ปลอกแฮนด์จักรยาน|โซ่จักรยาน|ยางจักรยาน|สูบ(?:ลม)?จักรยาน|ไฟ(?:หน้า|ท้าย)?จักรยาน|หมวก(?:กันน็อค)?จักรยาน|ล็อคจักรยาน|กุญแจล็อคจักรยาน|ผ้าคลุมจักรยาน|จุกลมจักรยาน|คันเร่งจักรยาน|ใบจานจักรยาน|น็อตจักรยาน|บันไดจักรยาน|กระจกมองหลังจักรยาน|คอนโทรลเลอร์จักรยาน|จอแสดงผล.*จักรยาน/i.test(
+    /จักร์?ยาน(?!ยนต์)|เสือภูเขา|เสือหมอบ|\be-?bike\b|\bbicycle\b|\bbmx\b|\bmtb\b|ปั่นจักร์?ยาน|ขี่จักรยาน|จักรยานทรงตัว|เบาะจักรยาน|อานจักรยาน|ตะกร้า.*จักรยาน|แฮนด์จักรยาน|กระดิ่งจักรยาน|ปลอกแฮนด์จักรยาน|โซ่จักรยาน|ยางจักรยาน|สูบ(?:ลม)?จักรยาน|ไฟ(?:หน้า|ท้าย)?จักรยาน|หมวก(?:กันน็อค)?จักรยาน|ล็อคจักรยาน|กุญแจล็อคจักรยาน|ผ้าคลุมจักรยาน|จุกลมจักรยาน|คันเร่งจักรยาน|ใบจานจักรยาน|น็อตจักรยาน|บันไดจักรยาน|กระจกมองหลังจักรยาน|คอนโทรลเลอร์จักรยาน|จอแสดงผล.*จักรยาน/i.test(
       norm,
     );
   const hasStrongBikeSubject =
@@ -78,7 +142,7 @@ export function inferThaiCategory(text: string): string {
       norm,
     );
   const hasPrimaryMoto =
-    /มอไซต์|มอไซค์|มอเตอร์ไซค์|มอเตอร์ไซต์|มอเตอร์ไซด์|มอเตอไชค์|รถจักรยานยนต์|pcx\s*\d*|adv\s*\d*|scoopy|wave\s*\d*|fazzio|giorno|forza|nmax|aerox|vespa|yadea|honda\s*(?:pcx|adv|uc3|wave|click|lead|scoopy|giorno)|yamaha|kawasaki|suzuki|ducati|harley|motorbike|motorcycle|gowei.*มอเตอร์ไซด์ไฟฟ้า|หลังคามอเตอร์|ที่แขวนของมอเตอร์|ชามคลัท?ช์|น้ำมันเครื่อง|ลูกสูบ|คาร์บู|ถุงมือขับมอ|แว่นตามอเตอร์|ที่ตัดโซ่.*มอเตอร์ไซด์|ที่วางแก้วน้ำมอเตอร์ไซด์/i.test(
+    /มอไซต์|มอไซค์|มอเตอร์ไซค์|มอเตอร์ไซต์|มอเตอร์ไซด์|มอเตอไชค์|มอเตอ์ไซ|มอเตอณ์ไซ|มอเ.?ตอ.?ไซ|มอร์เตอไซ|มือเตอไซ|รถจักรยานยนต์|pcx\s*\d*|adv\s*\d*|scoopy|wave\s*\d*|dream\s*125|ดรีม\s*125|fazzio|giorno|forza|nmax|aerox|vespa|yadea|honda\s*(?:pcx|adv|uc3|wave|click|lead|scoopy|giorno)|yamaha|kawasaki|suzuki|ducati|harley|motorbike|motorcycle|gowei.*มอเตอร์ไซด์ไฟฟ้า|หลังคามอเตอร์|ที่แขวนของมอเตอร์|ชามคลัท?ช์|น้ำมันเครื่อง|ลูกสูบ|คาร์บู|ถุงมือ.*มอ|แว่นตามอเตอร์|ที่ตัดโซ่.*มอเตอร์ไซด์|ที่วางแก้วน้ำมอเตอร์ไซด์/i.test(
       norm,
     );
   const isPureElectricMoto =
@@ -88,35 +152,47 @@ export function inferThaiCategory(text: string): string {
   if (hasExplicitBike && !isPureElectricMoto && (!hasPrimaryMoto || hasStrongBikeSubject)) {
     return 'จักรยานและจักรยานไฟฟ้า';
   }
+  // Automotive & Motorcycles (broadened for common Thai Shopee spelling variants + car gear)
   if (
-    !/รถจักรยานยนต์|มอเตอร์ไซค์.*(?:honda|yamaha|pcx|scoopy|adv|wave|fazzio|giorno)|น้ำมันเครื่อง|น้ำมัน.*โซ่|chain\s*lube/i.test(
+    /มอไซต์|มอไซค์|มอเตอร์ไซค์|มอเตอร์ไซต์|มอเตอร์ไซด์|มอเตอไชค์|มอเตอ์ไซ|มอเตอณ์ไซ|มอเ.?ตอ.?ไซ|มอร์เตอไซ|มือเตอไซ|จักรยานยนต์|รถไฟฟ้า|สกู๊ตเตอร์|สายพ่วงแบต|จั๊มแบต|jump\s*start|น้ำยาขจัดคราบเหลืองไฟหน้า|ไฟหน้ารถ|ที่วางมือถือในรถยนต์|ในรถยนต์|บังโคลน|กรองเบนซิน|กรอบป้ายทะเบียน|ขั้วไฟหน้า|ไฟเลี้ยว|ไฟตาแมว|ระเบิดขอบยาง|เครื่องชาร์จรถยนต์|แบตมอ|อะไหล่มอ|น้ำมัน.*โซ่|chain\s*lube|ถุงมือขับ|yadea|pcx|honda/i.test(
       norm,
-    ) &&
-    /\baccessor(?:y|ies)\b|อุปกรณ์เสริม|เคส(?:มือถือ|โทรศัพท์|ซิลิโคน|กันกระแทก|ใส|หูฟัง|ไอแพด|ipad|iphone|ซัมซุง)|ฟิล์มกระจก|ฟิล์มกันรอย|กระจกนิรภัย|screen\s*protector|สายชาร์จ|หัวชาร์จ|อะแดปเตอร์|\badapter\b|\bcharger\b|แท่นชาร์จ|carrying\s*case|ที่วางโทรศัพท์|ที่จับมือถือ|ที่ยึดกล้อง|ที่วางแก้ว|ที่ใส่ขวดน้ำ|กรงขวด|ขาตั้ง(?:กล้อง|โทรศัพท์|มือถือ|ข้าง)?|ไม้เซลฟี่|สายคล้อง|พวงกุญแจ|ปลอกมือ|กระจกมองหลัง|action\s*camera\s*mount|\bholder\b|\bstrap\b|\bprotector\b|\bcable\b/i.test(
+    )
+  ) {
+    return 'ยานยนต์และอุปกรณ์รถ';
+  }
+  if (
+    !/น้ำมันเครื่อง|น้ำมัน.*โซ่|chain\s*lube/i.test(norm) &&
+    /\baccessor(?:y|ies)\b|อุปกรณ์เสริม|เคส(?:มือถือ|โทรศัพท์|ซิลิโคน|กันกระแทก|ใส|หูฟัง|ไอแพด|ipad|iphone|ซัมซุง)|ฟิล์มกระจก|ฟิล์มกันรอย|กระจกนิรภัย|screen\s*protector|สายชาร์จ|หัวชาร์จ|อะแดปเตอร์|\badapter\b|\bcharger\b|แท่นชาร์จ|carrying\s*case|ที่วางโทรศัพท์|ที่วางมือถือ|ที่จับมือถือ|ที่ยึดกล้อง|ที่วางแก้ว|ที่ใส่ขวดน้ำ|กรงขวด|ขาตั้ง(?:กล้อง|โทรศัพท์|มือถือ|ข้าง)?|ไม้เซลฟี่|สายคล้อง|พวงกุญแจ|ปลอกมือ|กระจกมองหลัง|action\s*camera\s*mount|\bholder\b|\bstrap\b|\bprotector\b|\bcable\b/i.test(
       norm,
     )
   ) {
     return 'Accessories';
   }
-  if (/มอไซต์|มอไซค์|มอเตอร์ไซค์|มอเตอร์ไซต์|มอเตอร์ไซด์|มอเตอไชค์|มอเตอ์ไซค์|จักรยานยนต์|รถไฟฟ้า|สกู๊ตเตอร์|น้ำมัน.*โซ่|chain\s*lube|ถุงมือขับ|yadea|pcx|honda/i.test(norm)) {
-    return 'ยานยนต์และอุปกรณ์รถ';
-  }
   if (/ลู่วิ่ง|stepper|ออกกำลังกาย|ฟิตเนส|ดัมเบล|โยคะ|ฟุตบอล|sportswear/i.test(norm)) {
     return 'กีฬาและออกกำลังกาย';
   }
-  if (/กันแดด|เซรั่ม|ครีม|ลิป|ขนตา|มาสคาร่า|แป้งพัฟ|เมคอัพ|น้ำหอม|parfum|perfume|body\s*oil|บอดี้\s*ออยล์|โลชั่น|สเปรย์น้ำแร่|เจลล้างหน้า|คลีนซิ่ง|มอยซ์เจอร์|ผิว|สิว|บิวตี้|beauty|serum/i.test(norm)) {
+  if (
+    /กันแดด|เซรั่ม|ครีม|ลิป|ขนตา|มาสคาร่า|แป้งพัฟ|เมคอัพ|น้ำหอม|parfum|perfume|body\s*oil|บอดี้\s*ออยล์|โลชั่น|สเปรย์น้ำแร่|เจลล้างหน้า|คลีนซิ่ง|มอยซ์เจอร์|ผิว|สิว|บิวตี้|beauty|serum|เครื่องโกนไฟฟ้า|ที่โกนผม|เครื่องกำจัดขน|เครื่องเล็มขน|กรูมมิ่ง|grooming|กันคิ้ว|โกนหนวด|ไดร์เป่าผม|เครื่องหนีบผม|เครื่องม้วนผม/i.test(
+      norm,
+    )
+  ) {
     return 'ความงามและของใช้ส่วนตัว';
   }
-  if (/(?:เสื้อ|กางเกง|รองเท้า|กระเป๋า|ถุงเท้า|หมวก|เดรส|แฟชั่น|fashion|oversize|hoodie|แจ็คเก็ต)/i.test(norm) && !/ขัด|ทำความสะอาด|อ่างอาบน้ำ/i.test(norm)) {
+  if (/(?:เสื้อ|กางเกง|รองเท้า|กระเป๋า|ถุงเท้า|หมวก|เดรส|แฟชั่น|fashion|oversize|hoodie|แจ็คเก็ต|แจ็กเก็ต)/i.test(norm) && !/ขัด|ทำความสะอาด|อ่างอาบน้ำ/i.test(norm)) {
     return 'แฟชั่นและเครื่องแต่งกาย';
   }
-  if (/ไส้กรอก|ข้าวเหนียว|ขนม|ช็อกโกแลต|กาแฟ|ชาเขียว|ชาไทย|ชานม|อาหาร|น้ำพริก|โกโก้|โปรตีน|คอลลาเจน|protein|snack|food/i.test(norm)) {
+  if (/ไส้กรอก|ข้าวเหนียว|ขนม|ช็อกโกแลต|กาแฟ|ชาเขียว|ชาไทย|ชานม|อาหาร|น้ำพริก|พริกเกลือ|ผลไม้ดอง|สาหร่ายอบกรอบ|หมูยอ|ปลาร้า|น้ำจิ้ม|บะหมี่|มาม่า|โกโก้|โปรตีน|คอลลาเจน|วิตามิน|น้ำผึ้ง|ซอส|protein|snack|food/i.test(norm)) {
     return 'อาหารและเครื่องดื่ม';
   }
-  if (/คอมพิวเตอร์|all\s*in\s*one|\baio\b|มอนิเตอร์|โน้ตบุ๊ก|โน๊ตบุ๊ค|พัดลม|พาวเวอร์|แบตสำรอง|หูฟัง|ลำโพง|ไวไฟ|router|เราเตอร์|ซิมเทพ|ซิมเน็ต|dyson|usb|gadget|wifi/i.test(norm)) {
+  if (/คอมพิวเตอร์|all[\s-]*in[\s-]*one|\baio\b|มอนิเตอร์|โน้ตบุ๊ก|โน๊ตบุ๊ค|แล็ปท็อป|laptop|notebook|การ์ดจอ|\brtx\s*\d{3,4}|\bgtx\s*\d{3,4}|\bcpu\b|\bram\b|\bssd\b|แท็บเล็ต|\btablet\b|\btcl\s*tab|\bipad\b|samsung\s*galaxy|iphone\s*\d|xiaomi|redmi\s*watch|smart\s*watch|apple\s*watch|สมาร์ทโฟน|พัดลม|พาวเวอร์|แบตสำรอง|power\s*station|solar|โซล่า?เซลล์|หูฟัง|ลำโพง|เครื่องเสียง|เพาเวอร์แอมป์|ไวไฟ|router|เราเตอร์|ซิมเทพ|ซิมเน็ต|dyson|usb|gadget|wifi/i.test(norm)) {
     return 'อุปกรณ์อิเล็กทรอนิกส์และไอที';
   }
-  if (/แคมป์|เต็นท์|เต้นท์|เก้าอี้สนาม|เดินป่า|บล็อกไฟฟ้า|สว่าน|เครื่องมือช่าง|osuka|เกษตร|\btool\b|\bcamp/i.test(norm)) {
+  if (
+    !/แมว|หมา|สุนัข|สัตว์เลี้ยง/i.test(norm) &&
+    /แคมป์|เต็นท์|เต้นท์|เก้าอี้สนาม|เดินป่า|บล็อกไฟฟ้า|สว่าน|เครื่องมือช่าง|ปืนเป่าลมร้อน|heat\s*gun|เลื่อย|ประแจ|ไขควง|เครื่องเชื่อม|เครื่องเจียร|ปั๊มน้ำ|osuka|เกษตร|\btool\b|\bcamp/i.test(
+      norm,
+    )
+  ) {
     return 'เครื่องมือและกิจกรรมกลางแจ้ง';
   }
   if (/เครื่องต้มไข่|เซรามิก|ถ้วย|จาน|แก้ว|หม้อ|กระทะ|ครัว|kitchen/i.test(norm)) {
@@ -243,7 +319,7 @@ export function parseImportedCatalogText(
             ),
             name,
             shortName: String(r.shortName || name.slice(0, 48)),
-            category: String(r.category || inferThaiCategory(name)),
+            category: r.category ? resolveImportedCategory(name, String(r.category)) : inferThaiCategory(name),
             price: Number(String(r.price || '0').replace(/[^\d.]/g, '')) || 0,
             commissionRate: Number(String(r.commissionRate || r.commission || '8').replace(/[^\d.]/g, '')) || 8,
             monthlySales,
@@ -289,6 +365,7 @@ export function parseImportedCatalogText(
       const idxProductUrl = headers.findIndex((h) => /product\s*link|ลิงก์สินค้า|url|link|ลิงก์/.test(h));
       const idxImg = headers.findIndex((h) => /img|image|photo|cover|รูป/.test(h));
       const idxSold = headers.findIndex((h) => /sold|sales|ยอดขาย/.test(h));
+      const idxCategory = headers.findIndex((h) => /categor|หมวดหมู่|หมวด/.test(h));
 
       if (idxName >= 0 || idxOfferUrl >= 0 || idxProductUrl >= 0 || idxId >= 0) {
         return allRows.slice(1).map((cols, i) => {
@@ -330,7 +407,8 @@ export function parseImportedCatalogText(
             (rawId && rawId.replace(/[^\dA-Za-z._-]/g, '')) ||
             extractExternalProductId(productUrl || url || String(i));
 
-          const inferredCat = inferThaiCategory(name);
+          const rawCat = idxCategory >= 0 ? cols[idxCategory] || '' : '';
+          const inferredCat = resolveImportedCategory(name, rawCat);
           const realPoints = inferRealSellingPointsFromProduct(name, inferredCat).slice(0, 2);
           return {
             externalProductId,

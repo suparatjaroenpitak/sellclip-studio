@@ -4,6 +4,7 @@ import {
   formatSoldLabel,
   inferThaiCategory,
   parseImportedCatalogText,
+  resolveImportedCategory,
 } from '@shared/product-pull';
 import {
   classifyProductDomain,
@@ -881,10 +882,18 @@ export class StudioRpcRouter {
                         exists.images = [raw.image, ...(exists.images || []).filter((img) => img !== raw.image)];
                         exists.mainImageIndex = 0;
                       }
+                      const resolvedCat = resolveImportedCategory(raw.name || exists.name, raw.category);
+                      if (
+                        !exists.aiCategorized &&
+                        (!exists.category || exists.category === 'อุปกรณ์เครื่องใช้ภายในบ้าน') &&
+                        resolvedCat !== 'อุปกรณ์เครื่องใช้ภายในบ้าน'
+                      ) {
+                        exists.category = resolvedCat;
+                      }
                       exists.updatedAt = stamp;
                       incUpdated++;
                     } else {
-                      const inferredCat = inferThaiCategory(raw.name);
+                      const inferredCat = resolveImportedCategory(raw.name, raw.category);
                       const realPoints = inferRealSellingPointsFromProduct(raw.name, inferredCat).slice(0, 2);
                       d.products.unshift({
                         id: newId('prod'),
@@ -963,6 +972,14 @@ export class StudioRpcRouter {
                       exists.images = [raw.image];
                       exists.mainImageIndex = 0;
                     }
+                    const resolvedCat = resolveImportedCategory(raw.name || exists.name, raw.category);
+                    if (
+                      !exists.aiCategorized &&
+                      (!exists.category || exists.category === 'อุปกรณ์เครื่องใช้ภายในบ้าน') &&
+                      resolvedCat !== 'อุปกรณ์เครื่องใช้ภายในบ้าน'
+                    ) {
+                      exists.category = resolvedCat;
+                    }
                     exists.updatedAt = now;
                     updatedCount++;
                   } else {
@@ -971,7 +988,7 @@ export class StudioRpcRouter {
                       externalProductId: raw.externalProductId,
                       name: raw.name,
                       shortName: raw.name.slice(0, 48),
-                      category: inferThaiCategory(raw.name),
+                      category: resolveImportedCategory(raw.name, raw.category),
                       price: raw.price || 199,
                       commissionRate: raw.commissionRate || 8,
                       monthlySales: raw.monthlySales || 0,
