@@ -196,6 +196,7 @@ export const AutomationPage: React.FC = () => {
   };
 
   const quickMetaStyleIds = [
+    'st-meta-all-features',
     'st-meta-headline-cta',
     'st-meta-3sec-hook-list',
     'st-meta-compare-value',
@@ -1003,8 +1004,9 @@ export const AutomationPage: React.FC = () => {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-[10px] text-[var(--studio-muted)]">
                   ตัวแปรที่ใช้ได้: <code>{'{{product}}'}</code> <code>{'{{topic}}'}</code>{' '}
-                  <code>{'{{selling_point}}'}</code> <code>{'{{display_text}}'}</code>{' '}
-                  <code>{'{{presenter}}'}</code> <code>{'{{scene_scale}}'}</code>{' '}
+                  <code>{'{{selling_point}}'}</code> <code>{'{{all_selling_points}}'}</code>{' '}
+                  <code>{'{{display_text}}'}</code> <code>{'{{presenter}}'}</code>{' '}
+                  <code>{'{{scene_scale}}'}</code>{' '}
                   <code>{'{{product_action}}'}</code> <code>{'{{speech_cue}}'}</code>{' '}
                   <code>{'{{camera_motion}}'}</code> <code>{'{{duration}}'}</code>{' '}
                   <code>{'{{aspect_ratio}}'}</code>

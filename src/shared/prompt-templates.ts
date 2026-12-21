@@ -615,6 +615,43 @@ export function extractCleanSellingPoint(product: ProductItem | null, seedIdx?: 
   return inferred[idx];
 }
 
+export function extractAllSellingPoints(product: ProductItem | null, maxPoints = 4): string {
+  const isBoilerplate = (sp: string) =>
+    !sp ||
+    sp.length < 6 ||
+    /^(นำเข้า|จากคลัง|จากไฟล์|ค่าคอม|affiliate|ดึงตรง|ส่งตรง|สินค้าจากคลัง|ใช้งานง่ายในบ้าน\s*ช่วยให้กิจวัตร|ดีไซน์มินิมอลสะอาดตา\s*จัดวางเข้ากับทุกมุมห้อง|วัสดุคุณภาพดี\s*ทนทาน\s*คุ้มค่ากับการใช้งานระยะยาว)/i.test(
+      sp,
+    );
+  const collected: string[] = [];
+  const seen = new Set<string>();
+  const addPoint = (raw: string) => {
+    const cleaned = trimAtWordBoundary(sanitizeForAiMediaPrompt(raw), 46);
+    if (!cleaned || isBoilerplate(cleaned)) return;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    collected.push(cleaned);
+  };
+  if (Array.isArray(product?.sellingPoints)) {
+    for (const sp of product.sellingPoints) {
+      addPoint(sp);
+      if (collected.length >= maxPoints) break;
+    }
+  }
+  const desc = sanitizeForAiMediaPrompt(product?.description || '');
+  if (collected.length < 2 && desc && desc.length >= 8 && desc.length <= 90) {
+    addPoint(desc);
+  }
+  if (collected.length < 2) {
+    const inferred = classifyProductDomain(product?.name || '').sellingPoints;
+    for (const sp of inferred) {
+      addPoint(sp);
+      if (collected.length >= maxPoints) break;
+    }
+  }
+  return collected.slice(0, maxPoints).join(' • ');
+}
+
 export interface ProductScaleScene {
   isLargeItem: boolean;
   scaleInstruction: string;
@@ -742,6 +779,7 @@ export function resolveStylePrompts(opts: {
   const productName = extractCleanProductName(opts.product, 40);
   const dom = classifyProductDomain(opts.product?.name || '');
   const sellingPoint = extractCleanSellingPoint(opts.product);
+  const allSellingPoints = extractAllSellingPoints(opts.product, 4);
   const motionHint =
     CAMERA_MOTION_VARIATIONS[Math.floor(Math.random() * CAMERA_MOTION_VARIATIONS.length)];
   const speechCue = buildVariedSpeechCue(opts.style, opts.product, opts.presenter);
@@ -778,6 +816,7 @@ export function resolveStylePrompts(opts: {
       tpl
         .replaceAll('{{product}}', productName)
         .replaceAll('{{topic}}', topicLabel)
+        .replaceAll('{{all_selling_points}}', allSellingPoints)
         .replaceAll('{{selling_point}}', sellingPoint)
         .replaceAll('{{display_text}}', displayText || trimAtWordBoundary(productName, 24))
         .replaceAll('{{presenter}}', presenterCue)

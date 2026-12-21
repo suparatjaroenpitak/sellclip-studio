@@ -401,6 +401,28 @@ export const DEFAULT_STYLES: StylePreset[] = [
     favorite: true,
     builtIn: true,
   },
+  {
+    id: 'st-meta-all-features',
+    emoji: '📋',
+    name: 'Meta.ai All-in-One Spec & Features',
+    nameTh: 'Meta.ai สรุปคุณสมบัติครบ จบในคลิปเดียว',
+    category: 'product',
+    audioMode: 'talking',
+    aspectRatio: '9:16',
+    durationSec: 10,
+    description:
+      'รวมคุณสมบัติและจุดเด่นทั้งหมดของสินค้าครบในคลิปเดียว ทั้งภาพ ป้ายจุดขายภาษาไทย และคำพูดอธิบายครบจบจาก Meta.ai (กล้องนิ่ง ตรงหัวข้อ ไม่ใช้ FFmpeg)',
+    displayTextTemplate: 'ครบจบในคลิปเดียว • {{product}}',
+    showDisplayText: true,
+    imagePromptTemplate:
+      'Photorealistic vertical {{aspect_ratio}} calm steady all-in-one product overview frame strictly on topic ({{topic}}). {{presenter}} clearly presenting {{product}} ({{scene_scale}}) with exact original shape, details, labels, and colors in crisp balanced natural daylight. Render clean bold modern Thai headline text "{{display_text}}" and neat organized rounded pill feature badges summarizing ALL key specs and features ({{all_selling_points}}) directly on the frame, uncluttered layout, high readability, no watermark.',
+    promptTemplate:
+      'Vertical {{aspect_ratio}} calm steady complete all-in-one feature summary video ({{duration}}s) strictly on topic ({{topic}}) generated natively by Meta.ai. Start steadily on {{product}} ({{scene_scale}}), then systematically present EVERY key feature and benefit in one seamless clip ({{all_selling_points}}). {{product_action}} {{camera_motion}}, calm natural expression, realistic proportions, even natural daylight, zero camera shake. {{speech_cue}} Make sure the spoken Thai explanation covers all listed product features clearly and concisely in order from start to finish within this single clip. Render crisp modern Thai headline "{{display_text}}" and neat static rounded pill callout badges listing each key feature ({{all_selling_points}}) directly inside the video, clean readable typography, no watermark.',
+    gradient: ['#0f766e', '#2563eb'],
+    badge: 'ครบจบในคลิป',
+    favorite: true,
+    builtIn: true,
+  },
 ];
 
 export const DEFAULT_PRESENTERS: PresenterProfile[] = [
