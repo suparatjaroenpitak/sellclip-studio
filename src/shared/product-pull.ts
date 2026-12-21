@@ -381,7 +381,7 @@ export function parseImportedCatalogText(
       );
       const idxProductUrl = headers.findIndex((h) => /product\s*link|ลิงก์สินค้า|url|link|ลิงก์/.test(h));
       const idxImg = headers.findIndex((h) => /img|image|photo|cover|รูป/.test(h));
-      const idxSold = headers.findIndex((h) => /sold|sales|ยอดขาย/.test(h));
+      const idxSold = headers.findIndex((h) => /sold|sales|ยอดขาย|ขายแล้ว|ขายได้|จำนวนขาย|ปริมาณการขาย/.test(h));
       const idxCategory = headers.findIndex((h) => /categor|หมวดหมู่|หมวด/.test(h));
 
       if (idxName >= 0 || idxOfferUrl >= 0 || idxProductUrl >= 0 || idxId >= 0) {
@@ -435,7 +435,7 @@ export function parseImportedCatalogText(
             price,
             commissionRate: com,
             monthlySales: sold,
-            soldLabel: soldRaw && /sold|พัน|k/i.test(soldRaw) ? soldRaw : formatSoldLabel(sold),
+            soldLabel: soldRaw && /sold|พัน|หมื่น|แสน|ล้าน|k|m|ขาย/i.test(soldRaw) ? soldRaw : formatSoldLabel(sold),
             affiliateUrl: url,
             sourcePlatform: platform,
             description: realPoints[0] || '',

@@ -1,4 +1,5 @@
 import type { ProductItem } from '@shared/types';
+import { formatSoldLabel, parseSalesNumber } from '@shared/product-pull';
 import type { StudioStore } from './store';
 
 function sleep(ms: number): Promise<void> {
@@ -200,6 +201,8 @@ interface OfferDetailInspectionResult {
   outOfStock: boolean;
   outOfStockReason?: string;
   livePrice: number;
+  soldCount?: number;
+  soldLabel?: string;
   canonicalProductUrl: string;
   mintedShortUrl: string;
   productImageUrl: string;
@@ -272,6 +275,7 @@ async function inspectShopeeOfferPageOnWindow(
       sawCommField: false,
       maxCommSeen: -1,
       price: 0,
+      soldCount: 0,
       reason: '',
     };
     window.__sellclipOfferInspect = state;
@@ -327,6 +331,41 @@ async function inspectShopeeOfferPageOnWindow(
       const rawPrice = parseNum(node.price ?? node.priceMin ?? node.price_min);
       if (rawPrice !== undefined && rawPrice > 0) {
         state.price = rawPrice > 5000000 ? Math.round(rawPrice / 100000) : rawPrice;
+      }
+      const rawSold =
+        node.sales ??
+        node.sold ??
+        node.monthlySales ??
+        node.monthly_sales ??
+        node.historicalSold ??
+        node.historical_sold ??
+        node.soldCount ??
+        node.sold_count ??
+        node.saleCount ??
+        node.sale_count ??
+        node.salesVolume ??
+        node.totalSales ??
+        node.orderCount;
+      const soldNum = parseNum(rawSold);
+      if (soldNum !== undefined && soldNum > state.soldCount) {
+        state.soldCount = Math.round(soldNum);
+      } else if (typeof rawSold === 'string') {
+        const sm = rawSold.toLowerCase().replace(/,/g, '').match(/([\\d.]+)\\s*(ล้าน|แสน|หมื่น|พัน|k|m)?/i);
+        if (sm) {
+          const n = Number(sm[1]) || 0;
+          const u = (sm[2] || '').toLowerCase();
+          const parsed =
+            u === 'ล้าน' || u === 'm'
+              ? Math.round(n * 1000000)
+              : u === 'แสน'
+                ? Math.round(n * 100000)
+                : u === 'หมื่น'
+                  ? Math.round(n * 10000)
+                  : u === 'พัน' || u === 'k'
+                    ? Math.round(n * 1000)
+                    : Math.round(n);
+          if (parsed > state.soldCount) state.soldCount = parsed;
+        }
       }
     };
     const scan = (node, depth = 0) => {
@@ -391,6 +430,7 @@ async function inspectShopeeOfferPageOnWindow(
       blankOffer: boolean;
       explicitOutOfStock: boolean;
       livePrice: number;
+      domSoldLabel: string;
       hasEnabledGetLinkBtn: boolean;
       hasDisabledGetLinkBtn: boolean;
       viewProductHref: string;
@@ -402,6 +442,7 @@ async function inspectShopeeOfferPageOnWindow(
         sawCommField: boolean;
         maxCommSeen: number;
         price: number;
+        soldCount?: number;
         reason: string;
       } | null;
     }
@@ -418,14 +459,18 @@ async function inspectShopeeOfferPageOnWindow(
             const url = location.href || '';
             const txt = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim();
             const loginOrCaptcha = /\\/login|verify|captcha/i.test(url) || (/เข้าสู่ระบบ|log in|verify to continue|captcha/i.test(txt.slice(0, 500)) && !/รายละเอียดข้อเสนอสินค้า|Product Offer Details/i.test(txt));
-            if (loginOrCaptcha) return { loginOrCaptcha: true, hasSection: false, spinning: false, blankOffer: false, explicitOutOfStock: false, livePrice: 0, hasEnabledGetLinkBtn: false, hasDisabledGetLinkBtn: false, viewProductHref: '', productImageUrl: '', jsonOffer: null };
+            if (loginOrCaptcha) return { loginOrCaptcha: true, hasSection: false, spinning: false, blankOffer: false, explicitOutOfStock: false, livePrice: 0, domSoldLabel: '', hasEnabledGetLinkBtn: false, hasDisabledGetLinkBtn: false, viewProductHref: '', productImageUrl: '', jsonOffer: null };
             const jsonOffer = window.__sellclipOfferInspect || null;
             const idx = txt.search(/รายละเอียดข้อเสนอสินค้า|Product Offer Details/i);
             const spinning = Boolean(document.querySelector('.ant-spin-spinning, [aria-busy="true"]'));
-            if (idx < 0) return { loginOrCaptcha: false, hasSection: false, spinning, blankOffer: false, explicitOutOfStock: false, livePrice: 0, hasEnabledGetLinkBtn: false, hasDisabledGetLinkBtn: false, viewProductHref: '', productImageUrl: '', jsonOffer };
+            if (idx < 0) return { loginOrCaptcha: false, hasSection: false, spinning, blankOffer: false, explicitOutOfStock: false, livePrice: 0, domSoldLabel: '', hasEnabledGetLinkBtn: false, hasDisabledGetLinkBtn: false, viewProductHref: '', productImageUrl: '', jsonOffer };
             const section = txt.slice(idx, idx + 1600);
             const priceM = section.match(/฿\\s*([\\d,]+(?:\\.\\d+)?)/);
             const livePrice = priceM ? Number(priceM[1].replace(/,/g, '')) : 0;
+            const soldM =
+              section.match(/((?:ขายแล้ว|ขายได้|ยอดขาย)\\s*[:\\s]*[\\d.,]+\\s*(?:ล้าน|แสน|หมื่น|พัน|k|m)?\\+?)/i) ||
+              section.match(/([\\d.,]+\\s*(?:ล้าน|แสน|หมื่น|พัน|k|m)?\\+?\\s*(?:sold|ขายแล้ว|ขายได้))/i);
+            const domSoldLabel = soldM ? soldM[1].trim() : '';
             const hasDashPrice = /฿\\s*-/.test(section);
             const hasDashTitle = /(?:รายละเอียดข้อเสนอสินค้า|Product Offer Details)\\s*-\\s*(?:ดูสินค้า|View Product)/i.test(section);
             const hasEmptyComm = /โซเชียลมีเดีย\\s*--\\s*--|Social Media\\s*--\\s*--/i.test(section);
@@ -470,7 +515,7 @@ async function inspectShopeeOfferPageOnWindow(
                 productImageUrl = src;
               }
             }
-            return { loginOrCaptcha: false, hasSection: true, spinning, blankOffer, explicitOutOfStock, livePrice, hasEnabledGetLinkBtn, hasDisabledGetLinkBtn, viewProductHref, productImageUrl, jsonOffer };
+            return { loginOrCaptcha: false, hasSection: true, spinning, blankOffer, explicitOutOfStock, livePrice, domSoldLabel, hasEnabledGetLinkBtn, hasDisabledGetLinkBtn, viewProductHref, productImageUrl, jsonOffer };
           })()`,
           true,
         )
@@ -618,6 +663,10 @@ async function inspectShopeeOfferPageOnWindow(
       }
     }
 
+    const effectiveSold = Math.max(
+      Number(jsonOffer?.soldCount || 0) || 0,
+      parseSalesNumber(pageState.domSoldLabel || ''),
+    );
     return {
       loginOrCaptcha: false,
       checked: true,
@@ -627,6 +676,8 @@ async function inspectShopeeOfferPageOnWindow(
         (pageState.hasEnabledGetLinkBtn || Boolean(canonicalProductUrl)),
       outOfStock: false,
       livePrice: effectivePrice,
+      soldCount: effectiveSold > 0 ? effectiveSold : undefined,
+      soldLabel: pageState.domSoldLabel || (effectiveSold > 0 ? formatSoldLabel(effectiveSold) : undefined),
       canonicalProductUrl,
       mintedShortUrl,
       productImageUrl: pageState.productImageUrl || '',
@@ -1145,7 +1196,15 @@ async function runSilentShopeeAffiliateRefresh(
   loggedIn: boolean;
   refreshedByProductId: Map<
     string,
-    { affiliateUrl?: string; price?: number; commissionRate?: number; resolvedItemId?: string; imageUrl?: string }
+    {
+      affiliateUrl?: string;
+      price?: number;
+      commissionRate?: number;
+      monthlySales?: number;
+      soldLabel?: string;
+      resolvedItemId?: string;
+      imageUrl?: string;
+    }
   >;
   outOfStockByProductId: Map<string, string>;
   stockCheckedIds: Set<string>;
@@ -1153,7 +1212,15 @@ async function runSilentShopeeAffiliateRefresh(
 }> {
   const refreshedByProductId = new Map<
     string,
-    { affiliateUrl?: string; price?: number; commissionRate?: number; resolvedItemId?: string; imageUrl?: string }
+    {
+      affiliateUrl?: string;
+      price?: number;
+      commissionRate?: number;
+      monthlySales?: number;
+      soldLabel?: string;
+      resolvedItemId?: string;
+      imageUrl?: string;
+    }
   >();
   const outOfStockByProductId = new Map<string, string>();
   const stockCheckedIds = new Set<string>();
@@ -1314,10 +1381,32 @@ async function runSilentShopeeAffiliateRefresh(
                   node.is_sold_out === true ||
                   stockNum === 0 ||
                   /DELETED|BANNED|UNLIST|SOLDOUT|OUT_OF_STOCK/.test(statusStr);
+                const rawSoldPass2 =
+                  node.sales ??
+                  node.sold ??
+                  node.monthlySales ??
+                  node.monthly_sales ??
+                  node.historicalSold ??
+                  node.historical_sold ??
+                  node.soldCount ??
+                  node.sold_count ??
+                  node.totalSales ??
+                  0;
+                let soldPass2 = 0;
+                if (typeof rawSoldPass2 === 'number' && Number.isFinite(rawSoldPass2)) soldPass2 = Math.round(rawSoldPass2);
+                else if (typeof rawSoldPass2 === 'string') {
+                  const sm = rawSoldPass2.toLowerCase().replace(/,/g, '').match(/([\\d.]+)\\s*(ล้าน|แสน|หมื่น|พัน|k|m)?/i);
+                  if (sm) {
+                    const n = Number(sm[1]) || 0;
+                    const u = (sm[2] || '').toLowerCase();
+                    soldPass2 = u === 'ล้าน' || u === 'm' ? Math.round(n * 1000000) : u === 'แสน' ? Math.round(n * 100000) : u === 'หมื่น' ? Math.round(n * 10000) : u === 'พัน' || u === 'k' ? Math.round(n * 1000) : Math.round(n);
+                  }
+                }
                 window.__sellclipRefreshOffers[String(id)] = {
                   affiliateUrl: typeof link === 'string' && /^https?:\\/\\//i.test(link) ? link : undefined,
                   price: price || undefined,
                   commissionRate: comm || undefined,
+                  monthlySales: soldPass2 > 0 ? soldPass2 : undefined,
                   soldOut,
                 };
               }
@@ -1353,7 +1442,7 @@ async function runSilentShopeeAffiliateRefresh(
         .executeJavaScript(`window.__sellclipRefreshOffers || {}`, true)
         .catch(() => ({}))) as Record<
         string,
-        { affiliateUrl?: string; price?: number; commissionRate?: number; soldOut?: boolean }
+        { affiliateUrl?: string; price?: number; commissionRate?: number; monthlySales?: number; soldOut?: boolean }
       >;
 
       for (const t of targetProducts) {
@@ -1368,6 +1457,7 @@ async function runSilentShopeeAffiliateRefresh(
               affiliateUrl: prev.affiliateUrl || hit.affiliateUrl,
               price: hit.price ?? prev.price,
               commissionRate: hit.commissionRate ?? prev.commissionRate,
+              monthlySales: Math.max(hit.monthlySales || 0, prev.monthlySales || 0) || undefined,
             });
           }
         }
@@ -1413,6 +1503,8 @@ async function runSilentShopeeAffiliateRefresh(
             ...prev,
             affiliateUrl: healedUrl || prev.affiliateUrl,
             price: inspected.livePrice > 0 ? inspected.livePrice : prev.price,
+            monthlySales: Math.max(inspected.soldCount || 0, prev.monthlySales || 0) || undefined,
+            soldLabel: inspected.soldLabel || prev.soldLabel,
             resolvedItemId: target.itemId,
             imageUrl: cachedImg || prev.imageUrl,
           });
@@ -1544,7 +1636,15 @@ export async function refreshAffiliateLinks(
   let loggedInShopee = false;
   let refreshedMap = new Map<
     string,
-    { affiliateUrl?: string; price?: number; commissionRate?: number; resolvedItemId?: string; imageUrl?: string }
+    {
+      affiliateUrl?: string;
+      price?: number;
+      commissionRate?: number;
+      monthlySales?: number;
+      soldLabel?: string;
+      resolvedItemId?: string;
+      imageUrl?: string;
+    }
   >();
   let shopeeOutOfStockMap = new Map<string, string>();
   let stockCheckedIds = new Set<string>();
@@ -1634,6 +1734,16 @@ export async function refreshAffiliateLinks(
       }
       if (fresh?.commissionRate && fresh.commissionRate > 0 && fresh.commissionRate !== prod.commissionRate) {
         prod.commissionRate = fresh.commissionRate;
+        changed = true;
+      }
+      if (fresh?.monthlySales && fresh.monthlySales > (prod.monthlySales || 0)) {
+        prod.monthlySales = fresh.monthlySales;
+        prod.soldLabel = fresh.soldLabel || formatSoldLabel(fresh.monthlySales);
+        changed = true;
+      } else if (fresh?.soldLabel && (!prod.soldLabel || prod.soldLabel === 'สินค้าใหม่')) {
+        const parsedFromLabel = parseSalesNumber(fresh.soldLabel);
+        prod.soldLabel = fresh.soldLabel;
+        if (parsedFromLabel > (prod.monthlySales || 0)) prod.monthlySales = parsedFromLabel;
         changed = true;
       }
       if (fresh?.imageUrl && (!prod.images || prod.images.length === 0 || !prod.images[0])) {

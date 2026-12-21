@@ -5,7 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { PlatformId, ProductSourcePlatform } from '@shared/types';
-import { mapPlatformCategoryToThai, parseImportedCatalogText, resolveImportedCategory } from '@shared/product-pull';
+import {
+  formatSoldLabel,
+  isBestseller1k,
+  mapPlatformCategoryToThai,
+  parseImportedCatalogText,
+  parseSalesNumber,
+  resolveImportedCategory,
+} from '@shared/product-pull';
 import { fetchShopeeImagesByItemIds } from './link-refresher';
 import type { StudioStore } from './store';
 import { inspectSystemTools } from './media';
@@ -330,6 +337,10 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
         imageUrl: clean.imageUrl || prev?.imageUrl || '',
         affiliateUrl: pickBetterUrl(prev?.affiliateUrl || '', clean.affiliateUrl),
         name: clean.name || prev?.name || '',
+        price: clean.price || prev?.price || 0,
+        commissionRate: clean.commissionRate || prev?.commissionRate || 0,
+        monthlySales: Math.max(clean.monthlySales || 0, prev?.monthlySales || 0),
+        soldLabel: clean.soldLabel || prev?.soldLabel || '',
       };
     }
 
@@ -346,7 +357,7 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
         affiliateUrl: pickBetterUrl(prev.affiliateUrl, clean.affiliateUrl),
         price: clean.price || prev.price,
         commissionRate: clean.commissionRate || prev.commissionRate,
-        monthlySales: clean.monthlySales || prev.monthlySales,
+        monthlySales: Math.max(clean.monthlySales || 0, prev.monthlySales || 0),
         soldLabel: clean.soldLabel || prev.soldLabel,
       };
     } else if (img || id) {
@@ -373,7 +384,7 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
       node.image ??
       (Array.isArray(node.images) ? node.images[0] : '');
 
-    if ((idVal || nameVal) && imgVal) {
+    if ((idVal || nameVal) && (imgVal || node.sales !== undefined || node.sold !== undefined || node.historicalSold !== undefined || node.historical_sold !== undefined || node.soldCount !== undefined || node.monthlySales !== undefined)) {
       let priceVal = node.price ?? node.priceMin ?? node.price_min ?? node.minPrice ?? 0;
       if (typeof priceVal === 'string') {
         const pm = priceVal.match(/([\\d,]+(?:\\.\\d+)?)\\s*(k|พัน|หมื่น)?/i);
@@ -386,7 +397,53 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
       let commVal = node.commissionRate ?? node.commission_rate ?? node.sellerCommissionRate ?? 0;
       if (typeof commVal === 'string') commVal = Number(commVal.replace(/[^\\d.]/g, '')) || 0;
       if (commVal > 0 && commVal < 1) commVal = Math.round(commVal * 1000) / 10;
-      const salesVal = Number(node.sales ?? node.sold ?? node.monthlySales ?? 0) || 0;
+      const parseSalesVal = (raw) => {
+        if (typeof raw === 'number' && Number.isFinite(raw)) return Math.max(0, Math.round(raw));
+        if (typeof raw === 'string') {
+          const s = raw.trim().toLowerCase().replace(/,/g, '');
+          const m = s.match(/([\\d.]+)\\s*(แสน|หมื่น|พัน|ล้าน|k|m)?/i);
+          if (!m) return 0;
+          const n = Number(m[1]) || 0;
+          const unit = (m[2] || '').toLowerCase();
+          if (unit === 'ล้าน' || unit === 'm') return Math.round(n * 1000000);
+          if (unit === 'แสน') return Math.round(n * 100000);
+          if (unit === 'หมื่น') return Math.round(n * 10000);
+          if (unit === 'พัน' || unit === 'k') return Math.round(n * 1000);
+          return Math.round(n);
+        }
+        return 0;
+      };
+      const rawSales =
+        node.sales ??
+        node.sold ??
+        node.monthlySales ??
+        node.monthly_sales ??
+        node.historicalSold ??
+        node.historical_sold ??
+        node.soldCount ??
+        node.sold_count ??
+        node.saleCount ??
+        node.sale_count ??
+        node.salesVolume ??
+        node.sales_volume ??
+        node.itemSold ??
+        node.item_sold ??
+        node.totalSales ??
+        node.total_sales ??
+        node.orderCount ??
+        node.order_count ??
+        0;
+      const salesVal = parseSalesVal(rawSales);
+      const salesStr =
+        typeof rawSales === 'string' && rawSales.trim()
+          ? rawSales.trim()
+          : salesVal >= 10000
+            ? Math.floor(salesVal / 1000) + 'พัน+ sold'
+            : salesVal >= 1000
+              ? (salesVal / 1000).toFixed(1) + 'พัน sold'
+              : salesVal > 0
+                ? salesVal + ' sold'
+                : '';
       const shopVal =
         node.shopId ??
         node.shop_id ??
@@ -414,6 +471,7 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
         price: priceVal,
         commissionRate: commVal,
         monthlySales: salesVal,
+        soldLabel: salesStr,
         affiliateUrl: String(linkVal),
       });
     }
@@ -493,7 +551,7 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
       const text = (el.innerText || '').trim();
       if (text.length < 14 || text.length > 650) continue;
       // Must look like a single product card (contains currency or commission % or Get Link)
-      if (!/(?:฿|THB|Comm Rate|ค่าคอม|sold|Get Link|รับลิงก์)/i.test(text)) continue;
+      if (!/(?:฿|THB|Comm Rate|ค่าคอม|sold|ขายแล้ว|ขายได้|Get Link|รับลิงก์)/i.test(text)) continue;
       // Skip large wrapper containers that hold multiple cards
       if (el.querySelectorAll('button').length > 4) continue;
       const img = pickLargestProductImg(el);
@@ -516,7 +574,29 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
       const priceUnit = priceMatch && priceMatch[2] ? priceMatch[2].toLowerCase() : '';
       const parsedPrice = priceUnit === 'หมื่น' ? Math.round(rawPriceNum * 10000) : (priceUnit === 'k' || priceUnit === 'พัน') ? Math.round(rawPriceNum * 1000) : rawPriceNum;
       const comMatch = text.match(/(?:Comm\\s*Rate|ค่าคอม|คอม)\\s*[:\\s]*([\\d.]+)\\s*%/i) || text.match(/([\\d.]+)\\s*%/);
-      const soldMatch = text.match(/([\\d.,]+\\s*(?:พัน|หมื่น|k)?\\+?\\s*sold|ขายแล้ว\\s*[\\d.,]+\\s*(?:พัน|หมื่น|k)?\\+?)/i);
+      const soldMatch =
+        text.match(/((?:ขายแล้ว|ขายได้|ยอดขาย)\\s*[:\\s]*[\\d.,]+\\s*(?:ล้าน|แสน|หมื่น|พัน|k|m)?\\+?)/i) ||
+        text.match(/([\\d.,]+\\s*(?:ล้าน|แสน|หมื่น|พัน|k|m)?\\+?\\s*(?:sold|ขายแล้ว|ขายได้|ชิ้น\\s*\\/\\s*เดือน))/i) ||
+        lines.find((l) => /^[\\d.,]+\\s*(?:ล้าน|แสน|หมื่น|พัน|k|m)\\+?(?:\\s*(?:sold|ขายแล้ว|ขายได้|ชิ้น.*))?$/i.test(l) && !/฿|%/.test(l))?.match(/(.+)/);
+      const parsedSoldLabel = soldMatch ? soldMatch[1].trim() : '';
+      let parsedSoldNum = 0;
+      if (parsedSoldLabel) {
+        const sm = parsedSoldLabel.toLowerCase().replace(/,/g, '').match(/([\\d.]+)\\s*(ล้าน|แสน|หมื่น|พัน|k|m)?/i);
+        if (sm) {
+          const n = Number(sm[1]) || 0;
+          const u = (sm[2] || '').toLowerCase();
+          parsedSoldNum =
+            u === 'ล้าน' || u === 'm'
+              ? Math.round(n * 1000000)
+              : u === 'แสน'
+                ? Math.round(n * 100000)
+                : u === 'หมื่น'
+                  ? Math.round(n * 10000)
+                  : u === 'พัน' || u === 'k'
+                    ? Math.round(n * 1000)
+                    : Math.round(n);
+        }
+      }
       const href = el.querySelector('a[href]')?.href || '';
       const offerIdMatch = href.match(/affiliate\\.shopee\\.co\\.th\\/offer\\/product_offer\\/(\\d{7,19})/i)?.[1] || '';
       const idMatch =
@@ -540,7 +620,8 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
         imageUrl: img,
         price: parsedPrice,
         commissionRate: comMatch ? Number(comMatch[1]) : 8,
-        soldLabel: soldMatch ? soldMatch[1] : '',
+        monthlySales: parsedSoldNum,
+        soldLabel: parsedSoldLabel,
         affiliateUrl: cleanHref,
       });
     }
@@ -780,13 +861,23 @@ export function createElectronSessionLauncher(
           const cachedImg = rawImg
             ? await cacheImageLocally(sess, rawImg, referer)
             : existingImgByExtId.get(extId) || '';
+          const effSales = Math.max(
+            row.monthlySales || 0,
+            matched?.monthlySales || 0,
+            parseSalesNumber(row.soldLabel || ''),
+            parseSalesNumber(matched?.soldLabel || ''),
+          );
+          const rawLabel =
+            (row.soldLabel && row.soldLabel !== 'สินค้าใหม่' ? row.soldLabel : '') ||
+            matched?.soldLabel ||
+            '';
           return {
             externalProductId: extId,
             name: itemName,
             price: row.price || matched?.price || 0,
             commissionRate: row.commissionRate || matched?.commissionRate || 8,
-            monthlySales: row.monthlySales || matched?.monthlySales || 0,
-            soldLabel: row.soldLabel || matched?.soldLabel || '',
+            monthlySales: effSales,
+            soldLabel: rawLabel || (effSales > 0 ? formatSoldLabel(effSales) : ''),
             affiliateUrl: row.affiliateUrl || matched?.affiliateUrl || '',
             image: cachedImg,
             category: resolveImportedCategory(itemName, sourceTabCategory || row.category),
@@ -836,7 +927,8 @@ export function createElectronSessionLauncher(
         source: 'csv_intercept',
       });
       const withPhotos = sliced.filter((x) => Boolean(x.image)).length;
-      const summary = `✅ นำเข้าอัตโนมัติสำเร็จ ${sliced.length} รายการ (เพิ่มใหม่ ${res.addedCount} / อัปเดต ${res.updatedCount} • รูปครบ ${withPhotos}/${sliced.length})`;
+      const best1k = sliced.filter((x) => isBestseller1k(x)).length;
+      const summary = `✅ นำเข้าอัตโนมัติสำเร็จ ${sliced.length} รายการ (เพิ่มใหม่ ${res.addedCount} / อัปเดต ${res.updatedCount} • รูปครบ ${withPhotos}/${sliced.length}${best1k > 0 ? ` • 🔥 ขายดี 1,000+: ${best1k}` : ''})`;
       await notifyPullWindow(ctx.win, summary, false);
       ctx.callbacks.onStatusMessage?.(summary, 'ok');
       setTimeout(() => {
@@ -923,13 +1015,14 @@ export function createElectronSessionLauncher(
             c.affiliateUrl && !/affiliate\.shopee\.co\.th\/offer\//i.test(c.affiliateUrl)
               ? c.affiliateUrl
               : fallbackUrl;
+          const effSales = Math.max(c.monthlySales || 0, parseSalesNumber(c.soldLabel || ''));
           return {
             externalProductId: itemId,
             name: c.name,
             price: c.price || 0,
             commissionRate: c.commissionRate || 8,
-            monthlySales: c.monthlySales || 0,
-            soldLabel: c.soldLabel || '',
+            monthlySales: effSales,
+            soldLabel: c.soldLabel || (effSales > 0 ? formatSoldLabel(effSales) : ''),
             affiliateUrl: safeAffUrl,
             image: cachedImg,
             category: resolveImportedCategory(c.name, sourceTabCategory),
@@ -946,7 +1039,8 @@ export function createElectronSessionLauncher(
         items,
         source: 'page_capture',
       });
-      const summary = `✅ ดึงจากหน้าเว็บสำเร็จ ${items.length} รายการ (เพิ่มใหม่ ${res.addedCount} / อัปเดต ${res.updatedCount} • พร้อมรูปทุกรายการ)`;
+      const best1k = items.filter((x) => isBestseller1k(x)).length;
+      const summary = `✅ ดึงจากหน้าเว็บสำเร็จ ${items.length} รายการ (เพิ่มใหม่ ${res.addedCount} / อัปเดต ${res.updatedCount} • พร้อมรูปทุกรายการ${best1k > 0 ? ` • 🔥 ขายดี 1,000+: ${best1k}` : ''})`;
       await notifyPullWindow(ctx.win, summary, false);
       ctx.callbacks.onStatusMessage?.(summary, 'ok');
       setTimeout(() => {
