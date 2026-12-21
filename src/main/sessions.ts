@@ -574,7 +574,9 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
       const rawPriceNum = priceMatch ? Number(priceMatch[1].replace(/,/g, '')) : 0;
       const priceUnit = priceMatch && priceMatch[2] ? priceMatch[2].toLowerCase() : '';
       const parsedPrice = priceUnit === 'หมื่น' ? Math.round(rawPriceNum * 10000) : (priceUnit === 'k' || priceUnit === 'พัน') ? Math.round(rawPriceNum * 1000) : rawPriceNum;
-      const comMatch = text.match(/(?:Comm\\s*Rate|ค่าคอม|คอม)\\s*[:\\s]*([\\d.]+)\\s*%/i) || text.match(/([\\d.]+)\\s*%/);
+      const comMatch =
+        text.match(/(?:Comm(?:ission)?\\s*Rate|อัตราค่าคอม(?:มิชชั่?น|มิชชัน)?|ค่าคอม(?:มิชชั่?น|มิชชัน)?)\\s*[:\\s]*([\\d.]+)\\s*%/i) ||
+        lines.find((l) => /%/.test(l) && !/ลด|off/i.test(l))?.match(/([\\d.]+)\\s*%/);
       const soldMatch =
         text.match(/((?:ขายแล้ว|ขายได้|ยอดขาย)\\s*[:\\s]*[\\d.,]+\\s*(?:ล้าน|แสน|หมื่น|พัน|k|m)?\\+?)/i) ||
         text.match(/([\\d.,]+\\s*(?:ล้าน|แสน|หมื่น|พัน|k|m)?\\+?\\s*(?:sold|ขายแล้ว|ขายได้|ชิ้น\\s*\\/\\s*เดือน))/i) ||
@@ -1122,7 +1124,7 @@ export function createElectronSessionLauncher(
             .executeJavaScript(
               `(() => {
                 const txt = document.body?.innerText || '';
-                const hasOffer = /Product Offer|Commissions XTRA|Batch Get Link|Select all products/i.test(txt);
+                const hasOffer = /Product Offer|Commissions XTRA|Batch Get Link|Select all products|ข้อเสนอ\\s*ผลิตภัณฑ์|ข้อเสนอสินค้า|ค่าคอมพิเศษ|สินค้าขายดี|รับสินค้ารีวิวฟรี|เลือกผลิตภัณฑ์ทั้งหมด|เลือกสินค้าทั้งหมด|รับลิงก์แบบทีเดียว|ค้นหาสินค้าช้อปปี้|เอา\\s*ลิงก์/i.test(txt);
                 const hasImgs = document.querySelectorAll('img').length >= 6;
                 return hasOffer && hasImgs;
               })()`,
@@ -1144,66 +1146,88 @@ export function createElectronSessionLauncher(
         const kw = autoPull.keyword.trim();
         await notifyPullWindow(ctx.win, `🔍 กำลังค้นหาคำว่า "${kw}" บน Shopee Affiliate...`);
         await ctx.win.webContents.executeJavaScript(resetCatalogScript, true).catch(() => {});
-        await ctx.win.webContents
-          .executeJavaScript(
-            `((kw) => {
-              const input =
-                document.querySelector('input[placeholder*="Search" i]') ||
-                document.querySelector('input[placeholder*="ค้นหา" i]') ||
-                document.querySelector('input[type="text"]');
-              if (input) {
+        const searched = Boolean(
+          await ctx.win.webContents
+            .executeJavaScript(
+              `((kw) => {
+                const input =
+                  document.querySelector('input[placeholder*="ค้นหาสินค้า" i]') ||
+                  document.querySelector('input[placeholder*="ช้อปปี้" i]') ||
+                  document.querySelector('input[placeholder*="ค้นหา" i]') ||
+                  document.querySelector('input[placeholder*="Search" i]') ||
+                  document.querySelector('input[type="text"]');
+                if (!input) return false;
                 input.focus();
                 const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
                 if (proto?.set) proto.set.call(input, kw);
                 else input.value = kw;
                 input.dispatchEvent(new Event('input', { bubbles: true }));
                 input.dispatchEvent(new Event('change', { bubbles: true }));
-                const searchBtn = Array.from(document.querySelectorAll('button')).find((b) =>
-                  /^search$|^ค้นหา$/i.test((b.innerText || '').trim()),
+                const searchBtn = Array.from(document.querySelectorAll('button, .ant-input-search-button, [role="button"]')).find((b) =>
+                  /^(search|ค้นหา)$/i.test((b.innerText || '').replace(/\\s+/g, ' ').trim()),
                 );
-                if (searchBtn) searchBtn.click();
-                else input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, bubbles: true }));
-              }
-            })(${JSON.stringify(kw)})`,
-            true,
-          )
-          .catch(() => {});
-        await wait(pauseMs + 2200);
-      } else if (autoPull.categoryTab && autoPull.categoryTab !== 'All') {
-        const cat = autoPull.categoryTab;
-        const tabAliases: Record<string, string[]> = {
-          'Commissions XTRA': ['commissions xtra', 'commission xtra', 'extra comm', 'ค่าคอมพิเศษ', 'คอมมิชชันพิเศษ', 'xtra'],
-          'Top Performing': ['top performing', 'best selling', 'top sales', 'ขายดีสูงสุด', 'สินค้าขายดี', 'ขายดี', 'ยอดนิยม'],
-          'Free Sample': ['free sample', 'ตัวอย่างฟรี', 'ขอตัวอย่างฟรี'],
-          'Gaming & Accessories': ['gaming & accessories', 'gaming', 'เกมและอุปกรณ์เสริม', 'เกม'],
-          'Mobile & Tablets': ['mobile & tablets', 'mobile', 'มือถือและแท็บเล็ต', 'มือถือ'],
-          'Computers & Laptops': ['computers & laptops', 'computers', 'laptops', 'คอมพิวเตอร์และแล็ปท็อป', 'คอมพิวเตอร์'],
-          'Sports & Outdoors': ['sports & outdoors', 'sports', 'กีฬาและกิจกรรมกลางแจ้ง', 'กีฬา'],
-        };
-        const aliases = tabAliases[cat] || [cat.toLowerCase()];
-        await notifyPullWindow(ctx.win, `📂 กำลังเปิดหมวด "${cat}"...`);
-        await ctx.win.webContents.executeJavaScript(resetCatalogScript, true).catch(() => {});
-        await ctx.win.webContents
-          .executeJavaScript(
-            `((aliases) => {
-              const tabs = Array.from(document.querySelectorAll('[role="tab"], .ant-tabs-tab, div, span, a'));
-              const hit =
-                tabs.find((el) => {
-                  const t = (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-                  const r = el.getBoundingClientRect();
-                  return r.height > 10 && r.height < 64 && r.top > 40 && r.top < 700 && aliases.some((a) => t === a);
-                }) ||
-                tabs.find((el) => {
-                  const t = (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-                  const r = el.getBoundingClientRect();
-                  return r.height > 10 && r.height < 64 && r.top > 40 && r.top < 700 && aliases.some((a) => a.length >= 4 && t.includes(a));
-                });
-              if (hit) hit.click();
-            })(${JSON.stringify(aliases)})`,
-            true,
-          )
-          .catch(() => {});
-        await wait(pauseMs + 2200);
+                if (searchBtn) {
+                  searchBtn.click();
+                  return true;
+                }
+                input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                input.dispatchEvent(new KeyboardEvent('keypress', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                return true;
+              })(${JSON.stringify(kw)})`,
+              true,
+            )
+            .catch(() => false),
+        );
+        if (!searched) {
+          await notifyPullWindow(ctx.win, '⚠️ ไม่พบช่องค้นหาบนหน้า Shopee Affiliate', true);
+        }
+        await wait(pauseMs + 2400);
+      } else {
+        const effectiveCat =
+          autoPull.categoryTab && autoPull.categoryTab !== 'All'
+            ? autoPull.categoryTab
+            : autoPull.sortBy === 'commission'
+              ? 'Commissions XTRA'
+              : autoPull.sortBy === 'sales'
+                ? 'Top Performing'
+                : 'All';
+        if (effectiveCat !== 'All') {
+          const tabAliases: Record<string, string[]> = {
+            'Commissions XTRA': ['commissions xtra', 'commission xtra', 'extra comm', 'ค่าคอมพิเศษ', 'คอมมิชชันพิเศษ', 'xtra'],
+            'Top Performing': ['top performing', 'best selling', 'top sales', 'สินค้าขายดี', 'ขายดีสูงสุด', 'ขายดี', 'ยอดนิยม'],
+            'Free Sample': ['free sample', 'รับสินค้ารีวิวฟรี', 'ตัวอย่างฟรี', 'ขอตัวอย่างฟรี'],
+            'Gaming & Accessories': ['gaming & accessories', 'gaming', 'เกมและอุปกรณ์เสริม', 'เกม'],
+            'Sports & Outdoors': ['sports & outdoors', 'sports', 'กีฬาและกิจกรรมกลางแจ้ง', 'กีฬา'],
+            'Home & Living': ['home & living', 'เครื่องใช้ในบ้าน'],
+            'Mobile & Tablets': ['mobile & tablets', 'mobile', 'มือถือ และแท็บเล็ต', 'มือถือและแท็บเล็ต', 'มือถือ'],
+            'Computers & Laptops': ['computers & laptops', 'computers', 'laptops', 'คอมพิวเตอร์และแล็ปท็อป', 'คอมพิวเตอร์'],
+          };
+          const aliases = tabAliases[effectiveCat] || [effectiveCat.toLowerCase()];
+          await notifyPullWindow(ctx.win, `📂 กำลังเปิดหมวด "${effectiveCat}"...`);
+          await ctx.win.webContents.executeJavaScript(resetCatalogScript, true).catch(() => {});
+          await ctx.win.webContents
+            .executeJavaScript(
+              `((aliases) => {
+                const tabs = Array.from(document.querySelectorAll('[role="tab"], .ant-tabs-tab, div, span, a'));
+                const hit =
+                  tabs.find((el) => {
+                    const t = (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                    const r = el.getBoundingClientRect();
+                    return r.height > 10 && r.height < 64 && r.top > 40 && r.top < 700 && aliases.some((a) => t === a);
+                  }) ||
+                  tabs.find((el) => {
+                    const t = (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                    const r = el.getBoundingClientRect();
+                    return r.height > 10 && r.height < 64 && r.top > 40 && r.top < 700 && aliases.some((a) => a.length >= 4 && t.includes(a));
+                  });
+                if (hit) hit.click();
+              })(${JSON.stringify(aliases)})`,
+              true,
+            )
+            .catch(() => {});
+          await wait(pauseMs + 2200);
+        }
       }
 
       // Step 1C: Sync sort order in the Shopee Affiliate browser ("ค่าคอมสูงสุด" vs "ขายดีสุด")!
@@ -1308,7 +1332,7 @@ export function createElectronSessionLauncher(
               `(() => {
                 const labels = Array.from(document.querySelectorAll('label, span, div'));
                 const target = labels.find((el) =>
-                  /select all products on this page|เลือกสินค้าทั้งหมดในหน้านี้/i.test((el.innerText || '').trim()),
+                  /select all products on this page|เลือกผลิตภัณฑ์ทั้งหมดในหน้านี้|เลือกสินค้าทั้งหมดในหน้านี้/i.test((el.innerText || '').replace(/\\s+/g, ' ').trim()),
                 );
                 if (!target) return false;
                 const cb = target.querySelector('input[type="checkbox"]') || target.closest('label')?.querySelector('input[type="checkbox"]');
@@ -1327,7 +1351,7 @@ export function createElectronSessionLauncher(
             .executeJavaScript(
               `(() => {
                 const btns = Array.from(document.querySelectorAll('button'));
-                const batchBtn = btns.find((b) => /batch get link|รับลิงก์แบบกลุ่ม|รับลิงก์หลายรายการ/i.test((b.innerText || '').trim()));
+                const batchBtn = btns.find((b) => /batch get link|รับลิงก์แบบทีเดียว|รับลิงก์แบบกลุ่ม|รับลิงก์หลายรายการ/i.test((b.innerText || '').replace(/\\s+/g, ' ').trim()));
                 if (batchBtn && !batchBtn.disabled) batchBtn.click();
               })()`,
               true,
@@ -1345,7 +1369,7 @@ export function createElectronSessionLauncher(
                   document.querySelector('[role="dialog"]') ||
                   document.body;
                 const btns = Array.from(modal.querySelectorAll('button'));
-                const getLinkBtn = btns.find((b) => /^(get link|รับลิงก์)$/i.test((b.innerText || '').trim()));
+                const getLinkBtn = btns.find((b) => /^(get link|รับลิงก์|เอา\\s*ลิงก์)$/i.test((b.innerText || '').replace(/\\s+/g, ' ').trim()));
                 if (getLinkBtn && !getLinkBtn.disabled) getLinkBtn.click();
               })()`,
               true,

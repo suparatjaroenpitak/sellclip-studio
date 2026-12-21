@@ -1405,9 +1405,10 @@ export const ProductsPage: React.FC = () => {
                     <option value="Top Performing">Top Performing (ขายดีสูงสุด)</option>
                     <option value="Free Sample">Free Sample (ขอตัวอย่างฟรี)</option>
                     <option value="Gaming & Accessories">Gaming & Accessories</option>
-                    <option value="Mobile & Tablets">Mobile & Tablets</option>
+                    <option value="Mobile & Tablets">Mobile & Tablets (มือถือ และแท็บเล็ต)</option>
+                    <option value="Home & Living">Home & Living (เครื่องใช้ในบ้าน)</option>
                     <option value="Computers & Laptops">Computers & Laptops</option>
-                    <option value="Sports & Outdoors">Sports & Outdoors</option>
+                    <option value="Sports & Outdoors">Sports & Outdoors (กีฬาและกิจกรรมกลางแจ้ง)</option>
                   </Select>
                 </div>
               ) : (
