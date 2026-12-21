@@ -589,10 +589,85 @@ async function dismissMetaPopups(win: import('electron').BrowserWindow): Promise
   return dismissedAny;
 }
 
+const FIND_META_SEND_BUTTON_SCRIPT = `(() => {
+  const box =
+    document.querySelector('[contenteditable="true"][role="textbox"]') ||
+    document.querySelector('div[contenteditable="true"]') ||
+    document.querySelector('textarea');
+  const boxRect = box ? box.getBoundingClientRect() : null;
+  if (!boxRect) return null;
+
+  const ignoreRe = /stop|cancel|หยุด|ยกเลิก|สร้างตาราง|ดึงข้อความ|ตาราง|create\\s*table|extract\\s*text|รูปอินสแตนท์|instant|ไมค์|เสียง|mic|voice|dictat|attach|upload|แนบ|อัปโหลด|สร้างรูปภาพ|สร้างวิดีโอ|สร้างภาพ/i;
+
+  const allControls = Array.from(document.querySelectorAll('button, [role="button"]')).filter((b) => {
+    if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+    if (b.id === 'sellclip-hud-action' || b.closest?.('#sellclip-ai-hud')) return false;
+    const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).replace(/\\s+/g, ' ').trim();
+    if (ignoreRe.test(lbl)) return false;
+    const r = b.getBoundingClientRect();
+    return r.width >= 20 && r.height >= 20 && r.width <= 120 && r.height <= 64 && r.top >= 0 && r.bottom <= window.innerHeight;
+  });
+
+  // Priority 1: Explicit Send / Submit aria-label ONLY (never bare "สร้าง", which hijacks "สร้างตาราง"!)
+  const labeled = allControls.filter((b) => {
+    const aria = (b.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+    const txt = (b.innerText || '').replace(/\\s+/g, ' ').trim();
+    const lbl = aria || txt;
+    return /^(?:send(?:\\s+message|\\s+prompt)?|submit|ส่ง(?:ข้อความ|คำถาม)?)$/i.test(lbl);
+  });
+  if (labeled.length > 0) {
+    labeled.sort((a, b) => {
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      const da = Math.hypot(ra.right - boxRect.right, ra.bottom - boxRect.bottom);
+      const db = Math.hypot(rb.right - boxRect.right, rb.bottom - boxRect.bottom);
+      return da - db;
+    });
+    const r = labeled[0].getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, matched: 'label' };
+  }
+
+  // Priority 2: Bottom-right circular icon button inside the composer action row (Meta.ai blue ↑ Send button)
+  const bottomRight = allControls.filter((b) => {
+    const r = b.getBoundingClientRect();
+    const nearRight = r.left >= boxRect.left + boxRect.width * 0.65 && r.right <= boxRect.right + 80;
+    const nearBottom = r.top >= boxRect.bottom - 18 && r.bottom <= boxRect.bottom + 96;
+    const isIconLike = r.width <= 54 && r.height <= 54 && (b.innerText || '').trim().length <= 2;
+    return nearRight && nearBottom && isIconLike;
+  });
+  if (bottomRight.length > 0) {
+    bottomRight.sort((a, b) => {
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      if (Math.abs(rb.right - ra.right) > 6) return rb.right - ra.right;
+      return rb.bottom - ra.bottom;
+    });
+    const r = bottomRight[0].getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, matched: 'bottom-right' };
+  }
+
+  // Priority 3: Any rightmost control sitting below the composer bottom edge (handles non-standard widths)
+  const belowRow = allControls.filter((b) => {
+    const r = b.getBoundingClientRect();
+    return (
+      r.left >= boxRect.left + boxRect.width * 0.5 &&
+      r.right <= boxRect.right + 80 &&
+      r.top >= boxRect.top + boxRect.height * 0.5 &&
+      r.bottom <= boxRect.bottom + 110
+    );
+  });
+  if (belowRow.length > 0) {
+    belowRow.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+    const r = belowRow[0].getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, matched: 'rightmost-lower' };
+  }
+  return null;
+})()`;
+
 /**
  * Self-healing guard: if a prompt is still sitting unsent inside the Meta.ai composer
- * (e.g. blocked by a "ต้องการคำแนะนำไหม" popup or lost window focus), dismiss popups,
- * focus window, click Send ↑, and press trusted Enter so generation never stalls!
+ * (e.g. blocked by a "ต้องการคำแนะนำไหม" popup, tall pasted prompt toolbar, or lost window focus),
+ * dismiss popups, focus window, click the real blue Send ↑ button, and press trusted Enter so generation never stalls!
  */
 async function ensurePromptSubmitted(win: import('electron').BrowserWindow): Promise<boolean> {
   if (win.isDestroyed()) return false;
@@ -619,7 +694,7 @@ async function ensurePromptSubmitted(win: import('electron').BrowserWindow): Pro
         return {
           unsent: true,
           boxX: br.left + Math.min(80, br.width / 2),
-          boxY: br.top + Math.min(24, br.height / 2),
+          boxY: br.top + Math.min(Math.max(24, br.height - 24), br.height / 2),
         };
       })()`,
       true,
@@ -631,47 +706,15 @@ async function ensurePromptSubmitted(win: import('electron').BrowserWindow): Pro
     if (!safeFocusWindow(win)) return false;
     await sleep(200);
 
-    // Locate Send button near composer
+    // Locate the real bottom-right Send ↑ button (strictly excluding "สร้างตาราง" / "ดึงข้อความ" / mic!)
     const sendCoords = (await win.webContents.executeJavaScript(
-      `(() => {
-        const box =
-          document.querySelector('[contenteditable="true"][role="textbox"]') ||
-          document.querySelector('div[contenteditable="true"]') ||
-          document.querySelector('textarea');
-        const boxRect = box ? box.getBoundingClientRect() : null;
-        if (!boxRect) return null;
-
-        const allControls = Array.from(document.querySelectorAll('button, [role="button"]')).filter((b) => {
-          if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
-          if (b.id === 'sellclip-hud-action' || b.closest?.('#sellclip-ai-hud')) return false;
-          const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).toLowerCase();
-          if (/stop|cancel|หยุด|ยกเลิก/i.test(lbl)) return false;
-          const r = b.getBoundingClientRect();
-          return r.width >= 20 && r.height >= 20 && r.width <= 140 && r.top >= 0 && r.bottom <= window.innerHeight;
-        });
-
-        const nearComposer = allControls.filter((b) => {
-          const r = b.getBoundingClientRect();
-          return (
-            r.left >= boxRect.left + boxRect.width * 0.5 &&
-            r.right <= boxRect.right + 80 &&
-            r.top >= boxRect.top - 20 &&
-            r.bottom <= boxRect.bottom + 110
-          );
-        });
-        if (nearComposer.length > 0) {
-          nearComposer.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
-          const r = nearComposer[0].getBoundingClientRect();
-          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-        }
-        return null;
-      })()`,
+      FIND_META_SEND_BUTTON_SCRIPT,
       true,
-    )) as { x: number; y: number } | null;
+    )) as { x: number; y: number; matched: string } | null;
 
     if (sendCoords) {
       await trustedClickAt(win, sendCoords.x, sendCoords.y);
-      await sleep(900);
+      await sleep(950);
     }
 
     // Re-check if still unsent -> focus composer & send trusted Return key!
@@ -697,7 +740,7 @@ async function ensurePromptSubmitted(win: import('electron').BrowserWindow): Pro
       await trustedClickAt(win, state.boxX, state.boxY);
       await sleep(220);
       await trustedPressEnter(win);
-      await sleep(900);
+      await sleep(950);
     }
     return true;
   } catch {
@@ -772,62 +815,9 @@ async function fillPromptAndSubmit(
   // Dismiss any popup (e.g. "ต้องการคำแนะนำไหม") that appeared while typing/pasting
   await dismissMetaPopups(win);
 
-  // Locate Send button — Meta.ai uses <div role="button"> (NOT <button>!) with a circular blue icon at bottom-right of composer
+  // Locate the real bottom-right Send ↑ button using shared strict selector
   const sendCoords = (await win.webContents.executeJavaScript(
-    `(() => {
-      const box =
-        document.querySelector('[contenteditable="true"][role="textbox"]') ||
-        document.querySelector('div[contenteditable="true"]') ||
-        document.querySelector('textarea');
-      const boxRect = box ? box.getBoundingClientRect() : null;
-
-      const allControls = Array.from(document.querySelectorAll('button, [role="button"]')).filter((b) => {
-        if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
-        if (b.id === 'sellclip-hud-action' || b.closest?.('#sellclip-ai-hud')) return false;
-        const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).toLowerCase();
-        // Never click a Stop / Cancel button!
-        if (/stop|cancel|หยุด|ยกเลิก/i.test(lbl)) return false;
-        const r = b.getBoundingClientRect();
-        return r.width >= 20 && r.height >= 20 && r.width <= 140 && r.top >= 0 && r.bottom <= window.innerHeight;
-      });
-
-      // Priority 1: Explicit aria-label or text matching Send / ส่ง / Submit / Generate
-      const labeled = allControls.filter((b) => {
-        const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).toLowerCase();
-        return /send|submit|generate|create|ส่งข้อความ|ส่งคำถาม|^ส่ง$|สร้าง/i.test(lbl) && !/สร้างรูปภาพ|สร้างวิดีโอ|สร้างภาพ/.test(lbl);
-      });
-      if (labeled.length > 0) {
-        // Pick the one closest to the composer box
-        labeled.sort((a, b) => {
-          const ra = a.getBoundingClientRect();
-          const rb = b.getBoundingClientRect();
-          const da = boxRect ? Math.hypot(ra.right - boxRect.right, ra.bottom - boxRect.bottom) : 0;
-          const db = boxRect ? Math.hypot(rb.right - boxRect.right, rb.bottom - boxRect.bottom) : 0;
-          return da - db;
-        });
-        const r = labeled[0].getBoundingClientRect();
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2, matched: 'label' };
-      }
-
-      // Priority 2: Rightmost circular button near bottom-right of the composer container (Meta.ai blue ↑ button)
-      if (boxRect) {
-        const nearComposer = allControls.filter((b) => {
-          const r = b.getBoundingClientRect();
-          return (
-            r.left >= boxRect.left + boxRect.width * 0.5 &&
-            r.right <= boxRect.right + 80 &&
-            r.top >= boxRect.top - 20 &&
-            r.bottom <= boxRect.bottom + 110
-          );
-        });
-        if (nearComposer.length > 0) {
-          nearComposer.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
-          const r = nearComposer[0].getBoundingClientRect();
-          return { x: r.left + r.width / 2, y: r.top + r.height / 2, matched: 'rightmost' };
-        }
-      }
-      return null;
-    })()`,
+    FIND_META_SEND_BUTTON_SCRIPT,
     true,
   )) as { x: number; y: number; matched: string } | null;
 
@@ -2769,7 +2759,7 @@ export async function runAiBrowserGeneration(
             if (vidPollTick <= 6 || vidPollTick % 4 === 0) {
               await dismissMetaPopups(vidWin);
             }
-            if (vidPollTick <= 6) {
+            if (vidPollTick <= 8 || vidPollTick % 5 === 0) {
               await ensurePromptSubmitted(vidWin);
             }
             if (vidPollTick === 1 || vidPollTick === 3 || vidPollTick % 5 === 0) {

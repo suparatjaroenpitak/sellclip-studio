@@ -52,6 +52,9 @@ export function sanitizeForAiMediaPrompt(raw: string): string {
     .replace(/[\uFFFD\uD800-\uDFFF]/g, ' ')
     .replace(/【[^】]*】/g, ' ')
     .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/^[^\s\[]*\]\s*/g, ' ')
+    .replace(/[\[\]]/g, ' ')
+    .replace(/ติดตั้งรถแล้ว|ติดตั้ง\s*99%|ประกอบแล้ว\s*100%|มอบของขวัญ\s*\d+\s*ชิ้น/gi, ' ')
     .replace(
       /\((?=[^)]*(?:#|AKL|SKU|รหัส|ผ่อน|เสริม|Preorder|Spaylater|เล่นฟรี|บริษัทโดยตรง|ใส่ซิมไม่ได้|จัดทำ))[^)]*\)/gi,
       ' ',
@@ -625,7 +628,8 @@ export function extractAllSellingPoints(product: ProductItem | null, maxPoints =
   const collected: string[] = [];
   const seen = new Set<string>();
   const addPoint = (raw: string) => {
-    const cleaned = trimAtWordBoundary(sanitizeForAiMediaPrompt(raw), 46);
+    const cleanRaw = sanitizeForAiMediaPrompt(raw);
+    const cleaned = cleanRaw.length <= 72 ? cleanRaw : trimAtWordBoundary(cleanRaw, 72);
     if (!cleaned || isBoilerplate(cleaned)) return;
     const key = cleaned.toLowerCase();
     if (seen.has(key)) return;
