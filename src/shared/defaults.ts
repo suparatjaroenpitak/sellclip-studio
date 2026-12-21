@@ -7,7 +7,7 @@ import type {
   WatermarkPreset,
 } from './types';
 import { inferRealSellingPointsFromProduct, sanitizeForAiMediaPrompt } from './prompt-templates';
-import { inferThaiCategory } from './product-pull';
+import { formatSoldLabel, getEffectiveSalesCount, inferThaiCategory } from './product-pull';
 
 export const THAI_FONT_CATALOG = [
   { id: 'IBM Plex Sans Thai', label: 'IBM Plex Sans Thai (Clean Modern)' },
@@ -1048,14 +1048,24 @@ export function migrateStudioDatabase(
       const refreshedCategory =
         prevVersion < 10 && !prod.aiCategorized ? inferThaiCategory(prod.name || '') : prod.category;
 
+      const effSales = Math.max(
+        getEffectiveSalesCount(prod),
+        matched?.monthlySales ? Number(matched.monthlySales) || 0 : 0,
+      );
+      const rawSoldLabel = prod.soldLabel || matched?.soldLabel || '';
+      const healedSoldLabel =
+        effSales >= 1000 && (!rawSoldLabel || rawSoldLabel === 'สินค้าใหม่')
+          ? formatSoldLabel(effSales)
+          : rawSoldLabel;
+
       return {
         ...prod,
         category: refreshedCategory || inferThaiCategory(prod.name || ''),
         externalProductId: prod.externalProductId || matched?.externalProductId || prod.id,
         description: cleanDesc,
         sellingPoints: finalPoints,
-        soldLabel: prod.soldLabel || matched?.soldLabel || '',
-        monthlySales: prod.monthlySales ?? matched?.monthlySales ?? 0,
+        soldLabel: healedSoldLabel,
+        monthlySales: effSales,
         affiliateUrl: hasValidLink
           ? prod.affiliateUrl
           : matched?.productUrl || prod.affiliateUrl || '',
@@ -1089,7 +1099,7 @@ export function migrateStudioDatabase(
   return {
     ...defaults,
     ...parsed,
-    version: 10,
+    version: 11,
     styles: mergedStyles,
     market: mergedMarket,
     products: mergedProducts,

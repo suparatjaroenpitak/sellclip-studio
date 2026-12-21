@@ -25,6 +25,7 @@ import type {
   ImageGenerationEngine,
   PostPlatform,
 } from '@shared/types';
+import { BESTSELLER_1K_CATEGORY, isBestseller1k } from '@shared/product-pull';
 import { isElectronEnv, rpc, subscribeEvents } from '@renderer/lib/api';
 import { useStudio } from '@renderer/lib/store';
 import { Badge, Button, Card, FieldLabel, Input, PageHeader, Select, Textarea } from '@renderer/components/ui';
@@ -147,9 +148,12 @@ export const AutomationPage: React.FC = () => {
 
   const categoryCounts = useMemo(() => {
     const counts = new Map<string, number>();
+    let best1k = 0;
     (db?.products || []).forEach((p) => {
       if (p.category) counts.set(p.category, (counts.get(p.category) || 0) + 1);
+      if (isBestseller1k(p)) best1k++;
     });
+    counts.set(BESTSELLER_1K_CATEGORY, best1k);
     return counts;
   }, [db]);
 
@@ -199,7 +203,7 @@ export const AutomationPage: React.FC = () => {
   ];
 
   const categories = useMemo(() => {
-    const set = new Set<string>(['ALL', 'Game', 'Accessories', 'จักรยานและจักรยานไฟฟ้า']);
+    const set = new Set<string>(['ALL', BESTSELLER_1K_CATEGORY, 'Game', 'Accessories', 'จักรยานและจักรยานไฟฟ้า']);
     (db?.products || []).forEach((p) => {
       if (p.category) set.add(p.category);
     });
@@ -287,7 +291,11 @@ export const AutomationPage: React.FC = () => {
   const isRunning = state.running;
   const aiAccounts = db.accounts.filter((a) => a.platform === config.videoEngine);
   const eligibleCount = db.products.filter((p) => {
-    if (config.categoryFilter !== 'ALL' && p.category !== config.categoryFilter) return false;
+    if (config.categoryFilter === BESTSELLER_1K_CATEGORY) {
+      if (!isBestseller1k(p)) return false;
+    } else if (config.categoryFilter !== 'ALL' && p.category !== config.categoryFilter) {
+      return false;
+    }
     if (config.productSource === 'match_platform') {
       if (config.platforms.includes('shopee') && p.sourcePlatform === 'shopee') return true;
       if (config.platforms.includes('tiktok') && p.sourcePlatform === 'tiktok') return true;
@@ -738,7 +746,9 @@ export const AutomationPage: React.FC = () => {
                 <option key={c} value={c}>
                   {c === 'ALL'
                     ? `ทุกหมวดหมู่ (${db.products.length})`
-                    : `${c} (${categoryCounts.get(c) || 0})`}
+                    : c === BESTSELLER_1K_CATEGORY
+                      ? `🔥 ${c} (${categoryCounts.get(c) || 0})`
+                      : `${c} (${categoryCounts.get(c) || 0})`}
                 </option>
               ))}
             </Select>

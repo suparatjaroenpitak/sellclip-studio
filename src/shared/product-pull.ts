@@ -201,6 +201,8 @@ export function inferThaiCategory(text: string): string {
   return 'อุปกรณ์เครื่องใช้ภายในบ้าน';
 }
 
+export const BESTSELLER_1K_CATEGORY = 'ขายดี 1,000+ ชิ้น';
+
 export function formatSoldLabel(count: number): string {
   if (!count || count <= 0) return 'สินค้าใหม่';
   if (count >= 10000) return `${Math.floor(count / 1000)}พัน+ sold`;
@@ -219,6 +221,21 @@ export function parseSalesNumber(raw: string): number {
   if (/แสน/.test(s)) return Math.round(n * 100000);
   if (/ล้าน|m\b/.test(s)) return Math.round(n * 1000000);
   return Math.round(n);
+}
+
+export function getEffectiveSalesCount(
+  product: { monthlySales?: number | null; soldLabel?: string | null } | null | undefined,
+): number {
+  if (!product) return 0;
+  const ms = Number(product.monthlySales) || 0;
+  const ls = parseSalesNumber(product.soldLabel || '');
+  return Math.max(ms, ls);
+}
+
+export function isBestseller1k(
+  product: { monthlySales?: number | null; soldLabel?: string | null } | null | undefined,
+): boolean {
+  return getEffectiveSalesCount(product) >= 1000;
 }
 
 /**

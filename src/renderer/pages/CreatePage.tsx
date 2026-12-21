@@ -28,6 +28,7 @@ import {
   Wand2,
   XCircle,
 } from 'lucide-react';
+import { BESTSELLER_1K_CATEGORY, isBestseller1k } from '@shared/product-pull';
 import type {
   GenerationEngine,
   ImageGenerationEngine,
@@ -175,7 +176,7 @@ export const CreatePage: React.FC = () => {
   const accounts = db?.accounts ?? [];
 
   const productCategories = useMemo(() => {
-    const set = new Set<string>(['ALL']);
+    const set = new Set<string>(['ALL', BESTSELLER_1K_CATEGORY]);
     products.forEach((p) => {
       if (p?.category) set.add(p.category);
     });
@@ -188,7 +189,11 @@ export const CreatePage: React.FC = () => {
       .filter((p) => {
         if (!p) return false;
         if (prodTab !== 'all' && p.sourcePlatform !== prodTab) return false;
-        if (prodCategory !== 'ALL' && p.category !== prodCategory) return false;
+        if (prodCategory === BESTSELLER_1K_CATEGORY) {
+          if (!isBestseller1k(p)) return false;
+        } else if (prodCategory !== 'ALL' && p.category !== prodCategory) {
+          return false;
+        }
         if (prodFavOnly && !p.favorite) return false;
         if (q) {
           const hay = `${p.name || ''} ${p.shortName || ''} ${p.externalProductId || ''}`.toLowerCase();

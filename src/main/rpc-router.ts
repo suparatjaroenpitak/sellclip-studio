@@ -1,8 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  BESTSELLER_1K_CATEGORY,
   formatSoldLabel,
+  getEffectiveSalesCount,
   inferThaiCategory,
+  isBestseller1k,
   parseImportedCatalogText,
   resolveImportedCategory,
 } from '@shared/product-pull';
@@ -859,8 +862,12 @@ export class StudioRpcRouter {
                     if (exists) {
                       if (raw.price > 0) exists.price = raw.price;
                       if (raw.commissionRate > 0) exists.commissionRate = raw.commissionRate;
-                      if (raw.monthlySales && raw.monthlySales > 0) exists.monthlySales = raw.monthlySales;
-                      if (raw.soldLabel) exists.soldLabel = raw.soldLabel;
+                      const effSales = getEffectiveSalesCount(raw);
+                      if (effSales > (exists.monthlySales || 0)) exists.monthlySales = effSales;
+                      if (raw.soldLabel && raw.soldLabel !== 'สินค้าใหม่') exists.soldLabel = raw.soldLabel;
+                      else if (effSales >= 1000 && (!exists.soldLabel || exists.soldLabel === 'สินค้าใหม่')) {
+                        exists.soldLabel = formatSoldLabel(effSales);
+                      }
                       if (raw.affiliateUrl) {
                         const rank = (u: string) =>
                           /^https?:\/\/(?:s\.shopee\.co\.th|shp\.ee|vt\.tiktok\.com)\//i.test(u)
@@ -903,8 +910,8 @@ export class StudioRpcRouter {
                         category: inferredCat,
                         price: raw.price || 199,
                         commissionRate: raw.commissionRate || 8,
-                        monthlySales: raw.monthlySales || 0,
-                        soldLabel: raw.soldLabel || formatSoldLabel(raw.monthlySales || 0),
+                        monthlySales: getEffectiveSalesCount(raw),
+                        soldLabel: raw.soldLabel || formatSoldLabel(getEffectiveSalesCount(raw)),
                         affiliateUrl: raw.affiliateUrl,
                         sourcePlatform: srcPlat,
                         accountId: acctId,
@@ -951,6 +958,12 @@ export class StudioRpcRouter {
                   if (exists) {
                     if (raw.price > 0) exists.price = raw.price;
                     if (raw.commissionRate > 0) exists.commissionRate = raw.commissionRate;
+                    const effSales = getEffectiveSalesCount(raw);
+                    if (effSales > (exists.monthlySales || 0)) exists.monthlySales = effSales;
+                    if (raw.soldLabel && raw.soldLabel !== 'สินค้าใหม่') exists.soldLabel = raw.soldLabel;
+                    else if (effSales >= 1000 && (!exists.soldLabel || exists.soldLabel === 'สินค้าใหม่')) {
+                      exists.soldLabel = formatSoldLabel(effSales);
+                    }
                     if (raw.affiliateUrl) {
                       const rank = (u: string) =>
                         /^https?:\/\/(?:s\.shopee\.co\.th|shp\.ee|vt\.tiktok\.com)\//i.test(u)
@@ -991,8 +1004,8 @@ export class StudioRpcRouter {
                       category: resolveImportedCategory(raw.name, raw.category),
                       price: raw.price || 199,
                       commissionRate: raw.commissionRate || 8,
-                      monthlySales: raw.monthlySales || 0,
-                      soldLabel: raw.soldLabel || 'ดึงจากคลังบัญชี',
+                      monthlySales: getEffectiveSalesCount(raw),
+                      soldLabel: raw.soldLabel || (getEffectiveSalesCount(raw) > 0 ? formatSoldLabel(getEffectiveSalesCount(raw)) : 'ดึงจากคลังบัญชี'),
                       affiliateUrl: raw.affiliateUrl,
                       sourcePlatform: platform,
                       accountId: acct.id,
@@ -3463,8 +3476,12 @@ export class StudioRpcRouter {
           !isProductBlocked(db.blockedProductIds, pr.sourcePlatform, pr.externalProductId, pr.affiliateUrl),
       );
       let pool = activeLibrary.filter((pr) => {
-        if (cfg.categoryFilter && cfg.categoryFilter !== 'ALL' && pr.category !== cfg.categoryFilter) {
-          return false;
+        if (cfg.categoryFilter && cfg.categoryFilter !== 'ALL') {
+          if (cfg.categoryFilter === BESTSELLER_1K_CATEGORY) {
+            if (!isBestseller1k(pr)) return false;
+          } else if (pr.category !== cfg.categoryFilter) {
+            return false;
+          }
         }
         if (cfg.productSource === 'match_platform') {
           const wantPlatforms = new Set<string>(cfg.platforms);

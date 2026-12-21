@@ -30,8 +30,11 @@ import {
 } from 'lucide-react';
 import type { LinkRefreshState, ProductItem, ProductSourcePlatform } from '@shared/types';
 import {
+  BESTSELLER_1K_CATEGORY,
   BROWSER_WAREHOUSE_EXTRACTOR_SNIPPET,
   exportProductsToCsv,
+  getEffectiveSalesCount,
+  isBestseller1k,
 } from '@shared/product-pull';
 import { fileToDataUrl, isElectronEnv, resolveMediaUrl, rpc, subscribeEvents } from '@renderer/lib/api';
 import { useStudio } from '@renderer/lib/store';
@@ -166,12 +169,17 @@ export const ProductsPage: React.FC = () => {
   }, [products]);
 
   const categories = useMemo(() => {
-    const set = new Set<string>(['ALL', 'Game', 'Accessories', 'จักรยานและจักรยานไฟฟ้า']);
+    const set = new Set<string>(['ALL', BESTSELLER_1K_CATEGORY, 'Game', 'Accessories', 'จักรยานและจักรยานไฟฟ้า']);
     products.forEach((p) => {
       if (p?.category) set.add(p.category);
     });
     return Array.from(set);
   }, [products]);
+
+  const bestseller1kCount = useMemo(
+    () => products.filter((p) => isBestseller1k(p)).length,
+    [products],
+  );
 
   const uncategorizedCount = products.filter((p) => !p.aiCategorized).length;
   const unrenamedCount = products.filter((p) => !p.aiRenamed).length;
@@ -181,7 +189,11 @@ export const ProductsPage: React.FC = () => {
     const list = products.filter((p) => {
       if (!p) return false;
       if (tab !== 'all' && p.sourcePlatform !== tab) return false;
-      if (categoryFilter !== 'ALL' && p.category !== categoryFilter) return false;
+      if (categoryFilter === BESTSELLER_1K_CATEGORY) {
+        if (!isBestseller1k(p)) return false;
+      } else if (categoryFilter !== 'ALL' && p.category !== categoryFilter) {
+        return false;
+      }
       if (favoritesOnly && !p.favorite) return false;
       if (q) {
         const hay = `${p.name || ''} ${p.shortName || ''} ${p.externalProductId || ''} ${p.id || ''} ${p.category || ''}`.toLowerCase();
@@ -192,7 +204,7 @@ export const ProductsPage: React.FC = () => {
 
     return [...list].sort((a, b) => {
       if (sortBy === 'commission') return (b.commissionRate || 0) - (a.commissionRate || 0);
-      if (sortBy === 'sales') return (b.monthlySales || 0) - (a.monthlySales || 0);
+      if (sortBy === 'sales') return getEffectiveSalesCount(b) - getEffectiveSalesCount(a);
       if (sortBy === 'price_asc') return (a.price || 0) - (b.price || 0);
       if (sortBy === 'price_desc') return (b.price || 0) - (a.price || 0);
       return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
@@ -727,7 +739,13 @@ export const ProductsPage: React.FC = () => {
           >
             {categories.map((c) => (
               <option key={c} value={c}>
-                {c === 'ALL' ? (isTh ? 'ทุกหมวดหมู่' : 'All Categories') : c}
+                {c === 'ALL'
+                  ? isTh
+                    ? 'ทุกหมวดหมู่'
+                    : 'All Categories'
+                  : c === BESTSELLER_1K_CATEGORY
+                    ? `🔥 ${c} (${bestseller1kCount})`
+                    : c}
               </option>
             ))}
           </Select>
@@ -936,7 +954,13 @@ export const ProductsPage: React.FC = () => {
                   <div className="p-3.5">
                     <div className="mb-2 flex flex-wrap items-center gap-1.5">
                       <Badge tone="emerald">คอม {prod.commissionRate}%</Badge>
-                      {prod.soldLabel && (
+                      {isBestseller1k(prod) && (
+                        <Badge tone="amber">
+                          <Flame className="h-3 w-3" />
+                          ขายดี 1,000+
+                        </Badge>
+                      )}
+                      {prod.soldLabel && (!isBestseller1k(prod) || prod.soldLabel !== 'สินค้าใหม่') && (
                         <Badge tone="amber">
                           <Flame className="h-3 w-3" />
                           {prod.soldLabel}
@@ -1079,6 +1103,12 @@ export const ProductsPage: React.FC = () => {
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
                       <Badge tone="teal">{prod.sourcePlatform.toUpperCase()}</Badge>
+                      {isBestseller1k(prod) && (
+                        <Badge tone="amber">
+                          <Flame className="h-3 w-3" />
+                          1,000+
+                        </Badge>
+                      )}
                       <span className="truncate text-sm font-bold">{prod.shortName || prod.name}</span>
                     </div>
                     <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-[var(--studio-muted)]">
