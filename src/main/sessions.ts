@@ -1320,67 +1320,19 @@ export function createElectronSessionLauncher(
         .catch(() => {});
       await wait(700);
 
-      // Step 2: If fetchAffiliateLinks enabled, auto-click Select all -> Batch Get Link -> Get Link!
-      if (autoPull.fetchAffiliateLinks !== false) {
-        await notifyPullWindow(
-          ctx.win,
-          '🔗 กำลังเลือกสินค้าทั้งหน้าและขอลิงก์ Affiliate อัตโนมัติ (ไม่เด้งเซฟ CSV)...',
-        );
-        const ticked = Boolean(
-          await ctx.win.webContents
-            .executeJavaScript(
-              `(() => {
-                const labels = Array.from(document.querySelectorAll('label, span, div'));
-                const target = labels.find((el) =>
-                  /select all products on this page|เลือกผลิตภัณฑ์ทั้งหมดในหน้านี้|เลือกสินค้าทั้งหมดในหน้านี้/i.test((el.innerText || '').replace(/\\s+/g, ' ').trim()),
-                );
-                if (!target) return false;
-                const cb = target.querySelector('input[type="checkbox"]') || target.closest('label')?.querySelector('input[type="checkbox"]');
-                if (cb && !cb.checked) cb.click();
-                else target.click();
-                return true;
-              })()`,
-              true,
-            )
-            .catch(() => false),
-        );
-
-        if (ticked) {
-          await wait(pauseMs);
-          await ctx.win.webContents
-            .executeJavaScript(
-              `(() => {
-                const btns = Array.from(document.querySelectorAll('button'));
-                const batchBtn = btns.find((b) => /batch get link|รับลิงก์แบบทีเดียว|รับลิงก์แบบกลุ่ม|รับลิงก์หลายรายการ/i.test((b.innerText || '').replace(/\\s+/g, ' ').trim()));
-                if (batchBtn && !batchBtn.disabled) batchBtn.click();
-              })()`,
-              true,
-            )
-            .catch(() => {});
-
-          await wait(pauseMs + 400);
-
-          // Click "Get Link" inside the Product Offer Link modal -> silent CSV interceptor catches it!
-          await ctx.win.webContents
-            .executeJavaScript(
-              `(() => {
-                const modal =
-                  document.querySelector('.ant-modal-content') ||
-                  document.querySelector('[role="dialog"]') ||
-                  document.body;
-                const btns = Array.from(modal.querySelectorAll('button'));
-                const getLinkBtn = btns.find((b) => /^(get link|รับลิงก์|เอา\\s*ลิงก์)$/i.test((b.innerText || '').replace(/\\s+/g, ' ').trim()));
-                if (getLinkBtn && !getLinkBtn.disabled) getLinkBtn.click();
-              })()`,
-              true,
-            )
-            .catch(() => {});
-          return;
-        }
-      }
-
-      // Direct page capture fallback (fast mode without Batch Get Link)
-      await importVisiblePageNow(partition, sess);
+      // Step 2: Do NOT auto-select or auto-import — let the user finish picking/reviewing products
+      // and click the green "⚡ ดึงสินค้าหน้านี้เลย" button (or manually click Batch Get Link → Get Link) when ready!
+      const sortSummary =
+        autoPull.sortBy === 'commission'
+          ? 'ค่าคอมสูงสุด'
+          : autoPull.sortBy === 'sales'
+            ? 'ขายดีสุด'
+            : '';
+      await notifyPullWindow(
+        ctx.win,
+        `✅ พร้อมเลือกสินค้าแล้ว${sortSummary ? ` (เรียง: ${sortSummary})` : ''} — เลือก/เลื่อนดูให้ครบ แล้วกดปุ่มเขียว "ดึงสินค้าหน้านี้เลย" ด้านขวาเมื่อพร้อมนำเข้า`,
+        false,
+      );
     } catch {
       // leave window interactive for user
     }

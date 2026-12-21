@@ -320,8 +320,8 @@ export const ProductsPage: React.FC = () => {
         const sortLabel = effectiveSort === 'commission' ? 'ค่าคอมสูงสุด' : 'ขายดีสุด';
         notify(
           isTh
-            ? `เปิดหน้า ${targetPlatform.toUpperCase()} แล้ว — กำลังดึงสินค้าตรงตามที่เลือก (เรียง: ${sortLabel}) พร้อมรูป + ลิงก์ Affiliate อัตโนมัติ`
-            : `${targetPlatform.toUpperCase()} opened — auto-pulling (${effectiveSort}) with images & affiliate links!`,
+            ? `เปิดหน้า ${targetPlatform.toUpperCase()} แล้ว (เรียง: ${sortLabel}) — เลือกสินค้าให้ครบ แล้วกดปุ่มเขียว "⚡ ดึงสินค้าหน้านี้เลย" บนหน้าต่างเบราว์เซอร์เมื่อพร้อม`
+            : `${targetPlatform.toUpperCase()} opened (${effectiveSort}) — pick products, then click the green button when ready!`,
           'info',
         );
       } else {
@@ -1473,13 +1473,13 @@ export const ProductsPage: React.FC = () => {
                 />
                 <span>
                   {isTh
-                    ? 'ขอลิงก์ Affiliate ของแต่ละสินค้าด้วย (นำเข้าอัตโนมัติพร้อมรูป ไม่ต้องเซฟ CSV)'
-                    : 'Fetch official Affiliate short links automatically (no CSV dialog)'}
+                    ? 'ดักจับลิงก์ Affiliate อัตโนมัติเมื่อคุณกดรับลิงก์แบบทีเดียวเอง (ไม่เด้งเซฟ CSV)'
+                    : 'Capture Affiliate short links silently when you click Batch Get Link (no CSV dialog)'}
                 </span>
               </label>
 
               <div className="rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)] p-3 text-[11px] leading-relaxed text-[var(--studio-muted)]">
-                ℹ️ หน้า Shopee Affiliate แนะนำตั้งภาษาเป็น English แอปจะเปิดหน้าต่างเบราว์เซอร์ของบัญชีแล้วอ่านรายการพร้อมรูปและลิงก์ให้อัตโนมัติ ถ้ามีหน้าล็อกอินหรือยืนยันตัวตนขึ้นมา ให้ทำเองในหน้าต่างนั้นแล้วระบบจะทำงานต่อให้ทันที
+                ℹ️ รองรับหน้า Shopee Affiliate ทั้งภาษาไทยและ English แอปจะค้นหา/เลือกหมวด/เรียงลำดับให้ก่อนแล้ว <b>รอจนกว่าคุณจะเลือกสินค้าเสร็จ</b> จากนั้นกดปุ่มเขียว <b>"⚡ ดึงสินค้าหน้านี้เลย"</b> (หรือติ๊กเลือกแล้วกดรับลิงก์แบบทีเดียวเอง) เพื่อนำเข้าครับ
               </div>
 
               <div className="flex justify-end gap-2 pt-1">
