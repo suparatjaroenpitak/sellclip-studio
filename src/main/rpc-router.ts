@@ -892,8 +892,10 @@ export class StudioRpcRouter {
                       const resolvedCat = resolveImportedCategory(raw.name || exists.name, raw.category);
                       if (
                         !exists.aiCategorized &&
-                        (!exists.category || exists.category === 'อุปกรณ์เครื่องใช้ภายในบ้าน') &&
-                        resolvedCat !== 'อุปกรณ์เครื่องใช้ภายในบ้าน'
+                        (!exists.category ||
+                          exists.category === 'อุปกรณ์เครื่องใช้ภายในบ้าน' ||
+                          exists.category === 'ยานยนต์และอุปกรณ์รถ') &&
+                        resolvedCat !== exists.category
                       ) {
                         exists.category = resolvedCat;
                       }
@@ -988,8 +990,10 @@ export class StudioRpcRouter {
                     const resolvedCat = resolveImportedCategory(raw.name || exists.name, raw.category);
                     if (
                       !exists.aiCategorized &&
-                      (!exists.category || exists.category === 'อุปกรณ์เครื่องใช้ภายในบ้าน') &&
-                      resolvedCat !== 'อุปกรณ์เครื่องใช้ภายในบ้าน'
+                      (!exists.category ||
+                        exists.category === 'อุปกรณ์เครื่องใช้ภายในบ้าน' ||
+                        exists.category === 'ยานยนต์และอุปกรณ์รถ') &&
+                      resolvedCat !== exists.category
                     ) {
                       exists.category = resolvedCat;
                     }

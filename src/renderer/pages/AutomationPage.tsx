@@ -203,7 +203,17 @@ export const AutomationPage: React.FC = () => {
   ];
 
   const categories = useMemo(() => {
-    const set = new Set<string>(['ALL', BESTSELLER_1K_CATEGORY, 'Game', 'Accessories', 'จักรยานและจักรยานไฟฟ้า']);
+    const set = new Set<string>([
+      'ALL',
+      BESTSELLER_1K_CATEGORY,
+      'รถ',
+      'อุปกรณ์รถ',
+      'รถไฟฟ้า',
+      'อุปกรณ์รถไฟฟ้า',
+      'จักรยานและจักรยานไฟฟ้า',
+      'Game',
+      'Accessories',
+    ]);
     (db?.products || []).forEach((p) => {
       if (p.category) set.add(p.category);
     });
@@ -985,16 +995,17 @@ export const AutomationPage: React.FC = () => {
                   rows={3}
                   value={tplVideoPrompt}
                   onChange={(e) => setTplVideoPrompt(e.target.value)}
-                  placeholder="ใช้ตัวแปร {{product}}, {{selling_point}}, {{display_text}}, {{speech_cue}}, {{camera_motion}}, {{duration}}, {{aspect_ratio}}"
+                  placeholder="ใช้ตัวแปร {{product}}, {{topic}}, {{selling_point}}, {{display_text}}, {{product_action}}, {{speech_cue}}, {{camera_motion}}, {{duration}}, {{aspect_ratio}}"
                   className="font-mono text-[11px]"
                 />
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-[10px] text-[var(--studio-muted)]">
-                  ตัวแปรที่ใช้ได้: <code>{'{{product}}'}</code> <code>{'{{selling_point}}'}</code>{' '}
-                  <code>{'{{display_text}}'}</code> <code>{'{{presenter}}'}</code>{' '}
-                  <code>{'{{scene_scale}}'}</code> <code>{'{{speech_cue}}'}</code>{' '}
+                  ตัวแปรที่ใช้ได้: <code>{'{{product}}'}</code> <code>{'{{topic}}'}</code>{' '}
+                  <code>{'{{selling_point}}'}</code> <code>{'{{display_text}}'}</code>{' '}
+                  <code>{'{{presenter}}'}</code> <code>{'{{scene_scale}}'}</code>{' '}
+                  <code>{'{{product_action}}'}</code> <code>{'{{speech_cue}}'}</code>{' '}
                   <code>{'{{camera_motion}}'}</code> <code>{'{{duration}}'}</code>{' '}
                   <code>{'{{aspect_ratio}}'}</code>
                 </div>

@@ -61,7 +61,10 @@ export function mapPlatformCategoryToThai(rawCategory?: string | null): string |
     'Game',
     'Accessories',
     'จักรยานและจักรยานไฟฟ้า',
-    'ยานยนต์และอุปกรณ์รถ',
+    'รถ',
+    'อุปกรณ์รถ',
+    'รถไฟฟ้า',
+    'อุปกรณ์รถไฟฟ้า',
     'อุปกรณ์อิเล็กทรอนิกส์และไอที',
     'ความงามและของใช้ส่วนตัว',
     'แฟชั่นและเครื่องแต่งกาย',
@@ -76,7 +79,11 @@ export function mapPlatformCategoryToThai(rawCategory?: string | null): string |
   if (knownThai.has(s)) return s;
   const low = s.toLowerCase();
   if (/cycl|bicycle|bicycl|e-?bike|จักรยาน/.test(low)) return 'จักรยานและจักรยานไฟฟ้า';
-  if (/auto|motor|vehicle|car\b|ยานยนต์|มอเตอร์|รถยนต์/.test(low)) return 'ยานยนต์และอุปกรณ์รถ';
+  if (/ev\s*(?:accessor|charger|wall\s*charger|part)|อุปกรณ์รถไฟฟ้า|สายชาร์จรถไฟฟ้า|หัวชาร์จ\s*ev/.test(low))
+    return 'อุปกรณ์รถไฟฟ้า';
+  if (/electric\s*vehicle|electric\s*motorcycle|รถไฟฟ้า|มอเตอร์ไซค์ไฟฟ้า|มอไซต์ไฟฟ้า|\bev\b/.test(low))
+    return 'รถไฟฟ้า';
+  if (/auto|motor|vehicle|car\b|ยานยนต์|มอเตอร์|รถยนต์/.test(low)) return 'อุปกรณ์รถ';
   if (/gam(?:e|ing)|console|เกม/.test(low)) return 'Game';
   if (/accessor|อุปกรณ์เสริม/.test(low)) return 'Accessories';
   if (/mobile|tablet|computer|laptop|electron|audio|camera|tech|gadget|มือถือ|แท็บเล็ต|คอม|อิเล็กทรอนิกส์|ไอที|กล้อง/.test(low))
@@ -132,7 +139,66 @@ export function inferThaiCategory(text: string): string {
   ) {
     return 'งานพิมพ์และหนังสือ';
   }
-  // Bicycle / E-Bike category (separated from ยานยนต์และอุปกรณ์รถ)
+  // 4-way clear Vehicle & EV separation: รถ / อุปกรณ์รถ / รถไฟฟ้า / อุปกรณ์รถไฟฟ้า (+ จักรยานและจักรยานไฟฟ้า)
+  const hasPartOrAccessory =
+    /สายพ่วงแบต|จั๊มแบต|jump\s*start|wall\s*charger|ev\s*charger|เครื่องชาร์จ|หัวชาร์จ|สายชาร์จ|ที่ชาร์จ|อะแดปเตอร์|charger|หมวกกันน็อค|หมวกกันน็อก|น้ำยาขจัดคราบ|น้ำยาล้าง|น้ำมันเครื่อง|น้ำมันเกียร์|น้ำมัน.*โซ่|chain\s*lube|ที่จับโทรศัพท์|ที่วางมือถือ|ที่วางโทรศัพท์|ที่วางแก้ว|ที่ใส่ขวดน้ำ|พัดลมติดรถ|พัดลมในรถ|กล่องเก็บ|กล่องท้าย|กล่องหลัง|ปิ๊บหลัง|กระบะท้าย|กระเป๋าหลัง|กระเป๋าเดินทาง|กระเป๋า|แฮนด์|ที่แขวน|แขวนผู้ถือ|ตะขอ|วาล์วปลด|บังโคลน|หลังคามอเตอร์|หลังคารถ|เต็นท์รถ|ผ้าคลุม|หัวน็อต|น็อต|สกรู|โบ้ลท์|ชามคลัท?ช์|ที่หุ้มเบาะ|ผ้าหุ้มเบาะ|เสื่อรถ|เบาะแต่ง|เบาะหนัง|ยางรองเบาะ|ไฟเลี้ยว|ไฟตาแมว|ไฟหน้า\s*led|ไฟตัดหมอก|ขั้วไฟหน้า|ปลั๊กมัดไฟ|ปลั๊กกล่อง|สวิท?ช์|รีเลย์|กรองเบนซิน|กรอบป้าย|ป้ายทะเบียน|ท้ายสั้น|ถุงมือ|รองเท้า|แว่นตา|เข็มขัด|ป้องกันเอว|ฝาครอบ|ยางใน|ยางนอก|ยางรถ|ถังระเบิดลม|เครื่องระเบิดขอบ|ไดสตาร์ท|กันล้ม|เป๊กล้อ|บาร์เสริม|ชิวหน้า|บังลม|กล่อง\s*u-?box|ปากกาเขียนยาง|ปากกาแต้มสี|กล่องเก็บไอดี|ปอดไอดี|ชุดตั้งหางปลา|ซีลกันฝุ่น|เสื้อ\s*pcx|ฝาปิดโครง|ขายึด|กระจกมองหลัง|กระจกข้าง|ชุดสี|ยางรองแฟริ่ง|ชุดคอนโซน|ปลอกรอง|ผ้าพันท่อ|ยางพักเท้า|ปะเก็น|ตัวตัดโซ่|ที่ตัดโซ่|มอเตอร์สกู๊ตเตอร์|เฟืองขับ|action\s*camera\s*mount|ที่ยึดกล้อง|ขาตั้ง|ที่สูบลม|สูบลม|ปั๊มลม|ล็อค|กุญแจล็อค|แม่กุญแจ|ปลอกกุญแจ|เคสกุญแจ|ซองกุญแจ|อะไหล่/i.test(
+      norm,
+    );
+  const isCompleteVehicleListing =
+    /ติดตั้ง\s*99%|ติดตั้งรถแล้ว|พร้อมจดทะเบียน|รวมทะเบียน|ผ่อน\s*0%|รับรถ(?:เอง|ที่สาขา)|1000\s*w|1500\s*w|2000\s*w|72v\s*\d+\s*ah|48v\s*20\s*ah/i.test(
+      norm,
+    ) &&
+    !/wall\s*charger|เครื่องชาร์จ|หลังคา|ผ้าคลุม|ฝาครอบ|สายชาร์จ|หัวชาร์จ|ที่วาง|มอเตอร์สกู๊ตเตอร์|ตะขอ|กระเป๋า|แฮนด์|ชุดสี|อะไหล่|น้ำมัน/i.test(
+      norm,
+    );
+  const hasEvVehicleTerm =
+    /รถไฟฟ้า|รถยนต์ไฟฟ้า|มอเตอร์?ไซค์?ไฟฟ้า|มอไซต์ไฟฟ้า|มอเตอร์ไซต์ไฟฟ้า|มอเตอร์ไซด์ไฟฟ้า|รถจักรยานยนต์ไฟฟ้า|สามล้อไฟฟ้า|สี่ล้อไฟฟ้า|electric\s*motorcycle|\bev\s*(?:wall\s*charger|charger|classic|motor|car)?\b|yadea|em\s*motor|honda\s*uc3|gowei|sabai[\s-]*(?:vintage|mall)|leeta|aima|saige|zongshen|tailg|luyuan/i.test(
+      norm,
+    );
+  const hasMotoOrCarTerm =
+    /มอไซต์|มอไซค์|มอเตอร์ไซค์|มอเตอร์ไซต์|มอเตอร์ไซด์|มอเตอไชค์|มอเตอ์ไซ|มอเตอณ์ไซ|มอเ.?ตอ.?ไซ|มอเตอตอร์|มอร์เตอไซ|มือเตอไซ|จักรยานยนต์|จักรยายนยนต์|รถยนต์|รถวิบาก|ฮอนด้า|ยามาฮ่า|ryuka|honda|yamaha|pcx|adv\s*\d*|scoopy|wave\s*\d*|click\s*\d*|giorno|lead\s*\d*|cbr\s*\d*|grand\s*filano|dream\s*125|ดรีม\s*125|fazzio|forza|nmax|aerox|vespa|kawasaki|suzuki|ducati|harley|motorbike|motorcycle|รถ6ล้อ|รถ\s*4\s*ล้อ|น้ำยาขจัดคราบเหลือง|บังโคลน|ไฟเลี้ยว|กรอบป้าย|สวิทย์ไฟสูง|สวิตช์ผ่าหมาก/i.test(
+      norm,
+    );
+
+  // 1) Whole EV vehicle (including 3-wheel electric motorcycles like AIMA/Saige, GOWEI, Yadea, Honda UC3, Sabai, LEETA)
+  const isWholeEv =
+    hasEvVehicleTerm &&
+    (isCompleteVehicleListing || !hasPartOrAccessory) &&
+    !/wall\s*charger|เครื่องชาร์จ|หลังคา|ผ้าคลุม|ฝาครอบ|สายชาร์จ|หัวชาร์จ|ที่วาง|มอเตอร์สกู๊ตเตอร์|ตะขอ|กระเป๋า|แฮนด์/i.test(
+      norm,
+    );
+  if (isWholeEv) {
+    return 'รถไฟฟ้า';
+  }
+
+  // 2) EV vehicle accessories / chargers / covers / canopies / mounts (excluding pure pedal/folding bicycles)
+  const isEvAccessory =
+    (hasEvVehicleTerm &&
+      hasPartOrAccessory &&
+      !/จักรยาน(?:แม่บ้าน|เด็ก|พับ|เสือ|ทรงตัว|ผู้ใหญ่|ผู้สูงอายุ)/i.test(norm)) ||
+    /wall\s*charger|เครื่องชาร์จรถไฟฟ้า|สายชาร์จรถไฟฟ้า|หัวชาร์จ\s*ev|เต็นท์รถยนต์ไฟฟ้า|ฝาครอบสกู๊ตเตอร์|มอเตอร์สกู๊ตเตอร์ไฟฟ้า|สกู๊ตเตอร์ไฟฟ้า.*(?:ที่วาง|กระเป๋า|อะไหล่|แบต|ชาร์จ)|(?:ที่วาง|ที่จับ|ผ้าคลุม|หลังคา|เต็นท์|เบาะ|ยาง|กระจก|กล่อง).*สกู๊ตเตอร์ไฟฟ้า/i.test(
+      norm,
+    );
+  if (isEvAccessory && !/จักรยานไฟฟ้าขนาดเล็ก|จักรยานไฟฟ้าพับได้/i.test(norm)) {
+    return 'อุปกรณ์รถไฟฟ้า';
+  }
+
+  // 3) Whole fuel motorcycle / car
+  const isWholeFuelVehicle =
+    !hasEvVehicleTerm &&
+    (isCompleteVehicleListing || !hasPartOrAccessory) &&
+    hasMotoOrCarTerm &&
+    /รถมอเตอร์ไซค์|รถจักรยานยนต์|รถจักรยายนยนต์|รถวิบาก|honda\s*(?:wave|pcx|scoopy|click|giorno|lead|adv|cbr)|yamaha\s*grand\s*filano|ryuka|all\s*new\s*honda|new\s*honda|new\s*hond\b|ฮอนด้าเวฟ/i.test(
+      norm,
+    ) &&
+    !/กล่อง|ชิวหน้า|เบาะ|ชุดสี|ชุดคอนโซน|ยางรอง|โบ้ลท์|ปลอกรอง|ขายึด|ปะเก็น|เสื้อ\s*pcx|ขั้วไฟ|ตะขอ|ที่แขวน/i.test(
+      norm,
+    );
+  if (isWholeFuelVehicle) {
+    return 'รถ';
+  }
+
+  // 4) Bicycle / E-Bike category (kept distinct from รถ / รถไฟฟ้า / อุปกรณ์รถ)
   const hasExplicitBike =
     /จักร์?ยาน(?!ยนต์)|เสือภูเขา|เสือหมอบ|\be-?bike\b|\bbicycle\b|\bbmx\b|\bmtb\b|ปั่นจักร์?ยาน|ขี่จักรยาน|จักรยานทรงตัว|เบาะจักรยาน|อานจักรยาน|ตะกร้า.*จักรยาน|แฮนด์จักรยาน|กระดิ่งจักรยาน|ปลอกแฮนด์จักรยาน|โซ่จักรยาน|ยางจักรยาน|สูบ(?:ลม)?จักรยาน|ไฟ(?:หน้า|ท้าย)?จักรยาน|หมวก(?:กันน็อค)?จักรยาน|ล็อคจักรยาน|กุญแจล็อคจักรยาน|ผ้าคลุมจักรยาน|จุกลมจักรยาน|คันเร่งจักรยาน|ใบจานจักรยาน|น็อตจักรยาน|บันไดจักรยาน|กระจกมองหลังจักรยาน|คอนโทรลเลอร์จักรยาน|จอแสดงผล.*จักรยาน/i.test(
       norm,
@@ -141,24 +207,18 @@ export function inferThaiCategory(text: string): string {
     /จักรยานไฟฟ้า|จักรยานเสือ|จักรยานแม่บ้าน|จักรยานเด็ก|จักรยานพับ|จักรยานทรงตัว|จักรยานผู้ใหญ่|จักรยานผู้สูงอายุ|จักรยานกายภาพ|เสือภูเขา|เสือหมอบ|\be-?bike\b|\bbicycle\b|อานจักรยาน|เบาะจักรยาน|กระดิ่งจักรยาน|ปลอกแฮนด์จักรยาน|กุญแจล็อคจักรยาน|ล็อคจักรยาน|สูบ(?:ลม)?จักรยาน|ตะกร้า(?:หน้า|หลัง)?(?:รถ)?จักรยาน|ใบจานจักรยาน|จุกลมจักรยาน|ผ้าคลุมจักรยาน|กระจกมองหลังจักรยาน|โซ่จักรยาน|ขาไถ.*จักรยาน|ชุดแปลงจักรยานไฟฟ้า|คอนโทรลเลอร์จักรยาน/i.test(
       norm,
     );
-  const hasPrimaryMoto =
-    /มอไซต์|มอไซค์|มอเตอร์ไซค์|มอเตอร์ไซต์|มอเตอร์ไซด์|มอเตอไชค์|มอเตอ์ไซ|มอเตอณ์ไซ|มอเ.?ตอ.?ไซ|มอร์เตอไซ|มือเตอไซ|รถจักรยานยนต์|pcx\s*\d*|adv\s*\d*|scoopy|wave\s*\d*|dream\s*125|ดรีม\s*125|fazzio|giorno|forza|nmax|aerox|vespa|yadea|honda\s*(?:pcx|adv|uc3|wave|click|lead|scoopy|giorno)|yamaha|kawasaki|suzuki|ducati|harley|motorbike|motorcycle|gowei.*มอเตอร์ไซด์ไฟฟ้า|หลังคามอเตอร์|ที่แขวนของมอเตอร์|ชามคลัท?ช์|น้ำมันเครื่อง|ลูกสูบ|คาร์บู|ถุงมือ.*มอ|แว่นตามอเตอร์|ที่ตัดโซ่.*มอเตอร์ไซด์|ที่วางแก้วน้ำมอเตอร์ไซด์/i.test(
-      norm,
-    );
-  const isPureElectricMoto =
-    /electric\s*motorcycle|มอเตอร์ไซค์ไฟฟ้า|มอไซต์ไฟฟ้า|มอเตอร์ไซด์ไฟฟ้า/i.test(norm) &&
-    !/จักรยานพับ|จักรยานแม่บ้าน|จักรยานเด็ก|จักรยานทรงตัว|จักรยานเสือ|อานจักรยาน|เบาะจักรยาน/i.test(norm);
-
-  if (hasExplicitBike && !isPureElectricMoto && (!hasPrimaryMoto || hasStrongBikeSubject)) {
+  if (hasExplicitBike && (!hasMotoOrCarTerm || hasStrongBikeSubject)) {
     return 'จักรยานและจักรยานไฟฟ้า';
   }
-  // Automotive & Motorcycles (broadened for common Thai Shopee spelling variants + car gear)
+
+  // 5) Fuel / general vehicle accessories, parts, oils, mounts, helmets & care
   if (
-    /มอไซต์|มอไซค์|มอเตอร์ไซค์|มอเตอร์ไซต์|มอเตอร์ไซด์|มอเตอไชค์|มอเตอ์ไซ|มอเตอณ์ไซ|มอเ.?ตอ.?ไซ|มอร์เตอไซ|มือเตอไซ|จักรยานยนต์|รถไฟฟ้า|สกู๊ตเตอร์|สายพ่วงแบต|จั๊มแบต|jump\s*start|น้ำยาขจัดคราบเหลืองไฟหน้า|ไฟหน้ารถ|ที่วางมือถือในรถยนต์|ในรถยนต์|บังโคลน|กรองเบนซิน|กรอบป้ายทะเบียน|ขั้วไฟหน้า|ไฟเลี้ยว|ไฟตาแมว|ระเบิดขอบยาง|เครื่องชาร์จรถยนต์|แบตมอ|อะไหล่มอ|น้ำมัน.*โซ่|chain\s*lube|ถุงมือขับ|yadea|pcx|honda/i.test(
+    hasMotoOrCarTerm ||
+    /สกูตเตอร์|สกู๊ตเตอร์|สายพ่วงแบต|จั๊มแบต|jump\s*start|น้ำยาขจัดคราบเหลืองไฟหน้า|ไฟหน้ารถ|ที่วางมือถือในรถยนต์|ในรถยนต์|กรองเบนซิน|กรอบป้ายทะเบียน|ขั้วไฟหน้า|ไฟตาแมว|ระเบิดขอบยาง|เครื่องชาร์จรถยนต์|แบตมอ|อะไหล่มอ|น้ำมัน.*โซ่|chain\s*lube|ถุงมือขับ/i.test(
       norm,
     )
   ) {
-    return 'ยานยนต์และอุปกรณ์รถ';
+    return 'อุปกรณ์รถ';
   }
   if (
     !/น้ำมันเครื่อง|น้ำมัน.*โซ่|chain\s*lube/i.test(norm) &&

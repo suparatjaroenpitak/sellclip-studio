@@ -185,41 +185,126 @@ export function classifyProductDomain(name: string): ProductDomainProfile {
     };
   }
 
-  // 4. Motorcycles & electric scooters
-  if (/มอไซต์|มอเตอร์ไซค์|รถจักรยานยนต์|รถไฟฟ้า|สกู๊ตเตอร์|จักรยานไฟฟ้า|yadea|\bpcx\b|scoopy|honda|yamaha|vespa/.test(hay)) {
+  // 4A. Complete EV vehicles (รถไฟฟ้า — electric motorcycles, EV 2/3/4-wheelers, EV scooters)
+  const hasPartWord =
+    /wall\s*charger|ev\s*charger|เครื่องชาร์จ|หัวชาร์จ|สายชาร์จ|ที่ชาร์จ|อะแดปเตอร์|หมวกกันน็อค|หมวกกันน็อก|น้ำยา|น้ำมันเครื่อง|น้ำมันเกียร์|น้ำมัน.*โซ่|chain\s*lube|ที่จับโทรศัพท์|ที่วางมือถือ|ที่วางโทรศัพท์|ที่วางแก้ว|พัดลมติดรถ|กล่องเก็บ|กล่องท้าย|กระเป๋าหลัง|กระเป๋า|แฮนด์|ที่แขวน|ตะขอ|หลังคามอเตอร์|หลังคารถ|เต็นท์รถ|ผ้าคลุม|น็อต|สกรู|โบ้ลท์|ชามคลัท?ช์|ที่หุ้มเบาะ|เบาะแต่ง|ไฟเลี้ยว|ไฟตาแมว|ขั้วไฟหน้า|ปลั๊กมัดไฟ|กรองเบนซิน|กรอบป้าย|ท้ายสั้น|ถุงมือ|รองเท้า|แว่นตา|ฝาครอบ|ยางใน|ยางนอก|ถังระเบิดลม|ไดสตาร์ท|กันล้ม|บาร์เสริม|ชิวหน้า|บังโคลน|บังลม|สายพ่วงแบต|จั๊มแบต|มอเตอร์สกู๊ตเตอร์|เฟืองขับ|ที่ยึดกล้อง|ขาตั้ง|สูบลม|ปั๊มลม|อะไหล่|ชุดสี/.test(
+      hay,
+    );
+  const isCompleteEvFlag =
+    /ติดตั้ง\s*99%|ติดตั้งรถแล้ว|พร้อมจดทะเบียน|รวมทะเบียน|ผ่อน\s*0%|รับรถ(?:เอง|ที่สาขา)|1000\s*w|1500\s*w|72v\s*\d+\s*ah|48v\s*20\s*ah/.test(
+      hay,
+    ) && !/wall\s*charger|เครื่องชาร์จ|หลังคา|ผ้าคลุม|ฝาครอบ|สายชาร์จ|หัวชาร์จ|ที่วาง|ตะขอ|กระเป๋า|แฮนด์/.test(hay);
+  const hasEvWord =
+    /รถไฟฟ้า|รถยนต์ไฟฟ้า|มอเตอร์?ไซค์?ไฟฟ้า|มอไซต์ไฟฟ้า|มอเตอร์ไซต์ไฟฟ้า|มอเตอร์ไซด์ไฟฟ้า|รถจักรยานยนต์ไฟฟ้า|สามล้อไฟฟ้า|สี่ล้อไฟฟ้า|electric\s*motorcycle|\bev\b|yadea|em\s*motor|honda\s*uc3|gowei|sabai[\s-]*(?:vintage|mall)|leeta|aima|saige/.test(
+      hay,
+    );
+  const hasMotoCarWord =
+    /มอไซต์|มอไซค์|มอเตอร์ไซค์|มอเตอร์ไซต์|มอเตอร์ไซด์|มอเตอไชค์|มอเตอ์ไซ|มอร์เตอไซ|มือเตอไซ|จักรยานยนต์|รถยนต์|รถวิบาก|honda|yamaha|ryuka|\bpcx\b|adv\s*\d*|scoopy|wave\s*\d*|click\s*\d*|giorno|lead\s*\d*|cbr\s*\d*|grand\s*filano|vespa|kawasaki|suzuki|น้ำยาขจัดคราบเหลือง|บังโคลน|ไฟเลี้ยว|กรอบป้าย|สายพ่วงแบต|จั๊มแบต/.test(
+      hay,
+    );
+
+  if (hasEvWord && (isCompleteEvFlag || !hasPartWord) && !/wall\s*charger|เครื่องชาร์จ|หลังคา|ผ้าคลุม|ฝาครอบ|ที่วาง|กระเป๋า|แฮนด์|ตะขอ/.test(hay)) {
     return {
-      domain: 'motorcycle_ev',
+      domain: 'ev_vehicle',
       isLargeItem: true,
-      scene: 'TRUE FULL-SIZE parked motorcycle/scooter outdoors on a clean sunlit modern Thai urban street — never miniature, never in a box',
-      action: 'smooth walk-around orbit revealing the real-size sleek body lines, headlamp, seat, and wheels in natural daylight',
+      scene: 'TRUE FULL-SIZE electric vehicle parked completely still on a clean sunlit modern Thai EV showroom driveway — never miniature, never a fuel exhaust pipe, never in a box',
+      action: 'calm steady locked-off tripod framing with an ultra-slow subtle showcase pan revealing the exact electric vehicle body, LED headlamp, seat, floorboard, and wheels, zero rapid motion',
       sellingPoints: [
-        'ดีไซน์สปอร์ตเรียบหรู ขับขี่นุ่มนวลคล่องตัวในเมือง',
-        'ช่วงล่างแน่น โครงสร้างแข็งแรงมั่นใจทุกเส้นทาง',
-        'ไฟหน้าคมชัด เบาะนั่งสบาย ขี่ใช้งานได้ทุกวัน',
+        'ขับเคลื่อนพลังงานไฟฟ้าเงียบสนิท ประหยัดค่าชาร์จใช้งานได้ทุกวัน',
+        'ดีไซน์ EV ทันสมัย แบตเตอรี่อึด ขี่คล่องตัวในเมือง',
+        'โครงสร้างแข็งแรงมั่นคง นั่งสบาย ดูแลรักษาง่าย',
       ],
       speechLines: [
-        'พามาดูคันจริงใกล้ๆ เลย{p} ทรงสวยสปอร์ต งานสีเนี๊ยบ ขี่ใช้งานในเมืองคือคล่องตัวมาก',
-        'ดีไซน์คันนี้คือลงตัวมาก{p} ทั้งรูปทรง เบาะนั่ง และไฟหน้า ดูทันสมัยขี่ไปไหนก็เท่',
-        'ใครกำลังดูรถไว้ขี่ใช้งานทุกวัน คันนี้รูปทรงสวย ช่วงล่างแน่น น่าขับมาก{p}',
+        'พามาดูรถไฟฟ้าคันจริงนิ่งๆ ชัดๆ {p} ทรงสวยทันสมัย ขี่เงียบประหยัดไฟ เหมาะใช้งานทุกวันมาก',
+        'ดีไซน์คันนี้ลงตัวมาก{p} ไฟหน้าคมชัด เบาะนั่งสบาย ขี่ในเมืองคล่องตัวสุดๆ',
       ],
     };
   }
 
-  // 5. Bicycle / motorcycle maintenance & riding gear
-  if (/น้ำมัน.*โซ่|จักรยาน.*น้ำมัน|chain\s*lube|ถุงมือขับ|หมวกกันน็อก|จักรยาน|อะไหล่รถ|น้ำมันเครื่อง|ยางรถ|ล้างรถ|เคลือบสี/.test(hay)) {
+  // 4B. EV vehicle accessories & chargers (อุปกรณ์รถไฟฟ้า)
+  if (
+    (hasEvWord && hasPartWord && !/จักรยาน(?:แม่บ้าน|เด็ก|พับ|เสือ|ทรงตัว)/.test(hay)) ||
+    /wall\s*charger|เครื่องชาร์จรถไฟฟ้า|สายชาร์จรถไฟฟ้า|หัวชาร์จ\s*ev|เต็นท์รถยนต์ไฟฟ้า|ฝาครอบสกู๊ตเตอร์|มอเตอร์สกู๊ตเตอร์ไฟฟ้า/.test(
+      hay,
+    )
+  ) {
     return {
-      domain: 'bike_moto_care',
+      domain: 'ev_accessory',
       isLargeItem: false,
-      scene: 'bright clean modern home garage bench beside a real bicycle or motorcycle in natural daylight',
-      action: 'hands holding and rotating the bottle or riding gear clearly beside the bike with crisp realistic close-up detail',
+      scene: 'neat sunlit modern home garage wall or tidy EV charging table with a softly blurred parked EV behind it — keep the exact accessory as the single sharp hero subject',
+      action: 'calm steady locked-off tripod close-up keeping the EV accessory, charger, cable, or mount completely stable and sharp in frame, minimal slow hand placement only, zero camera shake',
       sellingPoints: [
-        'ใช้งานง่าย ช่วยดูแลรถและอุปกรณ์ขับขี่ให้พร้อมลุยทุกทริป',
-        'ช่วยลดการสึกหรอและยืดอายุการใช้งานรถได้คุ้มค่า',
-        'พกติดรถหรือมีติดบ้านไว้ดูแลรถเองได้สะดวกมาก',
+        'ออกแบบสำหรับรถไฟฟ้าโดยเฉพาะ ใช้งานปลอดภัยได้มาตรฐาน',
+        'ติดตั้งและใช้งานสะดวก ช่วยยืดอายุแบตเตอรี่และตัวรถ',
+        'วัสดุแข็งแรงทนความร้อน เหมาะมีติดบ้านหรือติดรถไฟฟ้าทุกคัน',
       ],
       speechLines: [
-        'สายปั่นสายขี่ต้องมีติดไว้เลย{p} ใช้งานง่าย ช่วยดูแลรถให้ลื่นและพร้อมลุยทุกทริป',
-        'ลองเอามาใช้ดูแลรถเองที่บ้าน สะดวกมาก{p} ช่วยถนอมรถและใช้งานได้ยาวขึ้นเยอะเลย',
+        'คนใช้รถไฟฟ้าต้องดูชิ้นนี้เลย{p} ใช้งานง่าย ปลอดภัย ออกแบบมาตรงรุ่นกับรถไฟฟ้าโดยเฉพาะ',
+        'ตัวช่วยสำหรับรถไฟฟ้าที่ใช้งานสะดวกมาก{p} งานแข็งแรง เรียบร้อย คุ้มค่ามาก',
+      ],
+    };
+  }
+
+  // 4C. Complete fuel motorcycles / cars (รถ)
+  if (
+    !hasEvWord &&
+    (isCompleteEvFlag || !hasPartWord) &&
+    hasMotoCarWord &&
+    /รถมอเตอร์ไซค์|รถจักรยานยนต์|รถจักรยายนยนต์|รถวิบาก|honda\s*(?:wave|pcx|scoopy|click|giorno|lead|adv|cbr)|yamaha\s*grand\s*filano|ryuka|all\s*new\s*honda|new\s*honda|ฮอนด้าเวฟ/.test(
+      hay,
+    )
+  ) {
+    return {
+      domain: 'fuel_vehicle',
+      isLargeItem: true,
+      scene: 'TRUE FULL-SIZE parked motorcycle or vehicle standing completely still on a clean sunlit modern Thai showroom courtyard — never miniature, never in a box',
+      action: 'calm steady locked-off tripod showcase framing the real full-size body silhouette, headlamp, seat, exhaust, and wheels with ultra-slow gentle movement, zero shaky camera',
+      sellingPoints: [
+        'ดีไซน์สวยคลาสสิกหรือสปอร์ต ขับขี่นุ่มนวลมั่นใจทุกเส้นทาง',
+        'เครื่องยนต์ทนทาน ประหยัดน้ำมัน ดูแลรักษาง่าย',
+        'เบาะนั่งสบาย ช่วงล่างแน่น พร้อมขี่ใช้งานจริงได้ทุกวัน',
+      ],
+      speechLines: [
+        'พามาดูตัวรถของจริงนิ่งๆ ชัดๆ {p} ทรงสวยงานสีเนี้ยบ เครื่องทนประหยัดน้ำมัน ขี่สบายมาก',
+        'ใครมองหารถใช้งานประจำวัน คันนี้รูปทรงลงตัว ช่วงล่างแน่น ขี่คล่องตัวมาก{p}',
+      ],
+    };
+  }
+
+  // 5A. Bicycles & E-Bikes (จักรยานและจักรยานไฟฟ้า)
+  if (/จักร์?ยาน(?!ยนต์)|เสือภูเขา|เสือหมอบ|\be-?bike\b|\bbicycle\b|\bmtb\b|กระดิ่งจักรยาน|อานจักรยาน|เบาะจักรยาน|ล็อคจักรยาน|โซ่จักรยาน|สูบลมจักรยาน/.test(hay)) {
+    return {
+      domain: 'bicycle_ebike',
+      isLargeItem: /จักรยานไฟฟ้า|จักรยานแม่บ้าน|จักรยานเสือ|จักรยานพับ|จักรยานเด็ก|จักรยานทรงตัว|e-?bike|bicycle/.test(hay) && !/กระดิ่ง|เบาะ|อาน|ล็อค|โซ่|สูบ|ไฟ|กระจก|ตะกร้า|ปลอก|จุกลม/.test(hay),
+      scene: 'bright quiet sunlit Thai park path or tidy home courtyard showing the exact bicycle, folding e-bike, or cycling gear clearly in natural daylight',
+      action: 'calm steady locked-off tripod showcase keeping the exact bicycle or cycling accessory sharp and still in frame with very gentle slow framing only, zero shaky motion',
+      sellingPoints: [
+        'น้ำหนักเบา แข็งแรง ใช้งานปั่นในเมืองหรือออกกำลังกายสะดวก',
+        'วัสดุทนทาน ประกอบเรียบร้อย เหมาะกับสายปั่นทุกวัน',
+        'ดีไซน์สวยใช้งานง่าย ดูแลรักษาง่ายคุ้มค่ามาก',
+      ],
+      speechLines: [
+        'สายปั่นดูชิ้นนี้ชัดๆ เลย{p} งานดีแข็งแรง ใช้งานง่าย เหมาะพกใช้ปั่นจริงทุกวัน',
+        'ดีเทลเรียบร้อยคุ้มราคามาก{p} ใช้งานสะดวก ทั้งสายปั่นทั่วไปและสายเดินทางเลย',
+      ],
+    };
+  }
+
+  // 5B. Vehicle accessories, parts, oils & care (อุปกรณ์รถ)
+  if (hasMotoCarWord || /สกูตเตอร์|สกู๊ตเตอร์|น้ำมัน.*โซ่|chain\s*lube|ถุงมือขับ|หมวกกันน็อก|หมวกกันน็อค|อะไหล่รถ|น้ำมันเครื่อง|ยางรถ|ล้างรถ|เคลือบสี/.test(hay)) {
+    return {
+      domain: 'vehicle_accessory',
+      isLargeItem: false,
+      scene: 'bright clean modern home garage workbench or neat automotive care table in soft even daylight, keeping ONLY the exact vehicle accessory, part, or bottle as the sharp centered hero subject',
+      action: 'calm steady locked-off tripod close-up product showcase, stable hands holding or resting the exact item still in frame to show real shape, material, and label clearly, zero rapid motion',
+      sellingPoints: [
+        'ใช้งานง่าย ช่วยดูแลและอัปเกรดรถให้พร้อมใช้งานทุกวัน',
+        'วัสดุแข็งแรงทนทาน ติดตั้งหรือพกติดรถไว้ได้สะดวกมาก',
+        'ช่วยลดการสึกหรอและยืดอายุการใช้งานรถได้อย่างคุ้มค่า',
+      ],
+      speechLines: [
+        'คนมีรถควรมีติดไว้เลย{p} ใช้งานง่าย แข็งแรง ช่วยดูแลรถให้พร้อมใช้งานได้ตลอด',
+        'พามาดูงานจริงใกล้ๆ นิ่งๆ {p} วัสดุหนา แน่น คุ้มค่าและติดตั้งใช้งานง่ายมาก',
       ],
     };
   }
@@ -548,11 +633,32 @@ export function inferProductScaleAndScene(product: ProductItem | null): ProductS
 }
 
 const CAMERA_MOTION_VARIATIONS = [
-  'gentle handheld smartphone motion with natural focus pull',
-  'smooth slow push-in dolly shot revealing crisp real textures',
-  'steady subtle arc pan showing authentic scale and natural light',
-  'relaxed candid creator framing with organic breathing motion',
+  'rock-steady locked-off tripod framing with calm minimal natural movement and zero camera shake',
+  'ultra-slow smooth gentle push-in with steady level horizon and crisp sharp optical focus',
+  'calm stable eye-level composition with very subtle slow framing and zero whip or zoom jumps',
+  'still balanced tripod shot with natural calm pacing and sharp steady focus on the product',
 ];
+
+const DOMAIN_TOPIC_LABELS_TH: Record<string, string> = {
+  gold_jewelry: 'ทองคำและเครื่องประดับ',
+  prefab_house: 'บ้านสำเร็จรูป',
+  wedding_print_books: 'งานพิมพ์และหนังสือ',
+  ev_vehicle: 'รถไฟฟ้า',
+  ev_accessory: 'อุปกรณ์รถไฟฟ้า',
+  fuel_vehicle: 'รถ',
+  bicycle_ebike: 'จักรยานและจักรยานไฟฟ้า',
+  vehicle_accessory: 'อุปกรณ์รถ',
+  fitness_equipment: 'กีฬาและออกกำลังกาย',
+  camping_outdoor: 'เครื่องมือและกิจกรรมกลางแจ้ง',
+  food_snack: 'อาหารและเครื่องดื่ม',
+  makeup_beauty: 'ความงามและเมคอัพ',
+  perfume_skincare: 'ความงามและดูแลผิว',
+  fashion_sportswear: 'แฟชั่นและเครื่องแต่งกาย',
+  electronics_gadget: 'อุปกรณ์อิเล็กทรอนิกส์และไอที',
+  home_kitchen: 'เครื่องครัว',
+  home_cleaning_appliance: 'อุปกรณ์เครื่องใช้ภายในบ้าน',
+  general: 'สินค้าไลฟ์สไตล์',
+};
 
 export function buildVariedSpeechCue(
   style: StylePreset | null,
@@ -569,7 +675,7 @@ export function buildVariedSpeechCue(
       : presenter?.gender === 'male'
         ? 'friendly natural Thai male creator voice'
         : 'friendly natural Thai creator voice';
-  return `ให้คุณคิดและกำหนดคำพูดของตัวละครหรือเสียงพากย์ภาษาไทยขึ้นเองโดยอัตโนมัติ ให้เข้ากับตัวสินค้าและบรรยากาศในฉากอย่างเป็นธรรมชาติเหมือนคนไทยรีวิวใช้จริง น้ำเสียงเป็นกันเอง ไม่ต้องพูดแบบโฆษณา (${voiceTone}, spontaneously improvise fresh authentic conversational Thai dialogue matching the exact product and scene atmosphere, relaxed everyday human delivery).`;
+  return `ให้คุณคิดและกำหนดคำพูดของตัวละครหรือเสียงพากย์ภาษาไทยขึ้นเองโดยอัตโนมัติ ให้พูดจานิ่งๆ สุขุม ฟังสบาย เป็นธรรมชาติ และตรงกับตัวสินค้าและหัวข้อในฉากเท่านั้น ไม่ตะโกนไม่เร่งจังหวะ ไม่พูดนอกเรื่อง (${voiceTone}, spontaneously improvise calm, steady, on-topic conversational Thai dialogue strictly describing this exact product and scene, relaxed even pacing).`;
 }
 
 export function resolveDisplayText(
@@ -616,9 +722,9 @@ export interface ResolvedPromptBundle {
 }
 
 /**
- * Resolves concise, natural, domain-accurate 2026 image + video prompts tailored to THIS exact product
- * (matching its real environment, physical scale, authentic action, and matching Thai speech)
- * with ZERO baked-in AI text — crisp Thai typography is overlaid via FFmpeg libass after download.
+ * Resolves calm, steady, topic-accurate image + video prompts tailored to THIS exact product
+ * (matching its real environment, physical scale, authentic locked-off action, and calm Thai speech)
+ * with native Meta.ai Thai headline text and rounded pill callout badges (no FFmpeg text burning).
  */
 export function resolveStylePrompts(opts: {
   style: StylePreset | null;
@@ -665,32 +771,42 @@ export function resolveStylePrompts(opts: {
   let imagePrompt: string;
   let videoPrompt: string;
 
+  const topicLabel = opts.product?.category?.trim() || DOMAIN_TOPIC_LABELS_TH[dom.domain] || 'สินค้าไลฟ์สไตล์';
+
   if (hasStyleTemplate && opts.style) {
     const fillVars = (tpl: string): string =>
       tpl
         .replaceAll('{{product}}', productName)
+        .replaceAll('{{topic}}', topicLabel)
         .replaceAll('{{selling_point}}', sellingPoint)
         .replaceAll('{{display_text}}', displayText || trimAtWordBoundary(productName, 24))
         .replaceAll('{{presenter}}', presenterCue)
         .replaceAll('{{scene_scale}}', dom.scene)
+        .replaceAll('{{product_action}}', dom.action)
         .replaceAll('{{camera_motion}}', motionHint)
         .replaceAll('{{speech_cue}}', speechCue)
         .replaceAll('{{aspect_ratio}}', aspectRatio)
         .replaceAll('{{duration}}', String(durationSec));
 
     imagePrompt = sanitizeForAiMediaPrompt(fillVars(opts.style.imagePromptTemplate || ''));
-    videoPrompt = sanitizeForAiMediaPrompt(fillVars(opts.style.promptTemplate || ''));
+    const rawVideoFilled = fillVars(opts.style.promptTemplate || '');
+    const needsActionAppend =
+      !opts.style.promptTemplate?.includes('{{product_action}}') &&
+      !rawVideoFilled.includes(dom.action.slice(0, 24));
+    videoPrompt = sanitizeForAiMediaPrompt(
+      needsActionAppend ? `${rawVideoFilled} Action: ${dom.action}.` : rawVideoFilled,
+    );
   } else {
-    const styleMood = opts.style?.name || 'Authentic Lifestyle Showcase';
+    const styleMood = opts.style?.name || 'Calm Steady Showcase';
     const textClause =
       wantDisplayText && displayText
         ? `Include clean bold modern Thai headline text "${displayText}" and matching short rounded pill callout badges highlighting ${sellingPoint} directly inside the frame, high contrast and readable, no watermark.`
         : 'Strictly no text, no banners, no store logos, no watermark.';
     imagePrompt = sanitizeForAiMediaPrompt(
-      `Photorealistic vertical ${aspectRatio} ${styleMood} photo of ${productName} in ${dom.scene}. ${presenterCue}. Exact original product shape, details, and colors. Crisp natural daylight. ${textClause}`,
+      `Photorealistic vertical ${aspectRatio} ${styleMood} photo strictly on topic (${topicLabel}) featuring ${productName} in ${dom.scene}. ${presenterCue}. Exact original product shape, details, and colors. Balanced calm natural daylight. ${textClause}`,
     );
     videoPrompt = sanitizeForAiMediaPrompt(
-      `Vertical ${aspectRatio} realistic ${styleMood} video (${durationSec}s) of ${productName} in ${dom.scene}. ${dom.action}. ${presenterCue}. ${motionHint}, true natural daylight and realistic physics. ${speechCue} ${textClause}`,
+      `Vertical ${aspectRatio} calm steady ${styleMood} video (${durationSec}s) strictly on topic (${topicLabel}) of ${productName} in ${dom.scene}. ${dom.action}. ${presenterCue}. ${motionHint}, true natural daylight and realistic physics. ${speechCue} ${textClause}`,
     );
   }
 

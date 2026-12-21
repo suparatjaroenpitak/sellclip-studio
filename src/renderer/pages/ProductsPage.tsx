@@ -169,7 +169,17 @@ export const ProductsPage: React.FC = () => {
   }, [products]);
 
   const categories = useMemo(() => {
-    const set = new Set<string>(['ALL', BESTSELLER_1K_CATEGORY, 'Game', 'Accessories', 'จักรยานและจักรยานไฟฟ้า']);
+    const set = new Set<string>([
+      'ALL',
+      BESTSELLER_1K_CATEGORY,
+      'รถ',
+      'อุปกรณ์รถ',
+      'รถไฟฟ้า',
+      'อุปกรณ์รถไฟฟ้า',
+      'จักรยานและจักรยานไฟฟ้า',
+      'Game',
+      'Accessories',
+    ]);
     products.forEach((p) => {
       if (p?.category) set.add(p.category);
     });

@@ -350,6 +350,10 @@ export function formatShopeeCaptionWithHashtags(
 function inferCategoryHashtag(product: ProductItem | null, title: string): string {
   const hay = `${product?.category || ''} ${product?.name || ''} ${title}`.toLowerCase();
   if (/ความงาม|บิวตี้|beauty|สเปรย์|เมคอัพ|เซรั่ม|ครีม|ลิป|กันแดด|เครื่องสำอาง/.test(hay)) return '#ป้ายยาบิวตี้';
+  if (/อุปกรณ์รถไฟฟ้า|wall\s*charger|สายชาร์จรถไฟฟ้า/.test(hay)) return '#อุปกรณ์รถไฟฟ้า';
+  if (/รถไฟฟ้า|มอเตอร์ไซค์ไฟฟ้า|yadea/.test(hay)) return '#รถไฟฟ้า';
+  if (/^รถ$|มอเตอร์ไซค์|honda|yamaha|ryuka/.test(hay)) return '#รีวิวรถ';
+  if (/อุปกรณ์รถ|น้ำมันเครื่อง|ยาง|หมวกกันน็อค|สายพ่วงแบต/.test(hay)) return '#ของแต่งรถ';
   if (/จักรยาน|e-?bike|เสือภูเขา|เสือหมอบ/.test(hay)) return '#สายปั่น';
   if (/แฟชั่น|เสื้อ|กางเกง|รองเท้า|กระเป๋า|fashion/.test(hay)) return '#แฟชั่นบอกต่อ';
   if (/อาหาร|ขนม|เครื่องดื่ม|กาแฟ|food/.test(hay)) return '#อร่อยบอกต่อ';
@@ -457,7 +461,7 @@ export async function suggestProductImprovements(
   try {
     const raw = await callLlmText(
       config,
-      'Return strictly JSON: {"shortName": "concise Thai hook product name <= 32 chars", "category": "จักรยานและจักรยานไฟฟ้า|ยานยนต์และอุปกรณ์รถ|Game|Accessories|อุปกรณ์อิเล็กทรอนิกส์และไอที|ความงามและของใช้ส่วนตัว|แฟชั่นและเครื่องแต่งกาย|กีฬาและออกกำลังกาย|อาหารและเครื่องดื่ม|เครื่องมือและกิจกรรมกลางแจ้ง|เครื่องครัว|อุปกรณ์เครื่องใช้ภายในบ้าน|ทองคำและเครื่องประดับ|งานพิมพ์และหนังสือ", "sellingPoints": ["point 1", "point 2", "point 3"]}.',
+      'Return strictly JSON: {"shortName": "concise Thai hook product name <= 32 chars", "category": "รถไฟฟ้า|อุปกรณ์รถไฟฟ้า|รถ|อุปกรณ์รถ|จักรยานและจักรยานไฟฟ้า|Game|Accessories|อุปกรณ์อิเล็กทรอนิกส์และไอที|ความงามและของใช้ส่วนตัว|แฟชั่นและเครื่องแต่งกาย|กีฬาและออกกำลังกาย|อาหารและเครื่องดื่ม|เครื่องมือและกิจกรรมกลางแจ้ง|เครื่องครัว|อุปกรณ์เครื่องใช้ภายในบ้าน|ทองคำและเครื่องประดับ|งานพิมพ์และหนังสือ", "sellingPoints": ["point 1", "point 2", "point 3"]}.',
       `Product Name: ${product.name}\nDescription: ${product.description}\nPrice: ${product.price} THB`,
     );
     if (raw) {

@@ -36,9 +36,9 @@ export const DEFAULT_STYLES: StylePreset[] = [
     displayTextTemplate: 'ใช้จริงแล้วชอบ • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} candid smartphone photo shot on 26mm lens. {{presenter}} naturally showcasing {{product}} ({{scene_scale}}), genuine relaxed expression, warm natural window daylight, realistic skin and fabric textures, shallow depth of field, Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} calm steady creator showcase frame strictly on topic ({{topic}}). {{presenter}} clearly presenting {{product}} ({{scene_scale}}), relaxed natural posture, warm even window daylight, realistic textures, balanced composition. Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} authentic realistic smartphone UGC video ({{duration}}s). {{presenter}} naturally presents {{product}} ({{scene_scale}}) highlighting {{selling_point}}, {{camera_motion}}, genuine relaxed human micro-expressions, true natural daylight and realistic physics. {{speech_cue}} Display clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly inside the video, no watermark.',
+      'Vertical {{aspect_ratio}} calm steady showcase video ({{duration}}s) strictly on topic ({{topic}}). {{presenter}} presents {{product}} ({{scene_scale}}) highlighting {{selling_point}}. {{product_action}} {{camera_motion}}, relaxed even natural daylight and realistic physics. {{speech_cue}} Display clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly inside the video, no watermark.',
     gradient: ['#0f766e', '#14b8a6'],
     badge: 'UGC',
     favorite: true,
@@ -57,9 +57,9 @@ export const DEFAULT_STYLES: StylePreset[] = [
     displayTextTemplate: 'แกะดูของจริง • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} 45-degree real-life first-look frame showcasing {{product}} ({{scene_scale}}) freshly unveiled with exact original finish and details, soft morning daylight, authentic shadows, crisp optical focus, Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} calm steady 45-degree first-look frame strictly on topic ({{topic}}) showcasing {{product}} ({{scene_scale}}) with exact original finish and details, soft even morning daylight, crisp optical focus. Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} realistic tactile reveal showcase ({{duration}}s). Smooth natural motion unveiling {{product}} ({{scene_scale}}) and revealing key details of {{selling_point}}, {{camera_motion}}, crisp natural morning light and real material reflections. {{speech_cue}} Display clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly inside the video, no watermark.',
+      'Vertical {{aspect_ratio}} calm steady reveal video ({{duration}}s) strictly on topic ({{topic}}). {{product_action}} Highlighting {{selling_point}} on {{product}} ({{scene_scale}}), {{camera_motion}}, crisp natural morning light and real material reflections. {{speech_cue}} Display clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly inside the video, no watermark.',
     gradient: ['#0e7490', '#22d3ee'],
     badge: 'Unboxing',
     favorite: true,
@@ -78,9 +78,9 @@ export const DEFAULT_STYLES: StylePreset[] = [
     displayTextTemplate: 'ของมันต้องมี • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} sharp natural-light lifestyle hero shot. {{presenter}} presenting {{product}} ({{scene_scale}}) clearly with exact original shape and colors against a clean modern real-world backdrop, natural rim light, shallow bokeh, Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} sharp steady natural-light hero shot strictly on topic ({{topic}}). {{presenter}} presenting {{product}} ({{scene_scale}}) clearly with exact original shape and colors against a clean modern real-world backdrop, balanced rim light. Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} crisp modern short-form lifestyle spotlight ({{duration}}s). Dynamic smooth reveal of {{product}} ({{scene_scale}}) showcasing {{selling_point}}. {{presenter}} demonstrates naturally with confident relaxed posture, {{camera_motion}}, true daylight clarity. {{speech_cue}} Display clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly inside the video, no watermark.',
+      'Vertical {{aspect_ratio}} calm steady short-form spotlight ({{duration}}s) strictly on topic ({{topic}}). Clear composed reveal of {{product}} ({{scene_scale}}) showcasing {{selling_point}}. {{presenter}} demonstrates steadily with calm posture. {{product_action}} {{camera_motion}}, true daylight clarity. {{speech_cue}} Display clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly inside the video, no watermark.',
     gradient: ['#b45309', '#f59e0b'],
     badge: 'Viral Hook',
     favorite: true,
@@ -99,7 +99,7 @@ export const DEFAULT_STYLES: StylePreset[] = [
     displayTextTemplate: 'ใช้จริงเห็นชัด • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} bright real-life demonstration frame featuring {{product}} ({{scene_scale}}) in authentic everyday use with exact original design and colors, natural daylight, crisp clarity highlighting {{selling_point}}, Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} bright real-life demonstration frame featuring {{product}} ({{scene_scale}}) in authentic everyday use with exact original design and colors, natural daylight, crisp clarity highlighting {{selling_point}}. Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
     promptTemplate:
       'Vertical {{aspect_ratio}} authentic real-life demonstration video ({{duration}}s). Smooth natural progression showing effortless everyday use of {{product}} ({{scene_scale}}) highlighting {{selling_point}}, neat realistic outcome, true natural daylight, {{camera_motion}}. {{speech_cue}} Display clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly inside the video, no watermark.',
     gradient: ['#047857', '#34d399'],
@@ -120,9 +120,9 @@ export const DEFAULT_STYLES: StylePreset[] = [
     displayTextTemplate: '{{product}} • งานสวยพรีเมียม',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} luxury minimalist editorial showcase of {{product}} ({{scene_scale}}) with exact original silhouette, materials, and natural proportions, soft architectural sunlight and gentle rim glow, clean neutral modern backdrop. Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} bright steady luxury minimalist editorial frame strictly on topic ({{topic}}) of {{product}} ({{scene_scale}}) with exact original silhouette, materials, and natural proportions, soft architectural sunlight, clean neutral backdrop. Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} cinematic minimalist editorial film ({{duration}}s). {{product}} ({{scene_scale}}) bathed in soft architectural sunlight and gentle natural reflections, smooth slow orbital camera glide highlighting {{selling_point}}, ultra-clean realistic environment. {{speech_cue}} Display clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly inside the video, no watermark.',
+      'Vertical {{aspect_ratio}} calm steady minimalist editorial film ({{duration}}s) strictly on topic ({{topic}}). {{product}} ({{scene_scale}}) bathed in soft architectural sunlight and gentle natural reflections. {{product_action}} {{camera_motion}}, ultra-clean realistic environment highlighting {{selling_point}}. {{speech_cue}} Display clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly inside the video, no watermark.',
     gradient: ['#334155', '#64748b'],
     badge: 'Studio',
     favorite: false,
@@ -141,7 +141,7 @@ export const DEFAULT_STYLES: StylePreset[] = [
     displayTextTemplate: 'ดีเทลชัดทุกมุม • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} 90mm cinema macro close-up frame of {{product}} ({{scene_scale}}) showing authentic surface texture, fine craftsmanship, and original colors, creamy shallow bokeh, natural light falloff, Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} 90mm cinema macro close-up frame of {{product}} ({{scene_scale}}) showing authentic surface texture, fine craftsmanship, and original colors, creamy shallow bokeh, natural light falloff. Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
     promptTemplate:
       'Vertical {{aspect_ratio}} cinema macro lens film ({{duration}}s). Silky slow glide across real surface textures, edges, and fine build quality of {{product}} ({{scene_scale}}) showcasing {{selling_point}}, natural light reflections, creamy shallow depth of field. {{speech_cue}} Display clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly inside the video, no watermark.',
     gradient: ['#1e3a8a', '#3b82f6'],
@@ -162,7 +162,7 @@ export const DEFAULT_STYLES: StylePreset[] = [
     displayTextTemplate: 'มุมโปรดที่ต้องมี • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} sunlit minimalist contemporary Thai home interior with warm cream tones and natural oak accents. {{presenter}} naturally showcasing {{product}} ({{scene_scale}}) with exact original colors and shape, golden morning window shadows, cozy filmic color grading, Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} sunlit minimalist contemporary Thai home interior with warm cream tones and natural oak accents. {{presenter}} naturally showcasing {{product}} ({{scene_scale}}) with exact original colors and shape, golden morning window shadows, cozy filmic color grading. Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
     promptTemplate:
       'Vertical {{aspect_ratio}} serene sunlit minimalist interior clip ({{duration}}s). Warm natural textures, soft morning sunbeams, {{presenter}} naturally demonstrates {{product}} ({{scene_scale}}) highlighting {{selling_point}}, calm authentic movement, {{camera_motion}}. {{speech_cue}} Display clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly inside the video, no watermark.',
     gradient: ['#92400e', '#d97706'],
@@ -183,7 +183,7 @@ export const DEFAULT_STYLES: StylePreset[] = [
     displayTextTemplate: 'ลุควันนี้ • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} modern full-body lookbook frame in a bright airy dressing room with tall mirror. {{presenter}} wearing or styling {{product}} ({{scene_scale}}) with exact original cut, fabric texture, and colors, crisp natural daylight, Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} modern full-body lookbook frame in a bright airy dressing room with tall mirror. {{presenter}} wearing or styling {{product}} ({{scene_scale}}) with exact original cut, fabric texture, and colors, crisp natural daylight. Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
     promptTemplate:
       'Vertical {{aspect_ratio}} effortless realistic fashion lookbook video ({{duration}}s). Bright airy room, {{presenter}} wears and styles {{product}} ({{scene_scale}}), turns smoothly to showcase real fabric drape, fit, and {{selling_point}}, natural movement, crisp daylight clarity. {{speech_cue}} Display clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly inside the video, no watermark.',
     gradient: ['#831843', '#ec4899'],
@@ -204,7 +204,7 @@ export const DEFAULT_STYLES: StylePreset[] = [
     displayTextTemplate: 'ใช้งานง่ายมาก • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} faceless close-up real-life frame demonstrating {{product}} ({{scene_scale}}) with exact original shape, details, and colors, natural graceful human hands interacting realistically, bright soft natural side lighting, crisp focus, Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} faceless close-up real-life frame demonstrating {{product}} ({{scene_scale}}) with exact original shape, details, and colors, natural graceful human hands interacting realistically, bright soft natural side lighting, crisp focus. Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
     promptTemplate:
       'Vertical {{aspect_ratio}} faceless ASMR realistic demonstration ({{duration}}s). Calm natural hands interacting with {{product}} ({{scene_scale}}) to show {{selling_point}}, satisfying realistic motion, bright diffused natural daylight, steady crisp focus. {{speech_cue}} Display clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly inside the video, no watermark.',
     gradient: ['#115e59', '#2dd4bf'],
@@ -225,7 +225,7 @@ export const DEFAULT_STYLES: StylePreset[] = [
     displayTextTemplate: 'ไอเทมน่าใช้ • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} refined editorial showcase of {{product}} ({{scene_scale}}) with exact original colors and details, styled with minimal real everyday props and subtle natural botanical shadows, Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} refined editorial showcase of {{product}} ({{scene_scale}}) with exact original colors and details, styled with minimal real everyday props and subtle natural botanical shadows. Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
     promptTemplate:
       'Vertical {{aspect_ratio}} serene editorial showcase film ({{duration}}s). {{product}} ({{scene_scale}}) styled with curated minimal everyday props, soft shifting morning window shadows, silky slow push-in zoom highlighting {{selling_point}}, crisp natural focus. {{speech_cue}} Display clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly inside the video, no watermark.',
     gradient: ['#3f6212', '#84cc16'],
@@ -246,9 +246,9 @@ export const DEFAULT_STYLES: StylePreset[] = [
     displayTextTemplate: 'พกใช้ได้ทุกวัน • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} candid daytime Thai outdoor lifestyle photo. {{presenter}} naturally showcasing {{product}} ({{scene_scale}}) with exact original shape and colors against a softly blurred modern Thai street cafe backdrop, warm natural sunlight, Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} calm steady Thai lifestyle frame strictly on topic ({{topic}}). {{presenter}} clearly showcasing {{product}} ({{scene_scale}}) with exact original shape and colors, softly blurred authentic outdoor backdrop, warm even sunlight. Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} lively authentic daytime Thai lifestyle vlog clip ({{duration}}s). {{presenter}} naturally showcases {{product}} ({{scene_scale}}) outdoors while highlighting {{selling_point}}, soft background bokeh of modern cafe street, warm natural sunlight, {{camera_motion}}. {{speech_cue}} Display clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly inside the video, no watermark.',
+      'Vertical {{aspect_ratio}} calm steady daytime Thai lifestyle clip ({{duration}}s) strictly on topic ({{topic}}). {{presenter}} calmly showcases {{product}} ({{scene_scale}}) highlighting {{selling_point}}. {{product_action}} {{camera_motion}}, warm even sunlight, zero camera shake. {{speech_cue}} Display clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly inside the video, no watermark.',
     gradient: ['#9a3412', '#fb923c'],
     badge: 'Lifestyle',
     favorite: false,
@@ -267,7 +267,7 @@ export const DEFAULT_STYLES: StylePreset[] = [
     displayTextTemplate: 'เช็กงานจริง • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} crisp bright natural-light close inspection frame. {{presenter}} carefully checking the real build quality and finish of {{product}} ({{scene_scale}}) with exact original design and colors, clean modern studio space, honest editorial tone, Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} crisp bright natural-light close inspection frame. {{presenter}} carefully checking the real build quality and finish of {{product}} ({{scene_scale}}) with exact original design and colors, clean modern studio space, honest editorial tone. Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
     promptTemplate:
       'Vertical {{aspect_ratio}} trustworthy real-world quality check clip ({{duration}}s). Bright clean modern setting, {{presenter}} inspects build details and demonstrates {{product}} ({{scene_scale}}) highlighting {{selling_point}}, steady crisp focus, relaxed authentic human delivery. {{speech_cue}} Display clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly inside the video, no watermark.',
     gradient: ['#1e293b', '#475569'],
@@ -288,7 +288,7 @@ export const DEFAULT_STYLES: StylePreset[] = [
     displayTextTemplate: 'เพื่อนถามเยอะมาก • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} candid warm Thai lifestyle POV frame. {{presenter}} naturally sharing {{product}} ({{scene_scale}}) with exact original details and colors in soft afternoon window light, genuine relaxed expression, organic color tones, Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} candid warm Thai lifestyle POV frame. {{presenter}} naturally sharing {{product}} ({{scene_scale}}) with exact original details and colors in soft afternoon window light, genuine relaxed expression, organic color tones. Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly on the frame, no watermark.',
     promptTemplate:
       'Vertical {{aspect_ratio}} warm casual Thai friend-chat POV clip ({{duration}}s). {{presenter}} naturally shares and demonstrates {{product}} ({{scene_scale}}) highlighting {{selling_point}}, soft afternoon window light, organic friendly vibe, {{camera_motion}}. {{speech_cue}} Display clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting {{selling_point}} directly inside the video, no watermark.',
     gradient: ['#065f46', '#10b981'],
@@ -330,9 +330,9 @@ export const DEFAULT_STYLES: StylePreset[] = [
     displayTextTemplate: '{{product}} • คุ้มเกินราคา',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} crisp real-life creator showcase frame. {{presenter}} naturally presenting {{product}} ({{scene_scale}}) with exact original shape, details, and colors, warm balanced natural daylight, shallow bokeh. Render eye-catching bold modern Thai headline text "{{display_text}}" and sleek rounded pill feature badges showing {{selling_point}} directly on the frame with clean readable typography, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} crisp steady creator showcase frame strictly on topic ({{topic}}). {{presenter}} calmly presenting {{product}} ({{scene_scale}}) with exact original shape, details, and colors, warm balanced natural daylight. Render clean bold modern Thai headline text "{{display_text}}" and sleek rounded pill feature badges showing {{selling_point}} directly on the frame with clean readable typography, no watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} complete authentic showcase video ({{duration}}s) generated natively by Meta.ai. Open smoothly on {{product}} ({{scene_scale}}), then {{presenter}} demonstrates real-world use highlighting {{selling_point}}, {{camera_motion}}, genuine calm natural expression, true physical scale and natural lighting. {{speech_cue}} Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges/stickers highlighting key selling points directly inside the video with smooth stylish motion and consistent design, no watermark.',
+      'Vertical {{aspect_ratio}} complete calm steady showcase video ({{duration}}s) strictly on topic ({{topic}}) generated natively by Meta.ai. Open steadily on {{product}} ({{scene_scale}}), then {{presenter}} calmly demonstrates real-world use highlighting {{selling_point}}. {{product_action}} {{camera_motion}}, calm natural expression, true physical scale and even lighting. {{speech_cue}} Render clean bold modern Thai headline text "{{display_text}}" and matching short rounded pill callout badges highlighting key selling points directly inside the video with steady legible typography, no watermark.',
     gradient: ['#be123c', '#f97316'],
     badge: 'Meta Full',
     favorite: true,
@@ -351,9 +351,9 @@ export const DEFAULT_STYLES: StylePreset[] = [
     displayTextTemplate: 'ต้องรู้ก่อนซื้อ • {{product}}',
     showDisplayText: true,
     imagePromptTemplate:
-      'Photorealistic vertical {{aspect_ratio}} natural first-frame hook photo. {{presenter}} holding or standing naturally beside {{product}} ({{scene_scale}}) in crisp bright daylight with exact original finish and colors, sharp optical focus. Render punchy modern Thai hook headline "{{display_text}}" and compact colorful rounded pill badges showcasing {{selling_point}} cleanly inside the frame, no watermark.',
+      'Photorealistic vertical {{aspect_ratio}} steady first-frame showcase photo strictly on topic ({{topic}}). {{presenter}} presenting {{product}} ({{scene_scale}}) clearly in even bright daylight with exact original finish and colors, sharp optical focus. Render clean modern Thai hook headline "{{display_text}}" and compact rounded pill badges showcasing {{selling_point}} neatly inside the frame, no watermark.',
     promptTemplate:
-      'Vertical {{aspect_ratio}} crisp short-form hook video ({{duration}}s) natively by Meta.ai. First 3 seconds immediately spotlight {{product}} ({{scene_scale}}) in action, then smoothly show close-up details of {{selling_point}}, {{camera_motion}}, natural daylight, calm authentic human pacing. {{speech_cue}} Include crisp modern Thai hook headline "{{display_text}}" and timed rounded pill callout badges highlighting {{selling_point}} directly inside the video, clean legible design, no watermark.',
+      'Vertical {{aspect_ratio}} calm steady short-form showcase video ({{duration}}s) strictly on topic ({{topic}}) natively by Meta.ai. First 3 seconds clearly spotlight {{product}} ({{scene_scale}}) in steady balanced frame, then calmly show details of {{selling_point}}. {{product_action}} {{camera_motion}}, even natural daylight, calm steady pacing. {{speech_cue}} Include crisp modern Thai hook headline "{{display_text}}" and static clean rounded pill callout badges highlighting {{selling_point}} directly inside the video, clean legible design, no watermark.',
     gradient: ['#0369a1', '#06b6d4'],
     badge: 'Meta Hook',
     favorite: true,
@@ -1046,7 +1046,7 @@ export function migrateStudioDatabase(
           : rawDesc;
       const prevVersion = Number(parsed.version || 0);
       const refreshedCategory =
-        prevVersion < 10 && !prod.aiCategorized ? inferThaiCategory(prod.name || '') : prod.category;
+        prevVersion < 12 && !prod.aiCategorized ? inferThaiCategory(prod.name || '') : prod.category;
 
       const effSales = Math.max(
         getEffectiveSalesCount(prod),
@@ -1099,7 +1099,7 @@ export function migrateStudioDatabase(
   return {
     ...defaults,
     ...parsed,
-    version: 11,
+    version: 12,
     styles: mergedStyles,
     market: mergedMarket,
     products: mergedProducts,
