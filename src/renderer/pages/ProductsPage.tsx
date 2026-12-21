@@ -129,6 +129,7 @@ export const ProductsPage: React.FC = () => {
   const [shopeeCategory, setShopeeCategory] = useState('Commissions XTRA');
   const [shopeeKeyword, setShopeeKeyword] = useState('');
   const [shopeeCount, setShopeeCount] = useState(20);
+  const [shopeeSortBy, setShopeeSortBy] = useState<'sales' | 'commission'>('sales');
   const [shopeeSpeed, setShopeeSpeed] = useState<'slow' | 'normal' | 'fast'>('normal');
   const [shopeeFetchLinks, setShopeeFetchLinks] = useState(true);
 
@@ -288,6 +289,7 @@ export const ProductsPage: React.FC = () => {
     pullType: 'category' | 'keyword';
     categoryTab: string;
     keyword: string;
+    sortBy: 'sales' | 'commission';
     limit: number;
     speed: 'slow' | 'normal' | 'fast';
     fetchAffiliateLinks: boolean;
@@ -295,6 +297,7 @@ export const ProductsPage: React.FC = () => {
     setPulling(true);
     try {
       const targetPlatform: ProductSourcePlatform | 'all' = tab === 'manual' ? 'all' : tab;
+      const effectiveSort = autoPull ? autoPull.sortBy : pullSort;
       const res = await rpc<{
         addedCount: number;
         updatedCount: number;
@@ -304,7 +307,7 @@ export const ProductsPage: React.FC = () => {
         platform: targetPlatform,
         accountId: selectedAccountId || matchingAccounts[0]?.id || null,
         keyword: autoPull ? autoPull.keyword : pullKeyword.trim(),
-        sort: pullSort,
+        sort: effectiveSort,
         limit: autoPull ? autoPull.limit : 20,
         autoPull,
         mode:
@@ -314,10 +317,11 @@ export const ProductsPage: React.FC = () => {
       });
       await refresh();
       if (res.interactiveAutoImport) {
+        const sortLabel = effectiveSort === 'commission' ? 'ค่าคอมสูงสุด' : 'ขายดีสุด';
         notify(
           isTh
-            ? `เปิดหน้า ${targetPlatform.toUpperCase()} แล้ว — ระบบกำลังเลือกหมวดและดึงสินค้าพร้อมรูป + ลิงก์ Affiliate ให้อัตโนมัติ (ไม่ต้องเซฟ CSV!)`
-            : `${targetPlatform.toUpperCase()} opened — auto-pulling products with images & affiliate links (zero CSV)!`,
+            ? `เปิดหน้า ${targetPlatform.toUpperCase()} แล้ว — กำลังดึงสินค้าตรงตามที่เลือก (เรียง: ${sortLabel}) พร้อมรูป + ลิงก์ Affiliate อัตโนมัติ`
+            : `${targetPlatform.toUpperCase()} opened — auto-pulling (${effectiveSort}) with images & affiliate links!`,
           'info',
         );
       } else {
@@ -363,10 +367,21 @@ export const ProductsPage: React.FC = () => {
     }
 
     // For Shopee tab on Desktop with connected account, open the Shopee Affiliate Pull Config Modal
+    // synced 1:1 with whatever keyword & sort order the user already picked on the toolbar!
     if (tab === 'shopee' && isElectronEnv() && matchingAccounts.length > 0) {
-      if (pullKeyword.trim()) {
+      const kw = pullKeyword.trim();
+      setShopeeSortBy(pullSort);
+      if (kw) {
         setShopeePullType('keyword');
-        setShopeeKeyword(pullKeyword.trim());
+        setShopeeKeyword(kw);
+      } else {
+        setShopeePullType('category');
+        setShopeeKeyword('');
+        if (pullSort === 'commission' && (shopeeCategory === 'Top Performing' || shopeeCategory === 'All')) {
+          setShopeeCategory('Commissions XTRA');
+        } else if (pullSort === 'sales' && (shopeeCategory === 'Commissions XTRA' || shopeeCategory === 'All')) {
+          setShopeeCategory('Top Performing');
+        }
       }
       setShowShopeePullModal(true);
       return;
@@ -1406,6 +1421,21 @@ export const ProductsPage: React.FC = () => {
                 </div>
               )}
 
+              <div>
+                <FieldLabel>{isTh ? 'เรียงลำดับบนเบราว์เซอร์ Shopee (ตรงกับที่เลือกไว้)' : 'Sort Order on Shopee Browser'}</FieldLabel>
+                <Select
+                  value={shopeeSortBy}
+                  onChange={(e) => {
+                    const next = e.target.value as 'sales' | 'commission';
+                    setShopeeSortBy(next);
+                    setPullSort(next);
+                  }}
+                >
+                  <option value="commission">{isTh ? '💰 ค่าคอมสูงสุด (Highest Commission)' : 'Highest Commission'}</option>
+                  <option value="sales">{isTh ? '🔥 ขายดีสุด (Top Sales)' : 'Top Sales'}</option>
+                </Select>
+              </div>
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <FieldLabel>{isTh ? 'จำนวนสินค้า' : 'Quantity'}</FieldLabel>
@@ -1460,10 +1490,14 @@ export const ProductsPage: React.FC = () => {
                   disabled={pulling}
                   onClick={() => {
                     setShowShopeePullModal(false);
+                    const kw = shopeeKeyword.trim();
+                    setPullKeyword(kw);
+                    setPullSort(shopeeSortBy);
                     void executePlatformPull({
                       pullType: shopeePullType,
                       categoryTab: shopeeCategory,
-                      keyword: shopeeKeyword.trim(),
+                      keyword: kw,
+                      sortBy: shopeeSortBy,
                       limit: shopeeCount,
                       speed: shopeeSpeed,
                       fetchAffiliateLinks: shopeeFetchLinks,

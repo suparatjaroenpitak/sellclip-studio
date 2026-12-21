@@ -129,6 +129,7 @@ export interface ShopeeAutoPullOptions {
   pullType?: 'category' | 'keyword';
   categoryTab?: string;
   keyword?: string;
+  sortBy?: 'sales' | 'commission';
   limit?: number;
   speed?: 'slow' | 'normal' | 'fast';
   fetchAffiliateLinks?: boolean;
@@ -702,6 +703,11 @@ const PULL_WINDOW_HELPER_SCRIPT = `(() => {
   };
 
   window.__sellclipScanNow = scanDomCards;
+  window.__sellclipResetCatalog = function () {
+    catalog.byId = Object.create(null);
+    catalog.cards = [];
+    updateBarCount();
+  };
   ensureBar();
   scanDomCards();
   setInterval(scanDomCards, 1500);
@@ -831,8 +837,24 @@ export function createElectronSessionLauncher(
         ? PLATFORM_LOGIN_URLS[ctx.platform].showcase
         : 'https://affiliate.shopee.co.th/';
 
-    const limit = ctx.callbacks?.autoPull?.limit ? Math.max(1, ctx.callbacks.autoPull.limit) : parsedRows.length;
-    const rowsToProcess = parsedRows.slice(0, limit);
+    const sortBy = ctx.callbacks?.autoPull?.sortBy;
+    const sortedRows =
+      sortBy === 'commission'
+        ? [...parsedRows].sort(
+            (a, b) =>
+              (b.commissionRate || 0) - (a.commissionRate || 0) ||
+              (b.monthlySales || 0) - (a.monthlySales || 0),
+          )
+        : sortBy === 'sales'
+          ? [...parsedRows].sort(
+              (a, b) =>
+                Math.max(b.monthlySales || 0, parseSalesNumber(b.soldLabel || '')) -
+                  Math.max(a.monthlySales || 0, parseSalesNumber(a.soldLabel || '')) ||
+                (b.commissionRate || 0) - (a.commissionRate || 0),
+            )
+          : parsedRows;
+    const limit = ctx.callbacks?.autoPull?.limit ? Math.max(1, ctx.callbacks.autoPull.limit) : sortedRows.length;
+    const rowsToProcess = sortedRows.slice(0, limit);
     const existingImgByExtId = new Map<string, string>();
     if (options?.store) {
       for (const existing of options.store.getState().products) {
@@ -928,7 +950,14 @@ export function createElectronSessionLauncher(
       });
       const withPhotos = sliced.filter((x) => Boolean(x.image)).length;
       const best1k = sliced.filter((x) => isBestseller1k(x)).length;
-      const summary = `✅ นำเข้าอัตโนมัติสำเร็จ ${sliced.length} รายการ (เพิ่มใหม่ ${res.addedCount} / อัปเดต ${res.updatedCount} • รูปครบ ${withPhotos}/${sliced.length}${best1k > 0 ? ` • 🔥 ขายดี 1,000+: ${best1k}` : ''})`;
+      const sortBy = ctx.callbacks?.autoPull?.sortBy;
+      const sortNote =
+        sortBy === 'commission'
+          ? ' • เรียง: ค่าคอมสูงสุด'
+          : sortBy === 'sales'
+            ? ' • เรียง: ขายดีสุด'
+            : '';
+      const summary = `✅ นำเข้าอัตโนมัติสำเร็จ ${sliced.length} รายการ (เพิ่มใหม่ ${res.addedCount} / อัปเดต ${res.updatedCount} • รูปครบ ${withPhotos}/${sliced.length}${best1k > 0 ? ` • 🔥 ขายดี 1,000+: ${best1k}` : ''}${sortNote})`;
       await notifyPullWindow(ctx.win, summary, false);
       ctx.callbacks.onStatusMessage?.(summary, 'ok');
       setTimeout(() => {
@@ -981,7 +1010,25 @@ export function createElectronSessionLauncher(
     await notifyPullWindow(ctx.win, '⏳ กำลังดึงสินค้าทั้งหน้านี้พร้อมรูปภาพเข้าคลัง SellClip...');
     const snapshot = await readCatalogSnapshot(ctx.win);
     const maxItems = ctx.callbacks?.autoPull?.limit ? Math.max(1, Math.min(100, ctx.callbacks.autoPull.limit)) : 40;
-    const validCards = (snapshot.cards || []).filter((c) => c.name && c.imageUrl).slice(0, maxItems);
+    const sortBy = ctx.callbacks?.autoPull?.sortBy;
+    const rawValidCards = (snapshot.cards || []).filter((c) => c.name && c.imageUrl);
+    const orderedCards =
+      sortBy === 'commission'
+        ? [...rawValidCards].sort(
+            (a, b) =>
+              (b.commissionRate || 0) - (a.commissionRate || 0) ||
+              Math.max(b.monthlySales || 0, parseSalesNumber(b.soldLabel || '')) -
+                Math.max(a.monthlySales || 0, parseSalesNumber(a.soldLabel || '')),
+          )
+        : sortBy === 'sales'
+          ? [...rawValidCards].sort(
+              (a, b) =>
+                Math.max(b.monthlySales || 0, parseSalesNumber(b.soldLabel || '')) -
+                  Math.max(a.monthlySales || 0, parseSalesNumber(a.soldLabel || '')) ||
+                (b.commissionRate || 0) - (a.commissionRate || 0),
+            )
+          : rawValidCards;
+    const validCards = orderedCards.slice(0, maxItems);
     if (validCards.length === 0) {
       await notifyPullWindow(ctx.win, '⚠️ ยังไม่พบการ์ดสินค้าบนหน้านี้ ลองเลื่อนลงหรือรอหน้าโหลดเสร็จ', true);
       return;
@@ -1090,10 +1137,13 @@ export function createElectronSessionLauncher(
       if (!pageReady || ctx.win.isDestroyed()) return;
       await wait(pauseMs);
 
-      // Step 1: Select category tab OR search by keyword
+      // Step 1: Select category tab OR search by keyword (supporting BOTH English & Thai Shopee Affiliate labels!)
+      const resetCatalogScript = `if (typeof window.__sellclipResetCatalog === 'function') window.__sellclipResetCatalog();`;
+
       if (autoPull.pullType === 'keyword' && autoPull.keyword?.trim()) {
         const kw = autoPull.keyword.trim();
         await notifyPullWindow(ctx.win, `🔍 กำลังค้นหาคำว่า "${kw}" บน Shopee Affiliate...`);
+        await ctx.win.webContents.executeJavaScript(resetCatalogScript, true).catch(() => {});
         await ctx.win.webContents
           .executeJavaScript(
             `((kw) => {
@@ -1121,21 +1171,106 @@ export function createElectronSessionLauncher(
         await wait(pauseMs + 2200);
       } else if (autoPull.categoryTab && autoPull.categoryTab !== 'All') {
         const cat = autoPull.categoryTab;
+        const tabAliases: Record<string, string[]> = {
+          'Commissions XTRA': ['commissions xtra', 'commission xtra', 'extra comm', 'ค่าคอมพิเศษ', 'คอมมิชชันพิเศษ', 'xtra'],
+          'Top Performing': ['top performing', 'best selling', 'top sales', 'ขายดีสูงสุด', 'สินค้าขายดี', 'ขายดี', 'ยอดนิยม'],
+          'Free Sample': ['free sample', 'ตัวอย่างฟรี', 'ขอตัวอย่างฟรี'],
+          'Gaming & Accessories': ['gaming & accessories', 'gaming', 'เกมและอุปกรณ์เสริม', 'เกม'],
+          'Mobile & Tablets': ['mobile & tablets', 'mobile', 'มือถือและแท็บเล็ต', 'มือถือ'],
+          'Computers & Laptops': ['computers & laptops', 'computers', 'laptops', 'คอมพิวเตอร์และแล็ปท็อป', 'คอมพิวเตอร์'],
+          'Sports & Outdoors': ['sports & outdoors', 'sports', 'กีฬาและกิจกรรมกลางแจ้ง', 'กีฬา'],
+        };
+        const aliases = tabAliases[cat] || [cat.toLowerCase()];
         await notifyPullWindow(ctx.win, `📂 กำลังเปิดหมวด "${cat}"...`);
+        await ctx.win.webContents.executeJavaScript(resetCatalogScript, true).catch(() => {});
         await ctx.win.webContents
           .executeJavaScript(
-            `((cat) => {
+            `((aliases) => {
               const tabs = Array.from(document.querySelectorAll('[role="tab"], .ant-tabs-tab, div, span, a'));
-              const hit = tabs.find((el) => {
-                const t = (el.innerText || '').trim();
-                return t.toLowerCase() === cat.toLowerCase() && el.getBoundingClientRect().height < 64;
-              });
+              const hit =
+                tabs.find((el) => {
+                  const t = (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                  const r = el.getBoundingClientRect();
+                  return r.height > 10 && r.height < 64 && r.top > 40 && r.top < 700 && aliases.some((a) => t === a);
+                }) ||
+                tabs.find((el) => {
+                  const t = (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                  const r = el.getBoundingClientRect();
+                  return r.height > 10 && r.height < 64 && r.top > 40 && r.top < 700 && aliases.some((a) => a.length >= 4 && t.includes(a));
+                });
               if (hit) hit.click();
-            })(${JSON.stringify(cat)})`,
+            })(${JSON.stringify(aliases)})`,
             true,
           )
           .catch(() => {});
         await wait(pauseMs + 2200);
+      }
+
+      // Step 1C: Sync sort order in the Shopee Affiliate browser ("ค่าคอมสูงสุด" vs "ขายดีสุด")!
+      if (!ctx.win.isDestroyed() && (autoPull.sortBy === 'commission' || autoPull.sortBy === 'sales')) {
+        const sortLabelTh = autoPull.sortBy === 'commission' ? 'ค่าคอมมิชชันสูงสุด' : 'ขายดีสุด (Top Sales)';
+        await notifyPullWindow(ctx.win, `📊 กำลังเรียงลำดับบน Shopee เป็น "${sortLabelTh}"...`);
+        await ctx.win.webContents.executeJavaScript(resetCatalogScript, true).catch(() => {});
+        const sortClickMode = autoPull.sortBy;
+        const clickedDirect = Boolean(
+          await ctx.win.webContents
+            .executeJavaScript(
+              `((mode) => {
+                const re =
+                  mode === 'commission'
+                    ? /^(?:highest\\s*commission|commission\\s*rate|commission|comm\\.?\\s*rate|ค่าคอม(?:มิชชัน|มิชชั่น)?(?:สูงสุด)?|อัตราค่าคอม(?:สูงสุด)?)$/i
+                    : /^(?:top\\s*sales|best\\s*selling|highest\\s*sales|sales|popular|ขายดี(?:สุด|ที่สุด)?|ยอดขาย(?:สูงสุด)?)$/i;
+                const els = Array.from(document.querySelectorAll('button, [role="tab"], [role="radio"], [role="button"], span, div, a'));
+                const target = els.find((el) => {
+                  if (el.closest?.('#sellclip-auto-bar, nav, table thead')) return false;
+                  const r = el.getBoundingClientRect();
+                  if (r.width < 24 || r.height < 14 || r.height > 54 || r.top < 80 || r.top > 780) return false;
+                  const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                  if (!t || t.length > 36) return false;
+                  if (el.children.length > 2) return false;
+                  return re.test(t);
+                });
+                if (target) {
+                  target.click();
+                  return true;
+                }
+                // Fallback: open Ant Design / Sort-by dropdown
+                const selectTrigger = Array.from(document.querySelectorAll('.ant-select, [role="combobox"]')).find((el) => {
+                  const r = el.getBoundingClientRect();
+                  if (r.top < 80 || r.top > 780 || r.height > 56) return false;
+                  const t = (el.innerText || '').toLowerCase();
+                  return /sort|relevance|sales|commission|เกี่ยวข้อง|เรียง|ยอดขาย|ค่าคอม|ขายดี/.test(t);
+                });
+                if (selectTrigger) {
+                  selectTrigger.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+                  selectTrigger.click();
+                  return 'dropdown';
+                }
+                return false;
+              })(${JSON.stringify(sortClickMode)})`,
+              true,
+            )
+            .catch(() => false),
+        );
+        if (clickedDirect) {
+          await wait(550);
+          // If an Ant Design dropdown opened, select the matching option!
+          await ctx.win.webContents
+            .executeJavaScript(
+              `((mode) => {
+                const re =
+                  mode === 'commission'
+                    ? /highest\\s*commission|commission\\s*rate|commission|ค่าคอม(?:มิชชัน|มิชชั่น)?|อัตราค่าคอม/i
+                    : /top\\s*sales|best\\s*selling|highest\\s*sales|sales|ขายดี|ยอดขาย/i;
+                const opts = Array.from(document.querySelectorAll('.ant-select-item-option, [role="option"], .ant-dropdown-menu-item'));
+                const opt = opts.find((el) => re.test((el.innerText || '').trim()));
+                if (opt) opt.click();
+              })(${JSON.stringify(sortClickMode)})`,
+              true,
+            )
+            .catch(() => {});
+          await wait(pauseMs + 1600);
+        }
       }
 
       if (ctx.win.isDestroyed()) return;
