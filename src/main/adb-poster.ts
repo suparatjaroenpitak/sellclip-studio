@@ -1833,12 +1833,12 @@ async function injectSellClipPublishBanner(
         if (!bar) {
           bar = document.createElement('div');
           bar.id = ID;
-          bar.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:2147483647;display:flex;align-items:center;gap:8px;max-width:94vw;padding:7px 12px;border-radius:999px;background:#0f172a;color:#f8fafc;border:1px solid rgba(45,212,191,0.55);box-shadow:0 8px 24px rgba(0,0,0,0.35);font-family:system-ui,-apple-system,sans-serif;font-size:12px;';
+          bar.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:2147483647;display:flex;align-items:center;gap:8px;max-width:94vw;padding:7px 14px;border-radius:16px;background:#0f172a;color:#f8fafc;border:1px solid rgba(45,212,191,0.55);box-shadow:0 8px 24px rgba(0,0,0,0.35);font-family:system-ui,-apple-system,sans-serif;font-size:12px;';
           const dot = document.createElement('span');
           dot.style.cssText = 'width:8px;height:8px;border-radius:50%;background:#14b8a6;flex-shrink:0;';
           const text = document.createElement('span');
           text.id = ID + '-msg';
-          text.style.cssText = 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:52vw;font-weight:600;';
+          text.style.cssText = 'white-space:normal;line-height:1.35;max-width:58vw;font-weight:600;';
           bar.appendChild(dot);
           bar.appendChild(text);
           if (data.caption) {
@@ -2091,6 +2091,38 @@ export async function publishVideoViaBrowserSession(options: {
             .catch(() => false),
         );
       };
+
+      const isSellerOnboardingPage = async (): Promise<boolean> => {
+        if (win.isDestroyed()) return false;
+        return Boolean(
+          await win.webContents
+            .executeJavaScript(
+              `(() => {
+                const txt = (document.body?.innerText || '').slice(0, 1500);
+                return /(สร้างบัญชีผู้ขาย|ยินดีต้อนรับผู้ใช้ใหม่|Start Selling|Create.*Seller Account)/i.test(txt) &&
+                  !/(ศูนย์การตลาด|Marketing Centre|Live\\s*&\\s*Video)/i.test(txt);
+              })()`,
+              true,
+            )
+            .catch(() => false),
+        );
+      };
+
+      if (await isSellerOnboardingPage()) {
+        const summary =
+          'บัญชีนี้ยังไม่ได้เปิดบัญชีผู้ขายบน Shopee Seller Centre (ขึ้นหน้า "สร้างบัญชีผู้ขาย") — กดปุ่มสีส้ม "สร้างบัญชีผู้ขาย" ในหน้าต่างนี้ 1 ครั้งเพื่อเปิดเมนู ศูนย์การตลาด → Live & Video → Video (เพิ่มสินค้าร้านอื่นได้เมื่อเป็น Affiliate) หรือสลับกลับไปใช้โหมดมือถือ (ADB)';
+        await emitStep(win, summary);
+        return {
+          opened: true,
+          url: win.isDestroyed() ? url : win.webContents.getURL(),
+          attachedFile: false,
+          filledCaption: false,
+          attachedProduct: false,
+          submitted: false,
+          summary,
+          steps,
+        };
+      }
 
       if (!(await hasFileInput())) {
         await emitStep(win, 'กำลังไปเมนู ศูนย์การตลาด → Live & Video → Video...');

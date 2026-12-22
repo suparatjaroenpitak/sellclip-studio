@@ -2723,7 +2723,7 @@ export class StudioRpcRouter {
           if (lastRes?.status === 'published') break;
           const failTxt = lastRes?.resultNote || '';
           lastFailTxt = failTxt;
-          if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว|ตรวจสอบแล้วไม่พบแพ็กเกจ|ไม่พบเมนู Live & Video|ยังไม่ได้ล็อกอิน Shopee Seller Centre/.test(failTxt)) break;
+          if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว|ตรวจสอบแล้วไม่พบแพ็กเกจ|ไม่พบเมนู Live & Video|ยังไม่ได้ล็อกอิน Shopee Seller Centre|ยังไม่ได้เปิดบัญชีผู้ขาย/.test(failTxt)) break;
           if (/\[UNAVAILABLE_ON_SHOPEE\]/.test(failTxt)) {
             this.removeOutOfStockProduct(post.productId, 'สินค้าหมดสต็อก/ถูกเว้นหรือนำเข้าไม่ได้บน Shopee Video');
             break;
@@ -3495,7 +3495,7 @@ export class StudioRpcRouter {
           }
           const qFailTxt = result?.resultNote || '';
           lastQFailTxt = qFailTxt;
-          if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว|ตรวจสอบแล้วไม่พบแพ็กเกจ|ไม่พบเมนู Live & Video|ยังไม่ได้ล็อกอิน Shopee Seller Centre/.test(qFailTxt)) {
+          if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว|ตรวจสอบแล้วไม่พบแพ็กเกจ|ไม่พบเมนู Live & Video|ยังไม่ได้ล็อกอิน Shopee Seller Centre|ยังไม่ได้เปิดบัญชีผู้ขาย/.test(qFailTxt)) {
             break;
           }
           if (/\[UNAVAILABLE_ON_SHOPEE\]/.test(qFailTxt)) {
@@ -4065,7 +4065,7 @@ export class StudioRpcRouter {
               break;
             }
             lastPostNote = pubRes?.resultNote || publishThrewErr || 'ไม่ทราบสาเหตุ';
-            if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว|ตรวจสอบแล้วไม่พบแพ็กเกจ|ไม่พบเมนู Live & Video|ยังไม่ได้ล็อกอิน Shopee Seller Centre/.test(lastPostNote)) break;
+            if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว|ตรวจสอบแล้วไม่พบแพ็กเกจ|ไม่พบเมนู Live & Video|ยังไม่ได้ล็อกอิน Shopee Seller Centre|ยังไม่ได้เปิดบัญชีผู้ขาย/.test(lastPostNote)) break;
             if (/\[UNAVAILABLE_ON_SHOPEE\]/.test(lastPostNote)) {
               const removedLabel = this.removeOutOfStockProduct(
                 freshProd.id,
