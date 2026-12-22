@@ -7,6 +7,7 @@ import {
   Clapperboard,
   Clock,
   Dices,
+  Globe,
   Loader2,
   Play,
   Plus,
@@ -39,8 +40,8 @@ const PLATFORM_CARDS: Array<{
   {
     id: 'shopee',
     icon: '🛍️',
-    label: 'Shopee Video (ADB มือถือ)',
-    desc: 'ส่งคลิปเข้ามือถือ เลือกอัลบั้ม ใส่แคปชั่น+แฮชแท็ก ปักตะกร้า ปิดแชร์ WhatsApp และกดโพสต์อัตโนมัติ',
+    label: 'Shopee Video (ADB / Browser)',
+    desc: 'เลือกได้ว่าจะโพสต์ผ่านมือถือ Android (ADB) อัตโนมัติเต็มรูปแบบ หรือผ่านเบราว์เซอร์ Shopee Seller Centre (ไม่ต้องต่อสาย USB)',
   },
   {
     id: 'tiktok',
@@ -471,22 +472,26 @@ export const AutomationPage: React.FC = () => {
           </div>
           {config.platforms.includes('shopee') && (
             <div className="flex items-center gap-2">
-              {adbInfo && adbInfo.devices.length > 0 ? (
+              {(config.shopeePublishMode || 'adb') === 'browser' ? (
+                <Badge tone="sky">🌐 Shopee Seller Centre (Browser)</Badge>
+              ) : adbInfo && adbInfo.devices.length > 0 ? (
                 <Badge tone="emerald">📱 ต่อมือถือ USB แล้ว {adbInfo.devices.length} เครื่อง</Badge>
               ) : (
                 <Badge tone="amber">⚠️ ยังไม่พบมือถือ USB สำหรับ Shopee</Badge>
               )}
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={async () => {
-                  const res = await rpc<NonNullable<typeof adbInfo>>('phone.devices');
-                  setAdbInfo(res);
-                  notify(res.devices.length ? `พบมือถือ ${res.devices.length} เครื่อง` : res.message, res.devices.length ? 'ok' : 'info');
-                }}
-              >
-                <RefreshCw className="h-3.5 w-3.5" /> สแกนมือถือ
-              </Button>
+              {(config.shopeePublishMode || 'adb') === 'adb' && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={async () => {
+                    const res = await rpc<NonNullable<typeof adbInfo>>('phone.devices');
+                    setAdbInfo(res);
+                    notify(res.devices.length ? `พบมือถือ ${res.devices.length} เครื่อง` : res.message, res.devices.length ? 'ok' : 'info');
+                  }}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" /> สแกนมือถือ
+                </Button>
+              )}
             </div>
           )}
         </div>
@@ -548,23 +553,59 @@ export const AutomationPage: React.FC = () => {
                         ))}
                       </Select>
                     </div>
-                    {card.id === 'shopee' && adbInfo && adbInfo.devices.length > 0 && (
-                      <div>
-                        <FieldLabel>มือถือ Android (ADB)</FieldLabel>
-                        <Select
-                          className="py-1 text-xs"
-                          value={config.adbDeviceSerial || ''}
-                          onChange={(e) =>
-                            void persistPatch({ adbDeviceSerial: e.target.value || null })
-                          }
-                        >
-                          <option value="">ใช้เครื่องที่ผูกกับบัญชีอัตโนมัติ</option>
-                          {adbInfo.devices.map((d) => (
-                            <option key={d.serial} value={d.serial}>
-                              {d.model} ({d.serial})
-                            </option>
-                          ))}
-                        </Select>
+                    {card.id === 'shopee' && (
+                      <div className="space-y-2">
+                        <FieldLabel>วิธีโพสต์ Shopee Video</FieldLabel>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void persistPatch({ shopeePublishMode: 'adb' })}
+                            className={`inline-flex cursor-pointer items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-bold transition ${
+                              (config.shopeePublishMode || 'adb') === 'adb'
+                                ? 'border-teal-500 bg-teal-600 text-white'
+                                : 'border-[var(--studio-border)] bg-[var(--studio-surface)] text-[var(--studio-muted)]'
+                            }`}
+                          >
+                            <Smartphone className="h-3 w-3" /> มือถือ ADB
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void persistPatch({ shopeePublishMode: 'browser' })}
+                            className={`inline-flex cursor-pointer items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-bold transition ${
+                              config.shopeePublishMode === 'browser'
+                                ? 'border-sky-500 bg-sky-600 text-white'
+                                : 'border-[var(--studio-border)] bg-[var(--studio-surface)] text-[var(--studio-muted)]'
+                            }`}
+                          >
+                            <Globe className="h-3 w-3" /> เบราว์เซอร์
+                          </button>
+                        </div>
+                        {config.shopeePublishMode === 'browser' ? (
+                          <p className="rounded-lg bg-sky-500/10 px-2.5 py-1.5 text-[10px] leading-relaxed text-sky-700 dark:text-sky-300">
+                            เปิด Shopee Seller Centre แนบวิดีโอ+แคปชั่น+ป้าย AI ให้อัตโนมัติ (ต้องเป็นบัญชีที่มีเมนู Live & Video และยืนยันตะกร้าสินค้าก่อนกดโพสต์)
+                          </p>
+                        ) : (
+                          adbInfo &&
+                          adbInfo.devices.length > 0 && (
+                            <div>
+                              <FieldLabel>มือถือ Android (ADB)</FieldLabel>
+                              <Select
+                                className="py-1 text-xs"
+                                value={config.adbDeviceSerial || ''}
+                                onChange={(e) =>
+                                  void persistPatch({ adbDeviceSerial: e.target.value || null })
+                                }
+                              >
+                                <option value="">ใช้เครื่องที่ผูกกับบัญชีอัตโนมัติ</option>
+                                {adbInfo.devices.map((d) => (
+                                  <option key={d.serial} value={d.serial}>
+                                    {d.model} ({d.serial})
+                                  </option>
+                                ))}
+                              </Select>
+                            </div>
+                          )
+                        )}
                       </div>
                     )}
                   </div>

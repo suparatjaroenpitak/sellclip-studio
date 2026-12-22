@@ -246,6 +246,8 @@ export interface VideoItem {
   updatedAt: string;
 }
 
+export type ShopeePublishMode = 'adb' | 'browser';
+
 export interface PostItem {
   id: string;
   platform: PostPlatform;
@@ -262,6 +264,7 @@ export interface PostItem {
   aiLabel?: boolean;
   linkPlacement?: 'caption' | 'comment';
   adbDeviceSerial?: string | null;
+  shopeePublishMode?: ShopeePublishMode;
   adbSteps?: string[];
   scheduledAt: string | null;
   status: PostStatus;
@@ -315,6 +318,7 @@ export interface AutomationConfig {
   disableWhatsappShare: boolean;
   autoSubmit: boolean;
   adbDeviceSerial: string | null;
+  shopeePublishMode?: ShopeePublishMode;
   platformAccountIds: Partial<Record<PostPlatform, string>>;
 }
 
@@ -359,6 +363,7 @@ export interface StudioSettings {
   mcpPort: number;
   mcpToken: string;
   disableShopeeWhatsappShare?: boolean;
+  shopeePublishMode?: ShopeePublishMode;
   autoRefreshLinksEnabled?: boolean;
   autoRefreshLinksIntervalMin?: number;
   automation?: AutomationConfig;

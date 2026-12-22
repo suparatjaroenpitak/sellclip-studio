@@ -34,6 +34,7 @@ import type {
   PresenterProfile,
   ProductItem,
   ProductSourcePlatform,
+  ShopeePublishMode,
   StudioAccount,
   StudioEvent,
   StudioSettings,
@@ -188,6 +189,7 @@ export class StudioRpcRouter {
       disableWhatsappShare: true,
       autoSubmit: true,
       adbDeviceSerial: null,
+      shopeePublishMode: 'adb',
       platformAccountIds: {},
     };
     const mergedSceneCount = Math.max(1, Math.min(4, Number(saved?.sceneCount ?? defaults.sceneCount ?? 2)));
@@ -2447,6 +2449,10 @@ export class StudioRpcRouter {
           aiLabel: p.aiLabel !== undefined ? Boolean(p.aiLabel) : true,
           linkPlacement: (p.linkPlacement as PostItem['linkPlacement']) || undefined,
           adbDeviceSerial: typeof p.adbDeviceSerial === 'string' ? p.adbDeviceSerial : null,
+          shopeePublishMode:
+            p.shopeePublishMode === 'browser' || p.shopeePublishMode === 'adb'
+              ? (p.shopeePublishMode as ShopeePublishMode)
+              : undefined,
           adbSteps: [],
           scheduledAt: typeof p.scheduledAt === 'string' && p.scheduledAt ? p.scheduledAt : null,
           status: (p.status as PostStatus) || (p.scheduledAt ? 'scheduled' : 'draft'),
@@ -2466,6 +2472,10 @@ export class StudioRpcRouter {
         const accountId = typeof p.accountId === 'string' && p.accountId ? p.accountId : null;
         const defaultSerial =
           typeof p.adbDeviceSerial === 'string' && p.adbDeviceSerial ? p.adbDeviceSerial : null;
+        const defaultShopeeMode: ShopeePublishMode | undefined =
+          p.shopeePublishMode === 'browser' || p.shopeePublishMode === 'adb'
+            ? (p.shopeePublishMode as ShopeePublishMode)
+            : undefined;
         const autoGenerateCopy = p.autoGenerateCopy !== false;
         const rawItems = Array.isArray(p.items) ? (p.items as Array<Record<string, unknown>>) : [];
         const created: PostItem[] = [];
@@ -2521,6 +2531,10 @@ export class StudioRpcRouter {
             linkPlacement: (raw.linkPlacement as PostItem['linkPlacement']) || 'comment',
             adbDeviceSerial:
               (typeof raw.adbDeviceSerial === 'string' && raw.adbDeviceSerial) || defaultSerial,
+            shopeePublishMode:
+              raw.shopeePublishMode === 'browser' || raw.shopeePublishMode === 'adb'
+                ? (raw.shopeePublishMode as ShopeePublishMode)
+                : defaultShopeeMode,
             adbSteps: [],
             scheduledAt: null,
             status: 'draft',
@@ -2568,6 +2582,9 @@ export class StudioRpcRouter {
           if (p.adbDeviceSerial !== undefined) {
             target.adbDeviceSerial = p.adbDeviceSerial ? String(p.adbDeviceSerial) : null;
           }
+          if (p.shopeePublishMode === 'browser' || p.shopeePublishMode === 'adb') {
+            target.shopeePublishMode = p.shopeePublishMode as ShopeePublishMode;
+          }
           target.updatedAt = new Date().toISOString();
           updated = target;
         });
@@ -2600,6 +2617,10 @@ export class StudioRpcRouter {
             : state.settings.disableShopeeWhatsappShare !== false;
         const adbDeviceSerial =
           typeof p.adbDeviceSerial === 'string' && p.adbDeviceSerial ? p.adbDeviceSerial : undefined;
+        const shopeePublishMode: ShopeePublishMode | undefined =
+          p.shopeePublishMode === 'browser' || p.shopeePublishMode === 'adb'
+            ? (p.shopeePublishMode as ShopeePublishMode)
+            : undefined;
 
         const requestedIds = Array.isArray(p.postIds) && p.postIds.length > 0
           ? p.postIds.map(String)
@@ -2659,7 +2680,12 @@ export class StudioRpcRouter {
         };
         this.emitQueue();
 
-        void this.runPostQueueLoop({ autoSubmit, disableWhatsappShare, adbDeviceSerial });
+        void this.runPostQueueLoop({
+          autoSubmit,
+          disableWhatsappShare,
+          adbDeviceSerial,
+          shopeePublishMode,
+        });
         return { ...this.postQueue, pendingPostIds: [...this.postQueue.pendingPostIds] };
       }
 
@@ -2687,13 +2713,17 @@ export class StudioRpcRouter {
                 : state.settings.disableShopeeWhatsappShare !== false,
             adbDeviceSerial:
               typeof p.adbDeviceSerial === 'string' && p.adbDeviceSerial ? p.adbDeviceSerial : undefined,
+            shopeePublishMode:
+              p.shopeePublishMode === 'browser' || p.shopeePublishMode === 'adb'
+                ? (p.shopeePublishMode as ShopeePublishMode)
+                : undefined,
             revealFile: p.revealFile !== false,
             resetAppFirst: attempt >= 2 && /HomeActivity|ยังไม่สามารถเข้าหน้าเลือกคลิป/.test(lastFailTxt),
           });
           if (lastRes?.status === 'published') break;
           const failTxt = lastRes?.resultNote || '';
           lastFailTxt = failTxt;
-          if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว|ตรวจสอบแล้วไม่พบแพ็กเกจ/.test(failTxt)) break;
+          if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว|ตรวจสอบแล้วไม่พบแพ็กเกจ|ไม่พบเมนู Live & Video|ยังไม่ได้ล็อกอิน Shopee Seller Centre/.test(failTxt)) break;
           if (/\[UNAVAILABLE_ON_SHOPEE\]/.test(failTxt)) {
             this.removeOutOfStockProduct(post.productId, 'สินค้าหมดสต็อก/ถูกเว้นหรือนำเข้าไม่ได้บน Shopee Video');
             break;
@@ -3030,6 +3060,7 @@ export class StudioRpcRouter {
       autoSubmit?: boolean;
       disableWhatsappShare?: boolean;
       adbDeviceSerial?: string;
+      shopeePublishMode?: ShopeePublishMode;
       revealFile?: boolean;
       resetAppFirst?: boolean;
     },
@@ -3086,7 +3117,100 @@ export class StudioRpcRouter {
 
     const fullCaption = [verifiedCaption, verifiedHashtags.join(' ')].filter(Boolean).join('\n');
 
-    // 1. Real Android ADB Posting for Shopee Video
+    const effectiveShopeeMode: ShopeePublishMode =
+      opts.shopeePublishMode ||
+      post.shopeePublishMode ||
+      state.settings.shopeePublishMode ||
+      'adb';
+
+    // 1A. Optional Shopee Video Browser Upload via Shopee Seller Centre
+    if (post.platform === 'shopee' && effectiveShopeeMode === 'browser') {
+      if (!vid || !fs.existsSync(vid.filePath)) {
+        const errNote = 'ไม่พบไฟล์วิดีโอในเครื่องสำหรับอัปโหลดขึ้น Shopee Seller Centre';
+        this.store.update((d) => {
+          const target = d.posts.find((x) => x.id === id);
+          if (target) {
+            target.status = 'failed';
+            target.shopeePublishMode = 'browser';
+            target.resultNote = errNote;
+            target.updatedAt = new Date().toISOString();
+          }
+        });
+        return this.store.getState().posts.find((x) => x.id === id);
+      }
+
+      this.store.update((d) => {
+        const target = d.posts.find((x) => x.id === id);
+        if (target) {
+          target.status = 'publishing';
+          target.shopeePublishMode = 'browser';
+          target.adbSteps = [];
+          target.resultNote = 'กำลังเปิด Shopee Seller Centre (Browser Mode)...';
+          target.updatedAt = new Date().toISOString();
+        }
+      });
+
+      try {
+        const res = await publishVideoViaBrowserSession({
+          accountId: acct?.id || 'default',
+          platform: 'shopee',
+          videoFilePath: vid.filePath,
+          captionText: fullCaption,
+          affiliateLink: verifiedLink,
+          productName: prod?.shortName || prod?.name || post.title,
+          productId: prod?.externalProductId || undefined,
+          aiLabel: post.aiLabel !== false,
+          autoSubmit: opts.autoSubmit !== false,
+          publishUrl: 'https://seller.shopee.co.th/',
+          onStep: (stepMsg) => {
+            this.store.update((d) => {
+              const target = d.posts.find((x) => x.id === id);
+              if (target) {
+                target.adbSteps = [...(target.adbSteps || []), stepMsg];
+                target.resultNote = stepMsg;
+                target.updatedAt = new Date().toISOString();
+              }
+            });
+          },
+        });
+        const ok = Boolean(res.opened && res.attachedFile);
+        const note =
+          res.summary ||
+          (ok
+            ? `เปิด Shopee Seller Centre แล้ว${res.attachedFile ? ' • แนบไฟล์วิดีโออัตโนมัติ' : ''}${res.filledCaption ? ' • กรอกแคปชัน+แฮชแท็กแล้ว' : ''}`
+            : 'ไม่สามารถเปิดหรือแนบไฟล์วิดีโอใน Shopee Seller Centre ได้');
+        this.store.update((d) => {
+          const target = d.posts.find((x) => x.id === id);
+          if (target) {
+            target.status = ok ? 'published' : 'failed';
+            target.shopeePublishMode = 'browser';
+            target.adbSteps = res.steps || target.adbSteps || [];
+            target.resultNote = note;
+            target.updatedAt = new Date().toISOString();
+          }
+          if (ok) {
+            const vTarget = d.videos.find((v) => v.id === vid.id);
+            if (vTarget) vTarget.status = 'posted';
+          }
+        });
+        this.store.logHistory('post', 'Shopee Video Browser (Seller Centre)', note, ok ? 'ok' : 'error');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.store.update((d) => {
+          const target = d.posts.find((x) => x.id === id);
+          if (target) {
+            target.status = 'failed';
+            target.shopeePublishMode = 'browser';
+            target.resultNote = msg;
+            target.updatedAt = new Date().toISOString();
+          }
+        });
+        this.store.logHistory('post', 'Shopee browser post failed', msg, 'error');
+      }
+      return this.store.getState().posts.find((x) => x.id === id);
+    }
+
+    // 1B. Real Android ADB Posting for Shopee Video (Default)
     if (post.platform === 'shopee') {
       let targetSerial =
         opts.adbDeviceSerial || post.adbDeviceSerial || acct?.adbDeviceSerial || '';
@@ -3326,6 +3450,7 @@ export class StudioRpcRouter {
     autoSubmit: boolean;
     disableWhatsappShare?: boolean;
     adbDeviceSerial?: string;
+    shopeePublishMode?: ShopeePublishMode;
   }): Promise<void> {
     try {
       while (this.postQueue.pendingPostIds.length > 0 && !this.postQueue.cancelRequested) {
@@ -3356,6 +3481,7 @@ export class StudioRpcRouter {
               autoSubmit: opts.autoSubmit,
               disableWhatsappShare: opts.disableWhatsappShare,
               adbDeviceSerial: opts.adbDeviceSerial,
+              shopeePublishMode: opts.shopeePublishMode,
               revealFile: false,
               resetAppFirst: postTry >= 2 && /HomeActivity|ยังไม่สามารถเข้าหน้าเลือกคลิป/.test(lastQFailTxt),
             });
@@ -3369,7 +3495,7 @@ export class StudioRpcRouter {
           }
           const qFailTxt = result?.resultNote || '';
           lastQFailTxt = qFailTxt;
-          if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว|ตรวจสอบแล้วไม่พบแพ็กเกจ/.test(qFailTxt)) {
+          if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว|ตรวจสอบแล้วไม่พบแพ็กเกจ|ไม่พบเมนู Live & Video|ยังไม่ได้ล็อกอิน Shopee Seller Centre/.test(qFailTxt)) {
             break;
           }
           if (/\[UNAVAILABLE_ON_SHOPEE\]/.test(qFailTxt)) {
@@ -3891,6 +4017,7 @@ export class StudioRpcRouter {
             autoSound: true,
             linkPlacement: 'comment',
             adbDeviceSerial: cfg.adbDeviceSerial || platAcct?.adbDeviceSerial || null,
+            shopeePublishMode: plat === 'shopee' ? cfg.shopeePublishMode || 'adb' : undefined,
           })) as PostItem;
 
           this.automationState.phase = 'posting';
@@ -3918,6 +4045,7 @@ export class StudioRpcRouter {
                 autoSubmit: cfg.autoSubmit,
                 disableWhatsappShare: cfg.disableWhatsappShare,
                 adbDeviceSerial: cfg.adbDeviceSerial || undefined,
+                shopeePublishMode: plat === 'shopee' ? cfg.shopeePublishMode || 'adb' : undefined,
                 revealFile: false,
                 resetAppFirst: postTry >= 2 && /HomeActivity|ยังไม่สามารถเข้าหน้าเลือกคลิป/.test(lastPostNote),
               });
@@ -3937,7 +4065,7 @@ export class StudioRpcRouter {
               break;
             }
             lastPostNote = pubRes?.resultNote || publishThrewErr || 'ไม่ทราบสาเหตุ';
-            if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว|ตรวจสอบแล้วไม่พบแพ็กเกจ/.test(lastPostNote)) break;
+            if (/ไม่พบไฟล์วิดีโอในเครื่อง|สินค้าหมดสต็อก\/ถูกลบจาก Shopee แล้ว|ตรวจสอบแล้วไม่พบแพ็กเกจ|ไม่พบเมนู Live & Video|ยังไม่ได้ล็อกอิน Shopee Seller Centre/.test(lastPostNote)) break;
             if (/\[UNAVAILABLE_ON_SHOPEE\]/.test(lastPostNote)) {
               const removedLabel = this.removeOutOfStockProduct(
                 freshProd.id,

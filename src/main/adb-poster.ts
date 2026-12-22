@@ -1787,27 +1787,186 @@ export async function publishShopeeVideoViaAdb(
 }
 
 /**
- * Browser composer auto-upload helper for TikTok Studio & Facebook Reels on Desktop Electron:
- * opens the account's isolated session window, attaches the MP4 via CDP DOM.setFileInputFiles,
- * and pre-fills caption + hashtags so the user can review & publish with 1 click.
+ * Browser composer auto-upload helper for TikTok Studio, Facebook Reels, and Shopee Seller Centre
+ * on Desktop Electron: opens the account's isolated session window, attaches the MP4 via CDP
+ * DOM.setFileInputFiles, and pre-fills caption + hashtags so the user can review & publish cleanly.
  */
+async function injectSellClipPublishBanner(
+  win: import('electron').BrowserWindow,
+  payload: { status: string; caption: string; link: string },
+): Promise<void> {
+  if (win.isDestroyed()) return;
+  await win.webContents
+    .executeJavaScript(
+      `((data) => {
+        const ID = 'sellclip-publish-helper-bar';
+        const copyText = (txt, btn, origLabel) => {
+          const done = () => {
+            btn.textContent = '✓ คัดลอกแล้ว';
+            setTimeout(() => { btn.textContent = origLabel; }, 1600);
+          };
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(txt).then(done).catch(() => {
+              const ta = document.createElement('textarea');
+              ta.value = txt;
+              ta.style.position = 'fixed';
+              ta.style.opacity = '0';
+              document.body.appendChild(ta);
+              ta.select();
+              try { document.execCommand('copy'); } catch {}
+              ta.remove();
+              done();
+            });
+          } else {
+            const ta = document.createElement('textarea');
+            ta.value = txt;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            try { document.execCommand('copy'); } catch {}
+            ta.remove();
+            done();
+          }
+        };
+        let bar = document.getElementById(ID);
+        if (!bar) {
+          bar = document.createElement('div');
+          bar.id = ID;
+          bar.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:2147483647;display:flex;align-items:center;gap:8px;max-width:94vw;padding:7px 12px;border-radius:999px;background:#0f172a;color:#f8fafc;border:1px solid rgba(45,212,191,0.55);box-shadow:0 8px 24px rgba(0,0,0,0.35);font-family:system-ui,-apple-system,sans-serif;font-size:12px;';
+          const dot = document.createElement('span');
+          dot.style.cssText = 'width:8px;height:8px;border-radius:50%;background:#14b8a6;flex-shrink:0;';
+          const text = document.createElement('span');
+          text.id = ID + '-msg';
+          text.style.cssText = 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:52vw;font-weight:600;';
+          bar.appendChild(dot);
+          bar.appendChild(text);
+          if (data.caption) {
+            const bCap = document.createElement('button');
+            bCap.type = 'button';
+            bCap.textContent = 'คัดลอกแคปชั่น';
+            bCap.style.cssText = 'background:#0d9488;color:#fff;border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;flex-shrink:0;';
+            bCap.onclick = () => copyText(data.caption, bCap, 'คัดลอกแคปชั่น');
+            bar.appendChild(bCap);
+          }
+          if (data.link) {
+            const bLink = document.createElement('button');
+            bLink.type = 'button';
+            bLink.textContent = 'คัดลอกลิงก์สินค้า';
+            bLink.style.cssText = 'background:#ea580c;color:#fff;border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;flex-shrink:0;';
+            bLink.onclick = () => copyText(data.link, bLink, 'คัดลอกลิงก์สินค้า');
+            bar.appendChild(bLink);
+          }
+          const bClose = document.createElement('button');
+          bClose.type = 'button';
+          bClose.textContent = '✕';
+          bClose.style.cssText = 'background:transparent;color:#94a3b8;border:0;padding:2px 5px;font-size:13px;cursor:pointer;flex-shrink:0;';
+          bClose.onclick = () => bar.remove();
+          bar.appendChild(bClose);
+          document.documentElement.appendChild(bar);
+        }
+        const msgEl = document.getElementById(ID + '-msg');
+        if (msgEl) msgEl.textContent = data.status;
+      })(${JSON.stringify(payload)})`,
+      true,
+    )
+    .catch(() => {});
+}
+
+async function attachFileViaCdp(
+  win: import('electron').BrowserWindow,
+  videoFilePath: string,
+  selectors: string[],
+): Promise<boolean> {
+  if (win.isDestroyed() || !fs.existsSync(videoFilePath)) return false;
+  const dbg = win.webContents.debugger;
+  try {
+    if (!dbg.isAttached()) dbg.attach('1.3');
+    const { root } = (await dbg.sendCommand('DOM.getDocument', {
+      depth: -1,
+      pierce: true,
+    })) as { root: { nodeId: number } };
+    for (const sel of selectors) {
+      const { nodeIds } = (await dbg.sendCommand('DOM.querySelectorAll', {
+        nodeId: root.nodeId,
+        selector: sel,
+      })) as { nodeIds: number[] };
+      if (nodeIds && nodeIds.length > 0) {
+        await dbg.sendCommand('DOM.setFileInputFiles', {
+          nodeId: nodeIds[0],
+          files: [videoFilePath],
+        });
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    try {
+      if (dbg.isAttached()) dbg.detach();
+    } catch {
+      // ignore detach error
+    }
+  }
+}
+
 export async function publishVideoViaBrowserSession(options: {
   accountId: string;
   platform: PostPlatform;
   videoFilePath: string | null;
   captionText: string;
   affiliateLink: string;
-}): Promise<{ opened: boolean; url: string; attachedFile: boolean; filledCaption: boolean }> {
+  productName?: string;
+  productId?: string;
+  aiLabel?: boolean;
+  autoSubmit?: boolean;
+  publishUrl?: string;
+  onStep?: (msg: string) => void;
+}): Promise<{
+  opened: boolean;
+  url: string;
+  attachedFile: boolean;
+  filledCaption: boolean;
+  attachedProduct?: boolean;
+  submitted?: boolean;
+  summary?: string;
+  steps?: string[];
+}> {
   const target = PLATFORM_LOGIN_URLS[options.platform];
-  const url = target.studio;
+  const isShopee = options.platform === 'shopee';
+  const url = options.publishUrl || (isShopee ? 'https://seller.shopee.co.th/' : target.studio);
+  const steps: string[] = [];
+  let lastStatus = isShopee
+    ? 'กำลังเปิด Shopee Seller Centre...'
+    : `กำลังเปิด ${target.label}...`;
+
+  const emitStep = async (
+    win: import('electron').BrowserWindow | null,
+    msg: string,
+  ): Promise<void> => {
+    steps.push(msg);
+    lastStatus = msg;
+    options.onStep?.(msg);
+    if (win && !win.isDestroyed()) {
+      await injectSellClipPublishBanner(win, {
+        status: lastStatus,
+        caption: options.captionText || '',
+        link: options.affiliateLink || '',
+      });
+    }
+  };
+
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const electron = require('electron') as typeof import('electron');
     const partition = `persist:sellclip-acct-${options.accountId}`;
     const win = new electron.BrowserWindow({
-      width: 1220,
-      height: 840,
-      title: `SellClip Publish — ${target.label}`,
+      width: 1260,
+      height: 860,
+      title: isShopee
+        ? 'SellClip Publish — Shopee Video (Seller Centre)'
+        : `SellClip Publish — ${target.label}`,
       autoHideMenuBar: true,
       webPreferences: {
         partition,
@@ -1817,38 +1976,352 @@ export async function publishVideoViaBrowserSession(options: {
         backgroundThrottling: false,
       },
     });
+
+    if (isShopee) {
+      const reinject = () => {
+        if (!win.isDestroyed()) {
+          void injectSellClipPublishBanner(win, {
+            status: lastStatus,
+            caption: options.captionText || '',
+            link: options.affiliateLink || '',
+          });
+        }
+      };
+      win.webContents.on('did-finish-load', reinject);
+      win.webContents.on('did-navigate-in-page', reinject);
+    }
+
     await win.loadURL(url);
     await sleep(3000);
 
+    // ----- Dedicated Shopee Seller Centre Web Video Upload Flow -----
+    if (isShopee) {
+      await emitStep(win, 'เปิด Shopee Seller Centre แล้ว — กำลังตรวจสอบสถานะล็อกอิน...');
+
+      const isLoginOrVerifyPage = async (): Promise<boolean> => {
+        if (win.isDestroyed()) return false;
+        const curUrl = win.webContents.getURL();
+        if (/\/(login|signin|verify|captcha|account\/signin)/i.test(curUrl)) return true;
+        return Boolean(
+          await win.webContents
+            .executeJavaScript(
+              `(() => {
+                if (document.querySelector('input[type="password"]')) return true;
+                const txt = (document.body?.innerText || '').slice(0, 1200);
+                return /เข้าสู่ระบบ|Log In|Sign In|Verify to continue|ยืนยันตัวตน/i.test(txt) &&
+                  !/ศูนย์การตลาด|Marketing Centre|Live & Video/i.test(txt);
+              })()`,
+              true,
+            )
+            .catch(() => false),
+        );
+      };
+
+      if (await isLoginOrVerifyPage()) {
+        await emitStep(
+          win,
+          'กรุณาล็อกอิน Shopee Seller Centre (หรือยืนยันตัวตน) ในหน้าต่างนี้ — ระบบจะรอและทำต่ออัตโนมัติ...',
+        );
+        let loggedIn = false;
+        for (let i = 0; i < 60 && !win.isDestroyed(); i++) {
+          await sleep(2000);
+          if (!(await isLoginOrVerifyPage())) {
+            loggedIn = true;
+            await sleep(2000);
+            break;
+          }
+        }
+        if (!loggedIn) {
+          const summary =
+            'ยังไม่ได้ล็อกอิน Shopee Seller Centre (หมดเวลารอ) — กรุณาล็อกอินในหน้าต่างเบราว์เซอร์แล้วกดโพสต์ใหม่อีกครั้ง';
+          await emitStep(win, summary);
+          return {
+            opened: true,
+            url: win.isDestroyed() ? url : win.webContents.getURL(),
+            attachedFile: false,
+            filledCaption: false,
+            attachedProduct: false,
+            submitted: false,
+            summary,
+            steps,
+          };
+        }
+      }
+
+      const clickVisibleLabel = async (patterns: string[]): Promise<string | null> => {
+        if (win.isDestroyed()) return null;
+        return (await win.webContents
+          .executeJavaScript(
+            `((pats) => {
+              const regexes = pats.map((p) => new RegExp(p, 'i'));
+              const els = Array.from(document.querySelectorAll('a, button, [role="menuitem"], [role="tab"], [role="button"], li, span, div'));
+              const candidates = [];
+              for (const el of els) {
+                if (el.closest('#sellclip-publish-helper-bar')) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 12 || r.height < 12 || r.width > 420 || r.height > 120) continue;
+                const st = window.getComputedStyle(el);
+                if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0) continue;
+                const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                if (!txt || txt.length > 48) continue;
+                if (regexes.some((rx) => rx.test(txt))) {
+                  candidates.push({ el, txt, area: r.width * r.height, depth: el.querySelectorAll('*').length });
+                }
+              }
+              if (!candidates.length) return null;
+              candidates.sort((a, b) => a.depth - b.depth || a.area - b.area);
+              const pick = candidates[0].el;
+              pick.scrollIntoView({ block: 'center', inline: 'center' });
+              pick.click();
+              return candidates[0].txt;
+            })(${JSON.stringify(patterns)})`,
+            true,
+          )
+          .catch(() => null)) as string | null;
+      };
+
+      const hasFileInput = async (): Promise<boolean> => {
+        if (win.isDestroyed()) return false;
+        return Boolean(
+          await win.webContents
+            .executeJavaScript(
+              `Boolean(document.querySelector('input[type="file"][accept*="video"], input[type="file"][accept*="mp4"], input[type="file"]'))`,
+              true,
+            )
+            .catch(() => false),
+        );
+      };
+
+      if (!(await hasFileInput())) {
+        await emitStep(win, 'กำลังไปเมนู ศูนย์การตลาด → Live & Video → Video...');
+        let clickedMarketing = false;
+        let clickedLiveVideo = false;
+        let clickedVideoTab = false;
+        let clickedUpload = false;
+
+        for (let tick = 0; tick < 12 && !win.isDestroyed(); tick++) {
+          if (await hasFileInput()) break;
+
+          if (!clickedLiveVideo) {
+            const hitLv = await clickVisibleLabel(['^Live\\s*&\\s*Video$', '^ไลฟ์และวิดีโอ$', 'Live\\s*&\\s*Video']);
+            if (hitLv) {
+              clickedLiveVideo = true;
+              await emitStep(win, `เข้าเมนู "${hitLv}" แล้ว...`);
+              await sleep(2200);
+              continue;
+            }
+          }
+          if (!clickedMarketing) {
+            const hitMk = await clickVisibleLabel(['^ศูนย์การตลาด$', '^Marketing Centre$', 'ศูนย์การตลาด', 'Marketing Centre']);
+            if (hitMk) {
+              clickedMarketing = true;
+              await emitStep(win, `เปิดเมนู "${hitMk}" แล้ว...`);
+              await sleep(1600);
+              continue;
+            }
+          }
+          if (clickedLiveVideo && !clickedVideoTab) {
+            const hitVt = await clickVisibleLabel(['^Video$', '^Shopee Video$', '^วิดีโอ$']);
+            if (hitVt) {
+              clickedVideoTab = true;
+              await emitStep(win, `เลือกแท็บ "${hitVt}" แล้ว...`);
+              await sleep(1800);
+              continue;
+            }
+          }
+          if (!clickedUpload) {
+            const hitUp = await clickVisibleLabel(['^อัปโหลดวิดีโอ$', '^Upload Video$', 'อัปโหลดวิดีโอ', 'Upload Video', '^เลือกวิดีโอ$', 'Select Videos?']);
+            if (hitUp) {
+              clickedUpload = true;
+              await emitStep(win, `กดปุ่ม "${hitUp}" แล้ว กำลังรอช่องแนบไฟล์...`);
+              await sleep(2200);
+              continue;
+            }
+          }
+          await sleep(1500);
+        }
+      }
+
+      let attachedFile = false;
+      if (options.videoFilePath && fs.existsSync(options.videoFilePath) && !win.isDestroyed()) {
+        for (let waitFile = 0; waitFile < 5 && !attachedFile && !win.isDestroyed(); waitFile++) {
+          attachedFile = await attachFileViaCdp(win, options.videoFilePath, [
+            'input[type="file"][accept*="video"]',
+            'input[type="file"][accept*="mp4"]',
+            'input[type="file"]',
+          ]);
+          if (!attachedFile) await sleep(1500);
+        }
+      }
+
+      if (!attachedFile) {
+        const summary =
+          'ไม่พบเมนู Live & Video / ช่องอัปโหลดวิดีโอใน Shopee Seller Centre ของบัญชีนี้ — หากเป็นบัญชี Affiliate อย่างเดียวให้สลับกลับไปใช้โหมดมือถือ (ADB) หรือคลิกเมนู Live & Video → Video → อัปโหลดวิดีโอ ด้วยตัวเองในหน้าต่างนี้';
+        await emitStep(win, summary);
+        return {
+          opened: true,
+          url: win.isDestroyed() ? url : win.webContents.getURL(),
+          attachedFile: false,
+          filledCaption: false,
+          attachedProduct: false,
+          submitted: false,
+          summary,
+          steps,
+        };
+      }
+
+      await emitStep(win, 'แนบไฟล์วิดีโอเข้า Shopee Seller Centre แล้ว — กำลังรอหน้ากรอกรายละเอียด...');
+      await sleep(3200);
+
+      let filledCaption = false;
+      if (options.captionText && !win.isDestroyed()) {
+        for (let capTry = 0; capTry < 8 && !filledCaption && !win.isDestroyed(); capTry++) {
+          filledCaption = Boolean(
+            await win.webContents
+              .executeJavaScript(
+                `((rawText) => {
+                  const boxes = Array.from(document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], div[contenteditable="true"]'))
+                    .filter((el) => {
+                      if (el.closest('#sellclip-publish-helper-bar')) return false;
+                      const r = el.getBoundingClientRect();
+                      return r.width > 80 && r.height > 28;
+                    });
+                  if (!boxes.length) return false;
+                  const preferred = boxes.find((el) => {
+                    const ph = (el.getAttribute('placeholder') || el.getAttribute('aria-label') || '').toLowerCase();
+                    return /แคป|คำบรรยาย|caption|desc|รายละเอียด/.test(ph);
+                  }) || boxes[0];
+                  const maxLenAttr = Number(preferred.getAttribute('maxlength') || 0);
+                  const text = maxLenAttr > 0 && rawText.length > maxLenAttr ? rawText.slice(0, maxLenAttr).trim() : rawText;
+                  preferred.focus();
+                  if (preferred.tagName === 'TEXTAREA' || preferred.tagName === 'INPUT') {
+                    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set
+                      || Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                    if (setter) setter.call(preferred, text);
+                    else preferred.value = text;
+                    preferred.dispatchEvent(new Event('input', { bubbles: true }));
+                    preferred.dispatchEvent(new Event('change', { bubbles: true }));
+                  } else {
+                    document.execCommand('selectAll', false);
+                    document.execCommand('insertText', false, text);
+                    preferred.dispatchEvent(new InputEvent('input', { bubbles: true, data: text }));
+                  }
+                  return true;
+                })(${JSON.stringify(options.captionText)})`,
+                true,
+              )
+              .catch(() => false),
+          );
+          if (!filledCaption) await sleep(1500);
+        }
+        if (filledCaption) {
+          await emitStep(win, 'กรอกแคปชั่น + แฮชแท็กให้อัตโนมัติแล้ว');
+        }
+      }
+
+      if (options.aiLabel !== false && !win.isDestroyed()) {
+        const toggledAi = Boolean(
+          await win.webContents
+            .executeJavaScript(
+              `(() => {
+                const labels = Array.from(document.querySelectorAll('label, span, div')).filter((el) => {
+                  if (el.closest('#sellclip-publish-helper-bar')) return false;
+                  const t = (el.innerText || '').trim();
+                  return t.length > 0 && t.length <= 60 && /(สร้างโดย\\s*AI|ป้ายกำกับ\\s*AI|AI[- ]generated|AI\\s*label)/i.test(t);
+                });
+                for (const lbl of labels) {
+                  const row = lbl.closest('div, label, li, section') || lbl.parentElement;
+                  if (!row) continue;
+                  const cb = row.querySelector('input[type="checkbox"]');
+                  if (cb && !cb.checked) { cb.click(); return true; }
+                  const sw = row.querySelector('[role="switch"]');
+                  if (sw && sw.getAttribute('aria-checked') === 'false') { sw.click(); return true; }
+                }
+                return false;
+              })()`,
+              true,
+            )
+            .catch(() => false),
+        );
+        if (toggledAi) await emitStep(win, 'เปิดป้ายกำกับ AI แล้ว');
+      }
+
+      // Open "Add Products / เพิ่มสินค้า" modal and pre-fill search query/link for user confirmation
+      // Strict safety rule: never force-submit a Shopee Video before product basket is confirmed!
+      const queryText = (options.productId || '').trim();
+      if ((options.affiliateLink || queryText || options.productName) && !win.isDestroyed()) {
+        const hitAddProd = await clickVisibleLabel([
+          '^เพิ่มสินค้า$',
+          '^Add Products?$',
+          'เพิ่มสินค้า',
+          'Add Products?',
+        ]);
+        if (hitAddProd) {
+          await emitStep(win, `เปิดหน้าต่าง "${hitAddProd}" แล้ว — กำลังค้นหาสินค้าเพื่อปักตะกร้า...`);
+          await sleep(1400);
+          const prefilled = Boolean(
+            await win.webContents
+              .executeJavaScript(
+                `((payload) => {
+                  const inputs = Array.from(document.querySelectorAll('input[type="text"], input[type="search"], input:not([type])'))
+                    .filter((el) => {
+                      if (el.closest('#sellclip-publish-helper-bar')) return false;
+                      const r = el.getBoundingClientRect();
+                      return r.width > 120 && r.height > 20;
+                    });
+                  if (!inputs.length) return false;
+                  const linkInp = inputs.find((el) => /ลิงก์|link|url/i.test(el.placeholder || ''));
+                  const searchInp = inputs.find((el) => /ค้นหา|search|ชื่อ|id|รหัส/i.test(el.placeholder || '')) || inputs[inputs.length - 1];
+                  const target = linkInp || searchInp;
+                  const val = linkInp
+                    ? (payload.affiliateLink || payload.productId || payload.productName)
+                    : (payload.productId || payload.productName || payload.affiliateLink);
+                  if (!val) return false;
+                  target.focus();
+                  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                  if (setter) setter.call(target, val);
+                  else target.value = val;
+                  target.dispatchEvent(new Event('input', { bubbles: true }));
+                  target.dispatchEvent(new Event('change', { bubbles: true }));
+                  target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+                  return true;
+                })(${JSON.stringify({
+                  affiliateLink: options.affiliateLink || '',
+                  productId: queryText,
+                  productName: (options.productName || '').slice(0, 60),
+                })})`,
+                true,
+              )
+              .catch(() => false),
+          );
+          if (prefilled) {
+            await emitStep(win, 'วางคำค้นหา/ลิงก์สินค้าในช่องเพิ่มสินค้าแล้ว — กรุณาติ๊กเลือกสินค้าและกดโพสต์ยืนยัน');
+          }
+        }
+      }
+
+      const summary = `เปิด Shopee Seller Centre แล้ว${attachedFile ? ' • แนบไฟล์วิดีโออัตโนมัติ' : ''}${filledCaption ? ' • กรอกแคปชัน+แฮชแท็กแล้ว' : ''} — กรุณาตรวจเลือกสินค้าใน "เพิ่มสินค้า" แล้วกดยืนยันโพสต์ในหน้าต่างเบราว์เซอร์`;
+      await emitStep(win, 'พร้อมตรวจเลือกสินค้า & กดยืนยันโพสต์ในหน้าต่างนี้');
+
+      return {
+        opened: true,
+        url: win.isDestroyed() ? url : win.webContents.getURL(),
+        attachedFile,
+        filledCaption,
+        attachedProduct: false,
+        submitted: false,
+        summary,
+        steps,
+      };
+    }
+
+    // ----- Existing TikTok Studio / Facebook Reels Composer Flow -----
     let attachedFile = false;
     let filledCaption = false;
 
     if (options.videoFilePath && fs.existsSync(options.videoFilePath) && !win.isDestroyed()) {
-      try {
-        const dbg = win.webContents.debugger;
-        if (!dbg.isAttached()) dbg.attach('1.3');
-        try {
-          const { root } = (await dbg.sendCommand('DOM.getDocument', { depth: -1 })) as {
-            root: { nodeId: number };
-          };
-          const { nodeIds } = (await dbg.sendCommand('DOM.querySelectorAll', {
-            nodeId: root.nodeId,
-            selector: 'input[type="file"]',
-          })) as { nodeIds: number[] };
-          if (nodeIds && nodeIds.length > 0) {
-            await dbg.sendCommand('DOM.setFileInputFiles', {
-              nodeId: nodeIds[0],
-              files: [options.videoFilePath],
-            });
-            attachedFile = true;
-            await sleep(2500);
-          }
-        } finally {
-          if (dbg.isAttached()) dbg.detach();
-        }
-      } catch {
-        // user can pick file manually if composer isn't logged in yet
-      }
+      attachedFile = await attachFileViaCdp(win, options.videoFilePath, ['input[type="file"]']);
+      if (attachedFile) await sleep(2500);
     }
 
     if (options.captionText && !win.isDestroyed()) {
@@ -1874,7 +2347,17 @@ export async function publishVideoViaBrowserSession(options: {
     }
 
     return { opened: true, url, attachedFile, filledCaption };
-  } catch {
-    return { opened: false, url, attachedFile: false, filledCaption: false };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      opened: false,
+      url,
+      attachedFile: false,
+      filledCaption: false,
+      attachedProduct: false,
+      submitted: false,
+      summary: isShopee ? `เปิดหน้า Shopee Seller Centre ไม่สำเร็จ: ${msg}` : undefined,
+      steps,
+    };
   }
 }

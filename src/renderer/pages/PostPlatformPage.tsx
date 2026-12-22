@@ -8,6 +8,7 @@ import {
   Edit3,
   ExternalLink,
   Film,
+  Globe,
   Layers,
   Link2,
   Loader2,
@@ -25,7 +26,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import type { LinkRefreshState, PostItem, PostPlatform, PostQueueState } from '@shared/types';
+import type { LinkRefreshState, PostItem, PostPlatform, PostQueueState, ShopeePublishMode } from '@shared/types';
 import { isElectronEnv, resolveMediaUrl, rpc, subscribeEvents } from '@renderer/lib/api';
 import { useStudio } from '@renderer/lib/store';
 import {
@@ -84,6 +85,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
   const [autoSound, setAutoSound] = useState(true);
   const [aiLabel, setAiLabel] = useState(true);
   const [disableWhatsappShare, setDisableWhatsappShare] = useState(true);
+  const [shopeePublishMode, setShopeePublishMode] = useState<ShopeePublishMode>('adb');
   const [autoSubmitAdb, setAutoSubmitAdb] = useState(true);
   const [delayBetweenSec, setDelayBetweenSec] = useState(30);
   const [linkPlacement, setLinkPlacement] = useState<'caption' | 'comment'>('comment');
@@ -130,6 +132,9 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
     if (matchingAcct && !accountId) setAccountId(matchingAcct.id);
     if (db.settings.disableShopeeWhatsappShare !== undefined) {
       setDisableWhatsappShare(db.settings.disableShopeeWhatsappShare !== false);
+    }
+    if (db.settings.shopeePublishMode === 'browser' || db.settings.shopeePublishMode === 'adb') {
+      setShopeePublishMode(db.settings.shopeePublishMode);
     }
   }, [db, platform, videoId, productId, accountId]);
 
@@ -272,6 +277,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
       aiLabel,
       linkPlacement,
       adbDeviceSerial: overrideSerial || selectedAccount?.adbDeviceSerial || null,
+      shopeePublishMode: platform === 'shopee' ? shopeePublishMode : undefined,
       scheduledAt: scheduledAt || null,
     });
     await refresh();
@@ -306,6 +312,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
           aiLabel,
           linkPlacement,
           adbDeviceSerial: overrideSerial || selectedAccount?.adbDeviceSerial || null,
+          shopeePublishMode: platform === 'shopee' ? shopeePublishMode : undefined,
         };
       });
 
@@ -313,6 +320,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
         platform,
         accountId: selectedAccount?.id || null,
         adbDeviceSerial: overrideSerial || selectedAccount?.adbDeviceSerial || null,
+        shopeePublishMode: platform === 'shopee' ? shopeePublishMode : undefined,
         autoGenerateCopy: batchAutoCopy,
         items,
       });
@@ -331,6 +339,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
           autoSubmit: autoSubmitAdb,
           disableWhatsappShare,
           adbDeviceSerial: overrideSerial || undefined,
+          shopeePublishMode: platform === 'shopee' ? shopeePublishMode : undefined,
         });
         setQueueState(q);
         notify(`เพิ่ม ${created.count} คลิปและเริ่มทยอยโพสต์ทีละคลิปตามคิวแล้ว!`, 'ok');
@@ -354,6 +363,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
         autoSubmit: autoSubmitAdb,
         disableWhatsappShare,
         adbDeviceSerial: overrideSerial || undefined,
+        shopeePublishMode: platform === 'shopee' ? shopeePublishMode : undefined,
       });
       setQueueState(q);
       setStatusTab('drafts');
@@ -394,6 +404,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
         autoSubmit: autoSubmitAdb,
         disableWhatsappShare,
         adbDeviceSerial: overrideSerial || undefined,
+        shopeePublishMode: platform === 'shopee' ? shopeePublishMode : undefined,
       });
       await refresh();
       if (res?.status === 'failed') {
@@ -473,8 +484,12 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
         subtitle={
           platform === 'shopee'
             ? isTh
-              ? 'ทยอยโพสต์หลายคลิปตามคิวลง Shopee Video ผ่านมือถือ (ADB) — แยกไฟล์ทีละคลิป แคปชั่น + แฮชแท็ก + ลิงก์ Affiliate ตรงตามสินค้าทุกคลิปไม่มั่ว'
-              : 'Sequential multi-clip Shopee Video queue via Android ADB with exact per-clip caption, hashtags & affiliate link.'
+              ? shopeePublishMode === 'browser'
+                ? 'เปิดหน้า Shopee Seller Centre (Live & Video → Video → อัปโหลดวิดีโอ) แนบไฟล์ + กรอกแคปชั่นและแฮชแท็กให้อัตโนมัติ ไม่ต้องต่อมือถือ'
+                : 'ทยอยโพสต์หลายคลิปตามคิวลง Shopee Video ผ่านมือถือ (ADB) — แยกไฟล์ทีละคลิป แคปชั่น + แฮชแท็ก + ลิงก์ Affiliate ตรงตามสินค้าทุกคลิปไม่มั่ว'
+              : shopeePublishMode === 'browser'
+                ? 'Upload Shopee Videos through Shopee Seller Centre in the browser with auto file attach and caption fill.'
+                : 'Sequential multi-clip Shopee Video queue via Android ADB with exact per-clip caption, hashtags & affiliate link.'
             : platform === 'tiktok'
               ? isTh
                 ? 'ทยอยโพสต์หลายคลิปตามคิวเข้า TikTok Studio พร้อมปักตะกร้าและแคปชั่น+แฮชแท็กตรงตามสินค้า'
@@ -606,18 +621,58 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
         </Card>
       )}
 
-      {/* Shopee Android ADB & Queue Pacing Banner */}
+      {/* Shopee Android ADB / Browser Seller Centre & Queue Pacing Banner */}
       <Card className="flex flex-wrap items-center justify-between gap-3 p-4">
         <div className="flex items-start gap-3 text-xs leading-relaxed text-[var(--studio-muted)]">
-          <Smartphone className="mt-0.5 h-5 w-5 shrink-0 text-teal-500" />
+          {platform === 'shopee' && shopeePublishMode === 'browser' ? (
+            <Globe className="mt-0.5 h-5 w-5 shrink-0 text-sky-500" />
+          ) : (
+            <Smartphone className="mt-0.5 h-5 w-5 shrink-0 text-teal-500" />
+          )}
           <div className="space-y-2">
+            {platform === 'shopee' && (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-[var(--studio-ink)]">วิธีโพสต์ Shopee Video:</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShopeePublishMode('adb');
+                    void rpc('settings.update', { shopeePublishMode: 'adb' }).catch(() => {});
+                  }}
+                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
+                    shopeePublishMode === 'adb'
+                      ? 'border-teal-500 bg-teal-600 text-white'
+                      : 'border-[var(--studio-border)] bg-[var(--studio-surface-2)] text-[var(--studio-muted)] hover:text-[var(--studio-ink)]'
+                  }`}
+                >
+                  <Smartphone className="h-3.5 w-3.5" /> มือถือ (ADB)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShopeePublishMode('browser');
+                    void rpc('settings.update', { shopeePublishMode: 'browser' }).catch(() => {});
+                  }}
+                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
+                    shopeePublishMode === 'browser'
+                      ? 'border-sky-500 bg-sky-600 text-white'
+                      : 'border-[var(--studio-border)] bg-[var(--studio-surface-2)] text-[var(--studio-muted)] hover:text-[var(--studio-ink)]'
+                  }`}
+                >
+                  <Globe className="h-3.5 w-3.5" /> เบราว์เซอร์ (Seller Centre)
+                </button>
+              </div>
+            )}
             <div>
               {platform === 'shopee'
-                ? 'ระบบทยอยโพสต์จะล้างอัลบั้ม SellClip บนมือถือก่อนส่งแต่ละคลิป เพื่อรับประกันว่า 1 คลิป = 1 วิดีโอ + แคปชั่น + แฮชแท็ก + ลิงก์ Affiliate ของสินค้านั้นเป๊ะ ๆ ไม่มีสลับกัน และพักรอระหว่างคลิปให้คลิปก่อนหน้าอัปโหลดเสร็จก่อน'
+                ? shopeePublishMode === 'browser'
+                  ? 'โหมดเบราว์เซอร์จะเปิด Shopee Seller Centre (seller.shopee.co.th) → ศูนย์การตลาด → Live & Video → Video → อัปโหลดวิดีโอ แล้วแนบไฟล์ MP4 + กรอกแคปชั่น/แฮชแท็ก + เปิดป้าย AI + ช่วยค้นหาสินค้าให้ (ต้องเป็นบัญชีร้านค้าที่เห็นเมนู Live & Video; หากเป็น Affiliate อย่างเดียวแนะนำใช้โหมดมือถือ ADB) และจะไม่กดโพสต์จนกว่าคุณจะยืนยันตะกร้าสินค้า'
+                  : 'ระบบทยอยโพสต์จะล้างอัลบั้ม SellClip บนมือถือก่อนส่งแต่ละคลิป เพื่อรับประกันว่า 1 คลิป = 1 วิดีโอ + แคปชั่น + แฮชแท็ก + ลิงก์ Affiliate ของสินค้านั้นเป๊ะ ๆ ไม่มีสลับกัน และพักรอระหว่างคลิปให้คลิปก่อนหน้าอัปโหลดเสร็จก่อน'
                 : 'ระบบทยอยโพสต์จะเปิดหน้าอัปโหลดทีละ 1 คลิปตามคิว พร้อมแคปชั่น + แฮชแท็ก + ลิงก์ Affiliate ตรงตามสินค้าของแต่ละคลิป'}
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
               {platform === 'shopee' &&
+                shopeePublishMode === 'adb' &&
                 (adbInfo && adbInfo.devices.length > 0 ? (
                   <>
                     <Badge tone="emerald">📱 ต่อมือถือแล้ว {adbInfo.devices.length} เครื่อง</Badge>
@@ -637,6 +692,9 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
                 ) : (
                   <Badge tone="amber">ยังไม่พบมือถือ USB ต่ออยู่</Badge>
                 ))}
+              {platform === 'shopee' && shopeePublishMode === 'browser' && (
+                <Badge tone="sky">🌐 ไม่ต้องต่อสาย USB · ใช้หน้าต่าง Seller Centre ในแอป</Badge>
+              )}
 
               <div className="inline-flex items-center gap-1.5">
                 <Clock className="h-3.5 w-3.5 text-teal-500" />
@@ -654,7 +712,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
                 </Select>
               </div>
 
-              {platform === 'shopee' && (
+              {platform === 'shopee' && shopeePublishMode === 'adb' && (
                 <>
                   <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-semibold text-[var(--studio-ink)]">
                     <input
@@ -743,7 +801,7 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
           </div>
         </div>
 
-        {platform === 'shopee' && (
+        {platform === 'shopee' && shopeePublishMode === 'adb' && (
           <div className="flex items-center gap-2">
             <Button
               size="sm"
@@ -1373,8 +1431,13 @@ export const PostPlatformPage: React.FC<{ platform: PostPlatform }> = ({ platfor
                       {platform === 'shopee' && post.aiLabel !== false && (
                         <Badge tone="slate">🤖 AI Label</Badge>
                       )}
-                      {(acct?.adbDeviceSerial || post.adbDeviceSerial) && platform === 'shopee' && (
-                        <Badge tone="emerald">📱 {acct?.adbDeviceSerial || post.adbDeviceSerial}</Badge>
+                      {platform === 'shopee' && post.shopeePublishMode === 'browser' ? (
+                        <Badge tone="sky">🌐 Seller Centre</Badge>
+                      ) : (
+                        (acct?.adbDeviceSerial || post.adbDeviceSerial) &&
+                        platform === 'shopee' && (
+                          <Badge tone="emerald">📱 {acct?.adbDeviceSerial || post.adbDeviceSerial}</Badge>
+                        )
                       )}
                     </div>
 
